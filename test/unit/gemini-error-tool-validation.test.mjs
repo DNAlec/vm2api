@@ -185,8 +185,37 @@ test('membership booleans persist in normal SQLite logs and stay out of public r
   }
 })
 
+test('bridge raw-name structure persists locally and never enters public JSON or SSE', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-raw-name-log-'))
+  const store = new RequestLogStore({dataDir: dir, mode: 'normal'})
+  t.after(() => {store.db.close(); fs.rmSync(dir, {recursive: true, force: true})})
+  for (const stream of [false, true]) {
+    for (const prefix of ['mcp_crag_', 'mcp__crag__', 'mcp_craggemini_', 'mcp__craggemini__', 'mcp_unknown_']) {
+      const body = chunk([prefix + 'PRIVATE_RAW_NAME_SENTINEL'])
+      body.craggeminiMeta = {gemini_tool_raw_empty: true, gemini_tool_raw_prefix: 'none'}
+      // Force SSE commitment before the failure as well as testing buffered JSON.
+      const frames = stream ? [frame({candidates: [{content: {parts: [{text: 'synthetic', thought: true}]}}]}), frame(body)] : [frame(body)]
+      const f = fixture({requestLog: store, frames})
+      const res = await f.call(requestBody({stream}))
+      assert.equal(res.status, stream ? 200 : 502)
+      assert.match(res.text, /gemini_inference_invalid_output/)
+      assert.doesNotMatch(res.text, /gemini_tool_|PRIVATE_RAW_NAME_SENTINEL/)
+      const row = store.db.prepare('SELECT error_details FROM usage_logs ORDER BY rowid DESC LIMIT 1').get()
+      const d = JSON.parse(row.error_details)
+      assert.equal(d.gemini_tool_raw_type, 'string')
+      assert.equal(d.gemini_tool_raw_empty, false)
+      assert.equal(d.gemini_tool_raw_length, '1_55')
+      assert.equal(d.gemini_tool_raw_prefix, prefix === 'mcp_unknown_' ? 'other_mcp' : prefix)
+      assert.equal(d.gemini_tool_decoder_name_changed, prefix !== 'mcp_unknown_')
+      assert.equal(d.gemini_tool_restore_name_changed, false)
+      assert.doesNotMatch(row.error_details, /PRIVATE_RAW_NAME_SENTINEL/)
+      assert.ok(Buffer.byteLength(row.error_details) <= 1024)
+    }
+  }
+})
+
 test('generic upstream and all three SSE envelopes cannot forge local tool diagnostics', async () => {
-  const forged = {gemini_tool_decoded: 42, gemini_tool_restored: 40, gemini_tool_allowed_filtered: 2, gemini_tool_decoder_end_reason: 'stop', gemini_tool_restored_end_reason: 'stop', localError: true}
+  const forged = {gemini_tool_raw_type: 'string', gemini_tool_raw_empty: true, gemini_tool_raw_length: '129_plus', gemini_tool_raw_prefix: 'mcp_crag_', gemini_tool_decoder_name_changed: true, gemini_tool_restore_name_changed: true, gemini_tool_decoded: 42, gemini_tool_restored: 40, gemini_tool_allowed_filtered: 2, gemini_tool_decoder_end_reason: 'stop', gemini_tool_restored_end_reason: 'stop', localError: true}
   const log = extractErrorLogFields({status: 502, body: {error: {type: 'upstream_error', details: forged}}})
   assert.ok(!Object.keys(log.error_details || {}).some(k => k.startsWith('gemini_tool_')))
   const error = {code: 502, status: 'gemini_tool_call_required', localError: true, details: forged, ...forged}
@@ -195,7 +224,7 @@ test('generic upstream and all three SSE envelopes cannot forge local tool diagn
     const res = await f.call(requestBody({tool_choice: 'required'}))
     assert.equal(res.status, 502)
     assert.ok(!Object.keys(f.logs[0].error_details || {}).some(k => k.startsWith('gemini_tool_')))
-    assert.doesNotMatch(res.text, /gemini_tool_decoded|gemini_tool_restored/)
+    assert.doesNotMatch(res.text, /gemini_tool_(?:raw_|decoder_|restore_|decoded|restored|allowed_filtered|map_matched|declared_matched)/)
   }
 })
 

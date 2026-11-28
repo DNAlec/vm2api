@@ -485,6 +485,20 @@ export function geminiFuncName(name) {
 }
 
 const MCP_CALL_PREFIXES = ['mcp__craggemini__', 'mcp_craggemini_', 'mcp__crag__', 'mcp_crag_']
+// Local side channel: no additional IR fields, no raw name retention or JSON provenance.
+const GEMINI_DECODED_NAME_STRUCTURE = new WeakMap()
+
+function geminiDecodedNameStructure(raw, cleaned) {
+  const string = typeof raw === 'string'
+  const length = string ? raw.length : 0
+  return {
+    gemini_tool_raw_type: string ? 'string' : 'non_string',
+    ...(string ? { gemini_tool_raw_empty: length === 0 } : {}),
+    gemini_tool_raw_length: !string ? 'not_string' : length === 0 ? '0' : length <= 55 ? '1_55' : length <= 64 ? '56_64' : length <= 128 ? '65_128' : '129_plus',
+    gemini_tool_raw_prefix: string ? MCP_CALL_PREFIXES.find(prefix => raw.startsWith(prefix)) || (/^mcp_/i.test(raw) ? 'other_mcp' : 'none') : 'not_string',
+    gemini_tool_decoder_name_changed: raw !== cleaned,
+  }
+}
 
 export function geminiToolNameFromCall(name) {
   let s = String(name || '')
@@ -3988,9 +4002,13 @@ export function createGeminiEventDecoder({ fallbackModel = '' } = {}) {
           const rawId =
             typeof part.functionCall.id === 'string' && part.functionCall.id ? part.functionCall.id : newCallId()
           const sig = typeof part.thoughtSignature === 'string' ? part.thoughtSignature : ''
-          const name = geminiToolNameFromCall(part.functionCall.name)
+          // This is the control-plane decoder's bridge output, not Google-raw output.
+          const rawName = part.functionCall.name
+          const name = geminiToolNameFromCall(rawName)
           const args = isPlainObject(part.functionCall.args) ? part.functionCall.args : {}
-          emit({ kind: 'tool_call', id: rawId, signedId: signedToolCallId(rawId, sig), name, args, signature: sig })
+          const event = { kind: 'tool_call', id: rawId, signedId: signedToolCallId(rawId, sig), name, args, signature: sig }
+          GEMINI_DECODED_NAME_STRUCTURE.set(event, geminiDecodedNameStructure(rawName, name))
+          emit(event)
         } else if (part.thought === true) {
           if (typeof part.text === 'string' && part.text) {
             emit({ kind: 'thinking', text: part.text })
@@ -4285,6 +4303,8 @@ export function createGeminiRestoreTransform(
         }
         if (!entry || !ctx.declaredToolNames?.has(entry.wireName)) {
           if (toolDiagnostics) {
+            const nameStructure = GEMINI_DECODED_NAME_STRUCTURE.get(event)
+            if (nameStructure) Object.assign(toolDiagnostics, nameStructure, { gemini_tool_restore_name_changed: event.name !== cleanName })
             toolDiagnostics.gemini_tool_map_matched = Boolean(entry)
             toolDiagnostics.gemini_tool_declared_matched = Boolean(entry && ctx.declaredToolNames?.has(entry.wireName))
           }
