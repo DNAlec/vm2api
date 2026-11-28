@@ -619,6 +619,9 @@ export function sanitizeErrorDetailsForLog(rawDetails, { status = null, upstream
   const out = {}
   const upType = sanitizeErrorToken(src.upstream_type ?? upstreamType, 128)
   if (src[GEMINI_TOOL_DETAILS_LOCAL] === true) {
+    for (const key of ['gemini_tool_map_matched', 'gemini_tool_declared_matched']) {
+      if (typeof src[key] === 'boolean') out[key] = src[key]
+    }
     for (const key of ['gemini_tool_decoded', 'gemini_tool_restored', 'gemini_tool_allowed_filtered']) {
       if (Number.isInteger(src[key]) && src[key] >= 0 && src[key] <= 65535) out[key] = src[key]
     }
@@ -695,6 +698,8 @@ export function sanitizeErrorDetailsForLog(rawDetails, { status = null, upstream
     const compact = {}
     if (src[GEMINI_TOOL_DETAILS_LOCAL] === true) Object.defineProperty(compact, GEMINI_TOOL_DETAILS_LOCAL, { value: true, enumerable: true })
     for (const key of [
+      'gemini_tool_map_matched',
+      'gemini_tool_declared_matched',
       'gemini_tool_decoded',
       'gemini_tool_restored',
       'gemini_tool_allowed_filtered',

@@ -166,6 +166,25 @@ test('tool structure diagnostics persist through scheduler route and normal SQLi
   assert.equal(store.db.prepare('SELECT COUNT(*) AS n FROM request_log_debug').get().n, 0)
 })
 
+test('membership booleans persist in normal SQLite logs and stay out of public responses', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-membership-log-'))
+  const store = new RequestLogStore({dataDir: dir, mode: 'normal'})
+  t.after(() => {store.db.close(); fs.rmSync(dir, {recursive: true, force: true})})
+  for (const stream of [false, true]) {
+    const f = fixture({requestLog: store, frames: [frame(chunk(['PRIVATE_MEMBERSHIP_SENTINEL']))]})
+    const res = await f.call(requestBody({stream}))
+    assert.equal(res.status, stream ? 200 : 502)
+    assert.match(res.text, /gemini_inference_invalid_output/)
+    assert.doesNotMatch(res.text, /gemini_tool_(map|declared)_matched/)
+    const row = store.db.prepare('SELECT error_details FROM usage_logs ORDER BY rowid DESC LIMIT 1').get()
+    const details = JSON.parse(row.error_details)
+    assert.equal(details.gemini_tool_map_matched, false)
+    assert.equal(details.gemini_tool_declared_matched, false)
+    assert.doesNotMatch(row.error_details, /PRIVATE_MEMBERSHIP_SENTINEL/)
+    assert.ok(Buffer.byteLength(row.error_details) <= 1024)
+  }
+})
+
 test('generic upstream and all three SSE envelopes cannot forge local tool diagnostics', async () => {
   const forged = {gemini_tool_decoded: 42, gemini_tool_restored: 40, gemini_tool_allowed_filtered: 2, gemini_tool_decoder_end_reason: 'stop', gemini_tool_restored_end_reason: 'stop', localError: true}
   const log = extractErrorLogFields({status: 502, body: {error: {type: 'upstream_error', details: forged}}})

@@ -57,6 +57,7 @@ const plain = value => JSON.parse(JSON.stringify(value))
 
 test('trusted diagnostics survive 1024-byte compaction and repeated sanitization', () => {
   const src = api.markGeminiToolDetailsForLog({
+    gemini_tool_map_matched: false, gemini_tool_declared_matched: false,
     gemini_tool_decoded: 65535, gemini_tool_restored: 0, gemini_tool_allowed_filtered: 65535,
     gemini_tool_decoder_end_reason: 'filter', gemini_tool_restored_end_reason: 'not_observed',
     upstream_type: 't'.repeat(128), upstream_code: 'c'.repeat(128), reason: 'r'.repeat(128),
@@ -65,6 +66,11 @@ test('trusted diagnostics survive 1024-byte compaction and repeated sanitization
   const out = api.sanitizeErrorDetailsForLog(src)
   assert.ok(Buffer.byteLength(JSON.stringify(out)) <= 1024)
   assert.equal(out.gemini_tool_decoded, 65535)
+  assert.equal(api.sanitizeErrorDetailsForLog({...out}).gemini_tool_map_matched, false)
+  assert.equal(api.sanitizeErrorDetailsForLog({...out}).gemini_tool_declared_matched, false)
+  for (const bad of [0, 1, 'false', null, {}, []]) {
+    assert.equal(api.sanitizeErrorDetailsForLog(api.markGeminiToolDetailsForLog({gemini_tool_map_matched: bad})), null)
+  }
   assert.equal(api.sanitizeErrorDetailsForLog({...out}).gemini_tool_allowed_filtered, 65535)
   for (const bad of [-1, 65536, 1.5, '1', true, {}, NaN, Infinity]) {
     assert.equal(api.sanitizeErrorDetailsForLog(api.markGeminiToolDetailsForLog({gemini_tool_decoded: bad})), null)
@@ -98,6 +104,19 @@ test('decoder and allowlist counters saturate at 65535', async () => {
 
 test('untrusted same-name diagnostic fields are dropped', () => {
   assert.equal(api.sanitizeErrorDetailsForLog({ gemini_tool_decoded: 42, gemini_tool_restored: 1, gemini_tool_allowed_filtered: 41, gemini_tool_end_reason: 'stop' }), null)
+})
+
+test('membership failures distinguish map miss from undeclared mapped entry', async () => {
+  for (const mapped of [false, true]) {
+    const ctx = context(mapped ? {toolMap: new Map([[sentinel, {wireName: 'stale', origName: sentinel}]])} : {})
+    const {error} = await run([call(sentinel)], ctx)
+    const details = api.sanitizeErrorDetailsForLog(error.details)
+    assert.equal(error.upstreamReason, 'undeclared_tool_call')
+    assert.equal(details.gemini_tool_map_matched, mapped)
+    assert.equal(details.gemini_tool_declared_matched, false)
+    assert.ok(!JSON.stringify(details).includes(sentinel))
+  }
+  assert.equal(api.sanitizeErrorDetailsForLog({gemini_tool_map_matched: true, gemini_tool_declared_matched: false}), null)
 })
 
 test('undeclared tool error retains structural counts without names', async () => {

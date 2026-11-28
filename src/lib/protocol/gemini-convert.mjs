@@ -4284,6 +4284,10 @@ export function createGeminiRestoreTransform(
           }
         }
         if (!entry || !ctx.declaredToolNames?.has(entry.wireName)) {
+          if (toolDiagnostics) {
+            toolDiagnostics.gemini_tool_map_matched = Boolean(entry)
+            toolDiagnostics.gemini_tool_declared_matched = Boolean(entry && ctx.declaredToolNames?.has(entry.wireName))
+          }
           toolValidationFailed = true
           emit({
             kind: 'error',
