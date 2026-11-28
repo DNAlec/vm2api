@@ -232,7 +232,7 @@ test('all SSE error envelopes retain ErrorInfo reason without copying arbitrary 
     const f = fixture({ frames: [wire] })
     const res = await f.call(requestBody())
     assert.equal(res.status, 504)
-    assert.equal(JSON.parse(res.text).error.code, 'gemini_inference_timeout')
+    assert.equal(JSON.parse(res.text).error.code, 'upstream_timeout')
     assert.equal(f.logs[0].hop_meta.upstream_reason, 'gemini_inference_timeout')
     assert.doesNotMatch(res.text, /not-for-public-output/)
   }
@@ -247,13 +247,13 @@ test('unknown upstream reasons stay diagnostic; a committed error stays an SSE e
   }
   const f = fixture({
     frames: [
-      frame({ candidates: [{ content: { role: 'model', parts: [{ text: 'thinking', thought: true }] } }] }),
+      frame({ candidates: [{ content: { role: 'model', parts: [{ text: 'visible answer' }] } }] }),
       frame({ error }),
     ],
   })
   const res = await f.call(requestBody({ stream: true }))
   assert.equal(res.status, 200)
-  assert.match(res.text, /gemini_inference_failed/)
+  assert.match(res.text, /upstream_timeout/)
   assert.equal(f.logs[0].upstream_status, 504)
   assert.equal(f.logs[0].hop_meta.upstream_reason, 'UNRECOGNIZED_REASON')
   assert.equal(f.calls, 1, 'no retry after protocol data is committed')
@@ -279,7 +279,7 @@ test('pool exhaustion preserves scheduler explain internally and Retry-After wit
 test('real body reader distinguishes oversized bodies from invalid JSON at the public route', async () => {
   const f = fixture()
   for (const [raw, status, code] of [
-    [Buffer.alloc(12 * 1024 * 1024 + 1, 32), 413, 'body_too_large'],
+    [Buffer.alloc(64 * 1024 * 1024 + 1, 32), 413, 'body_too_large'],
     [Buffer.from('{'), 400, 'invalid_json'],
   ]) {
     const res = await f.call(undefined, { raw })
@@ -374,8 +374,8 @@ test('undeclared calls produce an error at the public route and retain reported 
       ],
     })
     const res = await f.call(requestBody({ stream }))
-    assert.equal(res.status, stream ? 200 : 502)
-    assert.match(res.text, /gemini_inference_invalid_output/)
+    assert.equal(res.status, 502)
+    assert.match(res.text, /upstream_empty_stream/)
     assert.doesNotMatch(res.text, /"name":"unknown"/)
     assert.equal(f.logs[0].final_state, 'failed')
     assert.equal(f.logs[0].error_details.reason, 'undeclared_tool_call')
@@ -435,14 +435,14 @@ test('local undeclared-tool failures preserve HTTP 200 and do not persist an acc
   const f = fixture({ slotPrefs, frames: [frame(chunk(['not_declared']))] })
   const res = await f.call(requestBody())
   assert.equal(res.status, 502)
-  assert.equal(JSON.parse(res.text).error.code, 'gemini_inference_invalid_output')
+  assert.equal(JSON.parse(res.text).error.code, 'upstream_empty_stream')
   assert.equal(f.logs[0].upstream_status, 200)
   assert.equal(slotPrefs.resolved('env-validation').unschedulable, null)
   await f.call(requestBody())
   assert.equal(f.calls, 2, 'the account remains available for subsequent requests')
 })
 
-test('actual upstream SSE 502 still follows the configured account suspension policy', async () => {
+test('actual upstream SSE 502 follows upstream policy without persistent account suspension', async () => {
   const slotPrefs = createGeminiSlotPrefs()
   const f = fixture({
     slotPrefs,
@@ -450,7 +450,7 @@ test('actual upstream SSE 502 still follows the configured account suspension po
   })
   await f.call(requestBody())
   assert.equal(f.logs[0].upstream_status, 502)
-  assert.equal(slotPrefs.resolved('env-validation').unschedulable?.reason, 'upstream_502')
+  assert.equal(slotPrefs.resolved('env-validation').unschedulable, null)
 })
 
 test('local tool validation is request-scoped for release and failover without tripping Node circuit', async () => {
@@ -524,9 +524,9 @@ for (const [label, toolChoice, response, expectedAttempts] of [
         await runtime.start({ waitMs: 5000, startLoops: false })
         await runtime.pushTelemetryNow()
         const res = await f.call(requestBody({ tool_choice: toolChoice, stream }))
-        assert.equal(res.status, stream ? 200 : 502, res.text)
-        assert.match(res.text, /gemini_inference_invalid_output|gemini_tool_call_required/)
-        assert.equal(f.calls, stream ? 1 : expectedAttempts, 'streamed terminal events must not be retried')
+        assert.equal(res.status, stream && label === 'required-text' ? 200 : 502, res.text)
+        assert.match(res.text, /upstream_empty_stream|gemini_tool_call_required/)
+        assert.equal(f.calls, expectedAttempts, 'pre-commit rejection retains the switch budget')
         for (const id of envIds) {
           assert.equal(slotPrefs.resolved(id).unschedulable, null)
           const leases = []
@@ -572,13 +572,13 @@ test('local tool failure after streamed output releases the lease without retry 
     envIds: ['a', 'b'],
     poolScheduler: { unitCircuit: { recordFailure: (key) => circuitFailures.push(key) } },
     frames: [
-      frame({ candidates: [{ content: { role: 'model', parts: [{ text: 'synthetic', thought: true }] } }] }),
+      frame({ candidates: [{ content: { role: 'model', parts: [{ text: 'synthetic visible answer' }] } }] }),
       frame(chunk(['not_declared'])),
     ],
   })
   const res = await f.call(requestBody({ stream: true }))
   assert.equal(res.status, 200)
-  assert.match(res.text, /gemini_inference_invalid_output/)
+  assert.match(res.text, /upstream_empty_stream/)
   assert.equal(f.calls, 1)
   assert.equal(failures.length, 1)
   assert.equal(failures[0].outcome, 'error')
@@ -620,7 +620,7 @@ test('upstream failures and other invalid output retain health attribution', asy
     assert.equal(failures.length, 1)
     assert.equal(failures[0].http_status, status)
     assert.equal(failures[0].error_class, expectedClass)
-    assert.equal(circuitFailures.length, 1)
+    assert.equal(circuitFailures.length, 0, 'upstream delegates transient health penalties to Rust')
   }
 })
 
@@ -650,7 +650,7 @@ test('local required-tool validation remains request-scoped with usage and no re
           ],
         })
         const res = await f.call(requestBody({ tool_choice, stream }))
-        assert.equal(res.status, stream ? 200 : 502)
+        assert.equal(res.status, stream && parts.length > 0 ? 200 : 502)
         assert.match(res.text, /gemini_tool_call_required/)
         assert.equal(f.calls, 1)
         assert.equal(failures.length, 1)
@@ -685,6 +685,6 @@ test('upstream required-tool error names cannot impersonate a local validator', 
     await f.call(requestBody({ tool_choice: 'required' }))
     assert.equal(failures[0].http_status, status)
     assert.equal(failures[0].error_class, status === 504 ? 'timeout' : 'server5xx')
-    if (status === 502) assert.equal(slotPrefs.resolved('env-validation').unschedulable?.reason, 'upstream_502')
+    if (status === 502) assert.equal(slotPrefs.resolved('env-validation').unschedulable, null)
   }
 })

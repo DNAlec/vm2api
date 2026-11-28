@@ -1,5 +1,171 @@
 # Changelog
 
+## 1.4.274-nekocloud.1 — 2026-11-29
+
+- 合并上游 `v1.4.274`（`5deba27f`），覆盖 `v1.4.259` 至 `v1.4.274` 的更新。包含 PostgreSQL / Redis / 日志性能优化、原生 Anthropic / Gemini 透传、同账号短重试，以及 JEV 多题边界分数修正。
+- 已被上游接收的租约缓存（#2105）、CRAG 本地能力错误归因（#2106）、Gemini 别名与 effort 准入（#2108）采用上游实现。保留 fork 的额度准入、工具校验、本地错误归因、SSE 诊断、413 分类和 usage-link 扩展。
+- 合并适配保留上游新的错误映射和日志字段，同时合并 fork 的安全诊断字段；更新回归预期以匹配 64 MiB 请求上限、thinking 缓冲、502 不再持久停号及第三方模型默认关闭。
+- 升级涉及 PostgreSQL 迁移 `011` / `012`，payload 更新到 CRAG `3.1.31` / Gemini `0.5.6`。
+- 验证：定向 Node 测试最终 794 项通过、1 项真实 PostgreSQL 集成测试跳过；Rust 132 项通过；前端 1336 项通过，TypeScript / Vite 构建通过。未进行生产验收。
+- Review 发现两项尚未修复的兼容性问题：原生透传绕过工具响应约束；持有租约的同账号重试不复核已刷新的零额度。详见 `docs/reviews/upstream-1.4.274.md`。本次仅合并与审查，未创建发布标签或部署。
+
+## 1.4.274 — 2026-11-29 · JEV 边界分数的多题命中不再永久封会话/设备
+
+- **多题同时命中时也按最低分判断是否升级封禁（#2145）**：此前 `shouldEscalateJevBan` 对「两题及以上同时命中」无论分数一律升级为永久封根会话并给设备记 1 次违规，而单题边界命中（`0.25 <= 最低分 < 线 - 0.08`）只拒本次请求，两者不一致：`usage_policy=0.34 + abuse=0.36` 会被永久封，`abuse=0.40` 单独命中却不会。`usage_policy` 与 `abuse` 内容高度相关，边界文本常常同时低于线，「多题」本身不是更强的证据。
+  - `src/lib/protocol/intercept-gate.mjs`：去掉 `categories.length >= 2` 这个旁路，多题命中和单题一样按**最低分**对 `JEV_BAN_CONFIDENCE_FLOOR = 0.25` 判断；最低分 `< 0.25` 仍封，`>= 0.25` 只拒本次（429、`Retry-After: 60`、`error_details.ban_skipped = 'borderline_score'`）。
+  - **未改**：任意 `nsfw` 命中仍强制升级封禁；硬正则、阈值 `0.5`、近失带 `0.08`、题库文案均不变。
+  - **行为变化，升级前请知悉**：两题都处于边界分数的真实违规，现在只被拒绝一次而不再被封；之后高置信命中仍会封。
+  - 测试 `test/unit/jev-intercept.test.mjs`：边界多题不升级、高置信多题仍升级、含 `nsfw` 的多题仍升级，并有端到端 429 用例；旧逻辑下该用例失败。
+  - **已知边界**：没有线上分数分布，无法给出误封率的具体降幅；本机 699 个真实会话扫描显示内置硬正则 0 命中，说明这一改动针对的是打分之后的封禁分层，而不是硬正则。
+- 部署说明：仅 `src/lib/protocol/` 控制面改动，零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；重启 `vm2api` 一次即可生效。
+
+## 1.4.273 — 2026-11-29 · Stage 2 运行时 `Atomics.wait` 清零、面板异步化与 100K 上下文 CPU/GC 减负
+
+- **Stage 2 高并发运行时与面板异步深度优化（#2138）**：承接 `1.4.269` Stage 1 改造，系统消除真 PostgreSQL 18 + Redis 8 基准归因的残余主线程同步 `Atomics.wait`、面板慢查询与 100K 上下文（~403KB/req）CPU/GC 热点（100% 兼容 SQLite、无 Redis 降级与租户四路隔离）：
+  - **运行时残余 `Atomics.wait` 清零（`pool-scheduler` / `vm-db-sync` / `rate-limit-service` / `thinking-owner` / `scheduler-runtime`）**：
+    - `PoolScheduler.markSuccess()` 预检活跃 `auth_cooldown` / `unschedulable` 字段，干净 VM 直接 no-op（彻底避免每次 200 响应无意义重写 `vms/*.json`）；`vm-db-sync.mjs` 过滤 `.tmp` 并按变更文件名集合防抖合批，PG 模式将 `vmWriteHook` 与 `fs.watch` 增量同步迁至异步 `pgPool` `UNNEST`（仅同步发生变化的单个 `vmId`，彻底消灭 200-VM 同步遍历）。
+    - `RateLimitService` 在 PG 模式改读 L1 合并状态替代每响应同步 `runtimeRepo.get()`，常规 200 限流头 60s 去重后合并脏集经防抖异步 `pgPool` `UNNEST` 批写；429 / 529 / `5h-status=allowed` 提前解除限流等高危态立即更新 L1、`cache.scheduler.bumpRevision()` 广播跨实例并立即异步落库（含失败回队列）。
+    - `ThinkingOwnerStore` 新增进程内有界 L1 负缓存（60s TTL / 16384 上限，`record()` 自动驱逐），PG 模式 `ownersOfAsync()` / `prewarmOwnersAsync()` 走 PK 索引 `WHERE key = ANY($1::text[])`、`record()` 走 `UNNEST ... ON CONFLICT (key) DO NOTHING`，同步路径同步去除 `json_each` 改用 PK `IN (...)`。
+    - `SchedulerRuntime` 对 `api_endpoints` 与 `gemini_environment_owners` 叠加短 TTL（10s/5s）L1+Redis 缓存与写失效联动，并在 `pushTelemetryNow()` / `syncConfigNow()` 并发走异步 `pgPool` 预热（空表跳过子表、不查 `api_key` 明文）。
+  - **面板 `/dashboard` 与 `active-sessions` 异步化（`sticky-router` / `panel-api` / `request-log` / `usage-logs-view`）**：
+    - `StickyRouter` 新增异步 `pgPool` 聚合 + 5s L1/Redis 缓存 `statsAsync()`；`panel-api.mjs` 移出面板读热路径的同步 `runtimeRepo.clearExpired()`，优先消费调度 L1 快照 / 异步 `listAllSnapshotsAsync(pgPool)`，并与 `accountQuota.snapshotAsync`、`totalsAsync`、`windowStatsAsync`（PG 库内 `PERCENTILE_CONT` + 独立 SWR）并发执行。
+    - `usage-logs-view.mjs` 为 `loadOwnerKeyIds` 接入 30s L2 / 15s L1 缓存（随 `api_keys` 写入自动失效），并将 `activeSessions` 改写为带时间窗下推的三路索引 `UNION` + 单遍 `ROW_NUMBER()` CTE，严格保留租户隔离。
+  - **100K 上下文大报文 CPU/GC 减负（`handle-protocol` / `intercept-gate` / `request-log`）**：
+    - 非 `debug` 模式跳过大请求体摘要与重序列化，及时释放 `rawBodyBytes` 与日志闭包中的大 payload 引用，全模式复用 `prewarmOwnersAsync`/`ownersOfAsync` 预热；`intercept-gate.mjs` 对超长会话（>12 条消息或 >32KB）启用尾段窗口扫描；高并发模式下保护 `debug` 序列化不阻塞事件循环。
+  - **真 PG 18 + Redis 8 100K-Context 基准复测（200 VM，100 Keys）**：
+    - 1 实例（10 面板轮询 @ 600 RPM）：实测 **595.9 RPM（99.3%，0% 代理错误）**，Total p95 `6,072.5ms → 1,189.6ms`（↓5.1×），EventLoop p95 `74.3ms → 26.2ms`（↓2.8×），`Atomics.wait` `31.79 → 5.17/req`（`6.82ms/req`，↓6×），`admin:GET:dashboard` p95 `5,951ms → 1,118ms`（↓5.3×），`tenant:GET:active-sessions` p95 `3,990ms → 369.7ms`（↓10.8×），闭环 4/4 全绿。
+    - 4 实例（20 面板轮询 @ 1200 RPM）：实测 **1,137.9 RPM（94.8%，0% 代理错误）**，Total p95 `8,057.4ms → 2,596.7ms`（↓3.1×），EventLoop p95 `190.1ms → 24.9ms`（↓7.6×），`Atomics.wait` `26.77 → 6.83/req`（`13.61ms/req`，↓4×），SUT CPU `293.8% → 211.9%`（↓28%），`accounts`/`account_runtime` seq_scan `284/280 → 87/87`（↓69%），闭环 4/4 全绿。
+- 部署说明：本次改动相对 `1.4.272` 零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；升级后重启控制面即可生效。
+
+## 1.4.272 — 2026-11-29 · 调度器幂等缓存不再回放已失效租约（外部贡献）
+
+- **acquire / switch 幂等缓存命中时先校验租约仍然有效（#2105，外部贡献 `DNAlec`）**：此前幂等缓存命中后会直接回放成功响应，即便对应租约已被释放或已过期，调用方拿到的租约 ID 实际上不再占用容量。例如控制面准入检查拒绝并释放了一个已授予的租约后，同一 `(request_id, attempt_no)` 的重复请求仍会收到“成功”。
+  - `scheduler/crates/scheduler-core/src/engine.rs`：新增 `cached_acquire_reply`，`acquire_inner` 与 `switch` 共用；缓存命中但租约不存在或已过期时返回 `lease_not_found`，调用方须使用新的 request 或 attempt。仍然有效的重复请求保持原有幂等行为。
+  - **行为变化，升级前请知悉**：对已释放/过期租约的重复 acquire/switch 现在返回 `lease_not_found`，不再返回旧的成功回复。本仓库 Node 侧每次切换都会推进 `attemptNo`，且 switch 失败不写入幂等缓存，未发现会在释放后复用同一 `(request_id, attempt_no)` 的路径；外部直接调用调度器 API 的调用方需自行确认。
+  - 测试 `scheduler-core/tests/tier_rank_health_tests.rs`：新增已释放 acquire 租约、已释放 switch 租约、过期未回收租约三个回归，均在未修补代码上失败。
+- 部署说明：零数据库迁移、零 `deploy/payload.json` 变更；仅 Rust 调度器变更，随控制面镜像升级后重启即可。
+
+## 1.4.271 — 2026-11-29 · CRAG 本地能力拒绝不再冷却健康节点（外部贡献）
+
+- **本地创建的能力拒绝按 `request_protocol` 上报，不再让健康节点进入冷却（#2106，外部贡献 `DNAlec`）**：零注入要求在旧版 CRAG 槽位上做空提示替换时，`prepareCragPrintBody` 会在推理前本地拒绝；此前 `FailoverRunner` 把它当作 `transport` 报给 Rust，尽管 Node 策略明确要求不冷却，健康节点仍被冷却。
+  - `src/lib/pool/failover-runner.mjs`、`src/lib/protocol/crag-print-prompt.mjs`：用私有 `WeakSet` 标记本地创建的能力错误，并以 `request_protocol` 上报；保持 HTTP 503、错误码与直接切换到兼容槽位的行为。上游响应或抛出的同名错误码拿不到这个豁免。
+  - `scheduler/crates/scheduler-proto/src/types.rs`、`scheduler-core/src/health.rs`：新增对应的 Rust 请求故障类别，本地校验既不能制造、放大，也不能清除节点健康惩罚；已有的真实冷却保持不变。
+  - **行为变化，升级前请知悉**：Node 与调度器需要一起升级；控制面镜像从源码构建调度器，所以随镜像升级即可，不要单独替换其中一个。
+  - 测试：`test/unit/crag-local-capability-runtime.test.mjs`（新增）、`crag-opt2a-scheduler-m1b-joint.test.mjs`、`scheduler-core/tests/tier_rank_health_tests.rs`。覆盖本地拒绝后仍能同时持有两个并发租约、同名上游错误/传输失败/超时仍会冷却节点。
+- 部署说明：零数据库迁移、零 `deploy/payload.json` 变更；含 Rust 调度器变更，需随控制面镜像整体升级后重启。
+
+## 1.4.270 — 2026-11-29 · Gemini 基础别名与显式推理档位不再被 M3 准入误判为池耗尽（外部贡献）
+
+- **M3 准入与模型解析使用同一套默认/请求推理档位（#2108，外部贡献 `DNAlec`）**：此前 Gemini 请求解析与 M3 兼容性闸门各自取默认/请求档位，基础别名（如 `gemini-4-hydrogen`）即使默认变体存在也可能被当作池耗尽拒绝；显式指定的非默认档位同样会被误拒。
+  - `src/lib/gemini/scheduler.mjs`、`src/lib/scheduler/scheduler-runtime.mjs`：把请求的推理档位传给 M3，并复用现有模型解析器、默认档位策略与账号目录判定兼容性；模型、属主、API 密钥与允许节点的限制保持不变，**不改变配额准入**。
+  - 测试 `test/unit/scheduler-gemini-alias-regression.test.mjs`（真实调度器回归）覆盖：基础别名、仅 high 账号的显式 high 档位、缺失默认变体、不存在的模型，以及属主/密钥/节点范围隔离。
+- 部署说明：本次改动零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；升级后重启控制面即可生效。
+
+## 1.4.269 — 2026-11-28 · Stage 1 10K RPM 热路径与 PG/Redis I/O 优化（含 PG 迁移 `012`）
+
+- **Stage 1 高并发热路径与 PG/Redis I/O 深度优化（#2129）**：针对 Phase 0 真 PostgreSQL 18.6 + Redis 8 20K 回放基准归因的 Top 5 主线程 `Atomics.wait` 阻塞与日志写放大瓶颈，完成三路并行重构（100% 兼容 SQLite 与无 Redis 降级）：
+  - **调度器 L1/L2 精简快照与双 PK 索引查询**：`AccountRuntimeRepo.schedulingSnapshot()` 移除 `COALESCE(a.id, r.account_id) IN (json_each(?))`，改写为双 PK 索引子查询 `FULL JOIN` 并新增异步 `pgPool` 批量加载器；`SchedulerCache` / `SchedulerSnapshotCache` 实现 2s 新鲜 / 10s SWR 宽限 + Redis L2（`sched:snapshot:v1` + `sched:rev`）+ 单飞后台刷新与跨实例 Pub/Sub 失效；`SchedulerRuntime` 移除 200-VM 同步循环，稳态 O(1) 读取共享快照并在 PG 模式走异步 `pgPool` `UNNEST` 批量排干。
+  - **热路径 `Atomics.wait` 清零（配额 / 调度 / Sticky / 并发批量读）**：`ConcurrencyCache.getBatchConcurrency()` 叠加 200ms 进程内短 TTL 缓存 + Promise coalescing (`singleflight`) + `{ fresh: true }` 绕过；`AccountQuota` 移除 `_batchAllocsStmt` `ROW_NUMBER()` 全表扫 `account_allocations`，改为进程内每账号 5 条近期分配环 + PG 异步 `CROSS JOIN LATERAL` 索引查询，`ingestHeaders()` 改为 L1 + Redis Hash 原地更新 + Dirty-Set `1000ms` 异步 `pgPool` `UNNEST` 合批刷盘（仅 429 / 耗尽 / 超安全线等高危态触发跨实例 `bumpRevision()` 失效，常规刷盘不触发调度与面板缓存雪崩），并接线 `src/server.mjs` 启停与优雅关停排干；`PoolScheduler` 与 `StickyRouter` 在 PG 模式全面走 Redis 优先 + 异步 `pgPool` 与共享调度快照。
+  - **`PgLogWriter` `UNNEST` 通道池、安全索引瘦身（PG 迁移 `012`）与实时态 50ms 微批**：`PgLogWriter` 升级固定参数 `UNNEST` 批写（`usage_logs` 76 列 / `request_attempts` 28 列 / `request_log_debug` 3 列，严格对齐 PG 18 类型）+ 多并发 writer 通道池 + 事务级 `SET LOCAL synchronous_commit = off`（`VM2API_LOG_SYNC_COMMIT` 可配）；新增线上安全幂等迁移 `012_optimize_usage_logs_and_attempts_indexes.sql`，删除 `request_attempts` 重复索引 `idx_request_attempt_request`、将 `usage_logs` 二级索引由 18 压降至 9（7 全量 + 2 部分索引）、补齐 `account_allocations` 复合索引 `idx_alloc_account_id_desc (account_id, id DESC)`；`LiveLogCache` 升级 50ms/64 条微批 Pipeline 并在 `closeCacheRuntime()` 停机前排干；`/api/panel/request-logs/stats` 在 15s SWR 缓存外实时叠加 `pg_log_writer` / `inflight_count`。
+  - **真 PG 18.6 + Redis 8 基准复测**：4 实例 1200 RPM（100K 上下文 ~403KB/req，200 VM）下 0% 代理错误吞吐由基线 ~240–300 RPM 提升至 **1,134.2 RPM**（~4.7–5×），主线程 `Atomics.wait` 由 636–963 次/req 降至 **26.77 次/req**（↓24–36×），面板 `dashboard` p95 由 15.8s 降至 **4.89s**，闭环校验 4/4 全绿（`usage_logs` 0% 丢失、`api_keys` 账单 0 误差、`PgLogWriter` 0 丢 0 错、Redis `live:inflight` 0 孤儿）。
+- 部署说明：包含 **PostgreSQL 迁移 `012_optimize_usage_logs_and_attempts_indexes.sql`**（控制面启动时自动幂等应用，仅清理重复/低效索引并新增 `idx_alloc_account_id_desc`，SQLite 不受影响）；零 Rust 变更、零 `deploy/payload.json` 变更；升级后重启控制面即可生效。
+
+## 1.4.268 — 2026-11-28 · fork 会话与父会话转发相同的 Bash 历史命令，恢复 fork 首轮的提示缓存复用（外部贡献）
+
+- **保留客户端回传的 Bash 命令，使父会话与 fork 的历史前缀一致（#2124，外部贡献 `Gitforxuyang`）**：同一段 Bash 历史在父会话与新 fork 中此前可能被转发成两种文本，导致 fork 首轮无法复用父会话的提示缓存。例如模型返回 `cd /example && pwd`，客户端随后在工具调用历史里回传 `pwd`：父会话命中工具调用回放记录，会补回目录前缀、转发 `cd /example && pwd`；新 fork 没有这条记录，转发 `pwd`。命令位于历史前部时，缓存前缀就此分叉，后面再多相同消息也无法命中。
+  - `src/lib/protocol/issued-tool-replay.mjs`：回放工具块时，对 `id` 与名称都匹配、且客户端回传了字符串 `input.command` 的 Bash 调用，保留客户端回传的命令，而不是用服务端记录的命令覆盖。回放块来自每次从存储字符串重新解析出的副本，不会改写存储的记录；非 Bash 工具、`id` 不匹配的调用行为不变
+  - **行为变化，升级前请知悉**：对 Bash 调用，父会话转发给上游的 `input.command` 现在是**客户端回传的命令**，不再是服务端记录的原始命令；两者不同时（如上例），父会话的历史文本会从 `cd /example && pwd` 变为 `pwd`。这是为了让父会话与 fork 一致而有意为之
+- **补记：#2122 已随 `1.4.267` 发出，当时的发布说明遗漏了它**。`1.4.267` 的二进制与源码中包含该修复（`unrestCodexNode`），但 `1.4.267` 的说明只写了 #2121：
+  - **Codex 重新授权后清除 Rust 调度器侧的节点惩罚（#2122，Fixes #2086）**：吊销的 Codex 凭据会把节点按 `oauth_revoked`、`until = MAX_SAFE_INTEGER` 永久停放；重新授权此前只清了 JS 侧（`clearOpenAIAccountHold`），没清 Rust 调度器自己的惩罚，所以额度查询正常、派发却一直报 `pinned node codex_vm:… is busy`，要重启调度器才恢复。现在 Codex 凭据导入（`commitImportedCodexVm`）与令牌刷新成功路径会同步调用新增的 `PoolScheduler.unrestCodexNode`（`unrestVmNode` 因硬编码 `claude_vm` 清不到 Codex 节点，其契约不变）
+  - 已知边界：未在真实 Codex 账号上复现；「吊销会让 Rust 持有惩罚」这一环是读 `handle-codex.mjs` 与 `health.rs` 推断的
+- 部署说明：本次改动零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；升级后重启控制面即可生效。
+
+## 1.4.267 — 2026-11-28 · 优化 Claude Code ↔ CRAGGemini 原生边界并钉选 `0.5.5` 签名载荷
+
+- **优化 Claude Code 与 CRAGGemini 边界并钉选 `payload-2026.11.28-gemini-0.5.5`（#2121，配套 `antigravity-cli-proxy#25`）**：围绕 Claude Code 稳定直连原生 Gemini（如 `gemini-vm/gemini-4-hydrogen-high`），系统性收敛跨仓协议契约、空转容错、会话粘性与工具历史保真：
+  - **跨仓能力协商与无损直传**：`/infer-target` 与 `direct-client.mjs` 同时协商 `/internal/health` 的 `capabilities` 数组与 `protocol_capabilities` 对象（旧内核自动兼容回退）；新增 `X-Craggemini-Wire-Protocol`（`anthropic` 零转换直传、`/v1beta` `gemini` 无损保留 `thought`）、`X-Craggemini-Provider-Result: 1`（消费并严格剥离 `event: kin_provider_result` / `x-kin-provider-result`，统一 uncached `input_tokens` 与 `total_tokens = in + cache + out` 计费口径）及 `X-Craggemini-Session-Reset: 1`；直传路径剥离客户端可控内部字段并锁定网关配置的 `system_prompt_mode`。
+  - **空转拦截、预提交缓冲与 409 恢复**：延迟 `message_start` 并引入 15s thinking 预提交缓冲（提交后才发保活心跳，切号前重置缓冲防串帧）；拦截空可见输出、`provider_complete=false` 与异常 `finishReason`（`MALFORMED_FUNCTION_CALL`/`UNEXPECTED_TOOL_CALL`/`TOO_MANY_TOOL_CALLS`/`OTHER`，已见有效工具调用时保持 `'tool'`）为可切换 502 且不误触发 `unschedulable_on_502`；全量 409 冲突码归类为 `gemini_session_conflict`；提升默认 `timeout_ms=300000`、`idle_timeout_ms=180000`、`TURN_TIMEOUT=305`、`shm.request_mb=16` 与请求体上限 `64 MiB`。
+  - **会话粘性与多租户隔离**：修复无头 `/v1beta` 非探测首轮 T1→T2 `identity_id` 漂移（短探测/纯 `<system-reminder>` 维持随机 UUIDv4）；出站 `conversation_id` 改为按租户、分组池与 API 密钥隔离的确定性 `cs_<sha256>`（故障/409 恢复派生 `:r<epoch>`，`derived_*` 并发 409 隔离至独立随机会话且不发 reset）；全量扫描尾部 `user` 消息提取 `continuationCallIds` 并通过 `pinNodeKey` 钉入 Rust 调度器。
+  - **工具历史保真与 CC 路由放行**：能力门控去 `\u200B`（旧内核默认维持 `sanitizeNativeTuiText`，新内核关闭斜杠转义）；保留 `tool_result.is_error`、`/v1beta` 原始 `functionResponse` 键、`[tool_result, text]` 单 `user` turn、跨文本 `thoughtSignature`、附件归属与 `anyOf`/`oneOf` 说明；`/v1/messages` 与 `/v1/messages/count_tokens` 放行任意 `<prefix>/` Gemini 模型、`master` 密钥及绑定含 Gemini 成员分组池的受管密钥，修复 `targetPlatform === null` 误判 `hasOwnedVm=true`。
+  - **载荷钉选与文档同步**：`deploy/payload.json` 的 `geminiDefaultLinuxAmd64` 更新至 `payload-2026.11.28-gemini-0.5.5`（CRAGGemini `0.5.5`，零密钥轮换，公钥 `f6e3ef3a...` 与官方 `agy` 摘要不变），同步更新 `docs/gemini-host.md`。
+- 部署说明：本次改动相对 `1.4.266` 零数据库迁移、零 Rust 变更；更新了 `deploy/payload.json` 中的 `geminiDefaultLinuxAmd64`（`payload-2026.11.28-gemini-0.5.5`）及宿主脚本 `scripts/gemini*.py`，升级时需同步更新控制面镜像、宿主脚本与 CRAGGemini `0.5.5` 签名载荷（若暂未同步新载荷，vm2api 能力门控自动兼容旧版 `0.5.4` 载荷）。
+
+## 1.4.266 — 2026-11-28 · 修复 PG 18 账单批写类型冲突、恢复清全缓存与断连在飞孤儿，新增 20K 回放基准套件
+
+- **修复 PostgreSQL 18 + Redis 8 真实闭环验证暴露的 3 项缺陷（#2119）**：承接 `1.4.264`（#2102）后的真库端到端与压测验证，根治以下 3 个问题：
+  - **`api_keys` 批写 PG 18 参数类型冲突与空串强转**：`ApiKeyStore._applyUsageBatchToPg` 统一将 `$1` 绑定为 `$1::text`，仅在 `EXTRACT(EPOCH FROM ...)` 中使用 `($1::text)::timestamptz` 与 `NULLIF(k.window_*_start, '')::timestamptz`，避免 PG 18 类型冲突及空串强转报错导致账单清零；`flushPendingUsage()` 保留 `readdDirtyKeyUsage` 防丢语义并补充失败计数/最近错误（`usageFlushStats()`）与 30s 节流 `console.error`；`startUsageFlusher()` 改为单 tick 最多排干 16 批（每批 200 keys，防重入）
+  - **备份恢复清全缓存与本地快照**：在 `src/lib/cache/index.mjs` 新增并导出 SSOT 方法 `invalidateAllCaches()`（覆盖 `apikey:`、`billing:`、`sched:`、`dash:`、`entity:`、`risk:`、`live:` 全部 7 前缀，清理 `dashboard.snapshotCache`、`liveLogs`、`apiKeys.negCache`、`scheduler.snapshots`，并通过 `registerLocalCacheClearer` 联动清除 `RefusalGuardsRepo` 进程内快照）；`BackupService.restoreBackup()` 在 PG 与 SQLite 恢复分支统一调用，根治恢复后读出旧脏用户
+  - **`vm2api:live:inflight` 断连孤儿清理**：`RequestLogStore` 新增幂等 `bindLifecycle()` / `abort()`（监听 `req` `aborted`、`req` `close` 仅 `!req.complete`、`res` `close` 仅 `!res.writableFinished` 并预检已断开请求），`handleProtocol` / `handleSearch` / `handleImages` 增加 `try/finally` 退出兜底并保持 `res.on('finish')` 兼容，确保超时断连或异常早退时 `vm2api:live:inflight` 与 `vm2api:live:sess:conc:*` 零孤儿残留
+- **新增 20K RPM × 100K 上下文脱敏回放基准套件与 Phase 0 基线报告（#2116）**：新增 `scripts/bench-20k/` 隔离压测与闭环零丢/零漂移校验脚本、合并单测 `test/unit/bench-20k.test.mjs`（20 用例）与 `docs/performance/phase0-baseline-20k-replay.md`，固化后续性能迭代标尺；离线脱敏语料置于 `.local/bench-20k/` 不入库。
+- 部署说明：本次改动相对 `1.4.265` 零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更（若从 `1.4.263` 及更早版本跨版升级，控制面启动时会自动幂等应用 `1.4.264` 的 PG 迁移 `011`）；升级后重启控制面即可生效。
+## 1.4.265 — 2026-11-28 · 账号预热面板可见性：阶段汇总、徽章与手动启停（外部贡献）
+
+- **面板显示账号预热进度并支持手动操作（#2048，外部贡献 `grain-lu`）**：账号预热爬坡引擎（`1.4.246` 引入，默认关闭 `enabled: false`）此前在面板上没有任何可见状态。
+  - **阶段与徽章**：VM 列表与详情的数据新增 `warmup` 摘要（阶段 `warming` / `paused` / `abnormal`、已累计分钟数、目标 RPM、最近一次致命错误时间），列表行显示预热徽章；仅对已进入预热的 Claude 槽位出现，Codex 槽位不适用
+  - **手动操作**：新增 `POST /api/panel/vms/:id/warmup`（手动开始/重新开始，可带 `target_rpm`）与 `POST /api/panel/vms/:id/warmup/graduate`（立即毕业，沿用自动毕业的同一路径恢复分档/默认限流）；Codex 槽位返回 `400`，不在预热中的槽位毕业返回 `409`
+  - **「异常」阶段真正可达**：监控循环遇到窗口内的致命错误时现在会落盘 `last_fatal_at` 并记事件，而不是只打日志；窗口内去重（`fatal_window_hours`），持续故障下每个窗口只写一次盘、不会灌满事件历史，「异常」状态不闪烁
+- 部署说明：本次改动零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；预热引擎默认仍是关闭的，未开启预热的部署不会看到任何变化；升级后重启控制面即可生效。
+
+## 1.4.264 — 2026-11-28 · PostgreSQL + Redis 热路径与实时日志 I/O 优化（含 PG 迁移 `011`）
+
+- **缓存底座、面板读、请求热路径、日志批写四块性能优化（#2102）**：针对 PostgreSQL + Redis 部署，减少面板查询与请求热路径上的同步 PG 往返、修复缓存失效缺陷、把日志落库改为异步批写。
+  - **缓存底座**：`MultiTierCacheClient` 的 L2 前缀失效真正清除远端 Redis 键、L1 回填对齐 Redis 剩余 TTL；新增 SWR、进程内 `SnapshotCache`（含 ETag）、`DashboardCache` 分布式 Leader 锁、`EntityCache`（面板用户、分组费率、配置、池授权、VM 归属）与 `LiveLogCache`；常规 `api_keys` 用量更新不再触发全局 `apiKeys.invalidateAll()`；`auth/scheduler` outbox 默认不再写入
+  - **面板读**：5 张 `usage_dashboard_*` 预聚合表接入统计查询（非整点时区、SQLite、细粒度筛选自动回退）；VM 列表消除逐账户 N+1；`/dashboard`、`/vms`、`/usage`、`/pools`、`/api-keys`、`/statistics`、`/billing` 等高频接口接入 SWR / SnapshotCache / ETag(304)，面板与调度池写操作后精准失效
+  - **请求热路径**：`/v1/*` 鉴权走 L1+L2 缓存与有界负缓存；用户并发、RPM、Sticky、`AccountQuota.snapshot()`、拒答封禁、Thinking 签名查写由 Redis/内存优先；**`api_keys` 用量稳态改为 1.5 秒合批写回**，命中 USD / 请求数 / 消费窗口边界时同步直写以防透支；`server.mjs` 补齐优雅停机排干顺序
+  - **日志**：PG 引擎下新增 `PgLogWriter`（多行批写、故障隔离、自动分片避开 65535 参数上限、满队直写不丢日志、停机排干），日志页新增在飞（in-flight）实时展示与稳定行键；`usage_logs` 保留策略清理改为 `ctid` 分批
+  - **PG 迁移 `011_drop_duplicate_usage_logs_indexes.sql`**：幂等 `DROP INDEX IF EXISTS`，删除与 `idx_reqlog_ts`、唯一 `idx_reqlog_reqid` 重复的 `idx_reqlog_cost_ts`、`idx_usage_logs_request_id`；SQLite 不受影响
+- **升级前请知悉（已知未验证项）**：
+  - 作者在合并说明中确认**未在真实外置 PostgreSQL + Redis 上跑端到端与压测**，合并后另有 1 个依赖真实 PG 的用例被跳过；该版本已按项目负责人的决定合并，建议先在灰度/预发环境验证后再全量升级
+  - **多实例注意**：`api_keys` 用量稳态为本进程合批、1.5 秒刷盘，额度判断基于本进程快照。蓝绿切换窗口或多副本并行时，额度临界点附近可能出现少量超发；超发量级大致取决于「实例数 × 1.5 秒内的请求量」，这是评审时的推断，**没有测试覆盖也没有实测**；对按额度计费的租户请留意
+  - 回退方式：Redis 可用 `REDIS_URL=1` 禁用，自动降级为 L1 + PG `LISTEN/NOTIFY`；SQLite 部署不启用异步 PG 日志写入
+- 部署说明：包含 **PostgreSQL 迁移 `011`**（升级时自动应用，仅删除重复索引，可幂等重跑）；零 Rust 变更、零 `deploy/payload.json` 变更；升级后重启控制面生效。
+
+## 1.4.263 — 2026-11-28 · 修复无参工具调用被误判为 `502 native_handoff_invalid`
+
+- **无参工具调用的空 `input_json_delta` 不再残留 `_inputJson`（#2101）**：Anthropic 在流式返回无参工具（如 `CronList`、`ListAgents`）时，会在 `content_block_start`（`input: {}`）与 `content_block_stop` 之间发一条空的 `input_json_delta`（`partial_json: ""`）。`src/lib/protocol/convert.mjs` 的 `applyClaudeSSELineToMessage` 在收尾时用 `if (block._inputJson)` 判断，空串为假值导致整段被跳过、`_inputJson` 没有删除；下游 `native-handoff.mjs` 看到 `Object.hasOwn(block, '_inputJson')` 就把这个合法的无参调用判成 `502 native_handoff_invalid: Native tool batch has invalid identity or arguments`，并让 `issued-tool-replay` 跳过记录。
+  - 现在 `content_block_stop` 只要 `_inputJson` 是字符串就收尾并删除；非空串仍走 `JSON.parse`，空串保证 `input` 为对象（`{}`）
+  - 安全边界不变：未收到 `content_block_stop` 的截断流仍保留 `_inputJson`，`native-handoff.mjs` 对此的校验没有放宽；非法 JSON 的行为也不变
+- 部署说明：本次改动零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；升级后重启控制面即可生效。
+
+## 1.4.262 — 2026-11-28 · 上游 HTTP 400 按类别清洗，对会话相关的 400 封禁该会话 10 分钟
+
+- **终态上游 400 的分类与 10 分钟会话封禁（#2081）**：请求经过 failover / 修复重试后仍以真实上游 400 结束时，网关统一经 `classifyUpstream400`（`src/lib/core/refusal-guard.mjs`）分类，并只封当前租户下的该会话 10 分钟（不封设备、不降级已有的永久封禁、保留 `hit_count`）。封禁期内同一会话的请求在前置拦截处收到不可重试的 400（`x-should-retry: false`），不再继续冲击上游。
+  - **不封会话（清洗排除）**：`account_disabled`（账号/组织被禁用或受限）、`auth_credential`（凭据/鉴权失效）、`billing_credit`（余额或额度不足）、`model_unavailable`、`gateway_local`（网关/内核本地前置拒绝）、`auto_mode_classifier`
+  - **封 10 分钟**：`policy_refusal`、`third_party_client`、`context_too_long`（`prompt is too long` 等）、`tool_pair_broken`（`tool_use` 与 `tool_result` 配对损坏）、`thinking_history_broken`、`search_or_cache_invalid`、`media_invalid`、`message_structure_invalid`、`tool_schema_invalid`、`state_reference_invalid`、`beta_or_header_invalid`，以及未能归类的 `unknown`
+  - 覆盖 Anthropic 协议、Codex（含 Search / Images / Responses WS）、Gemini 公共路由与 `count_tokens`；Gemini 拦截分支补上 `x-should-retry: false`；中间的 failover / 修复重试跳不会误封，只在终态落盘；`findBan` 修复了会话封禁的过期判断
+  - 运营可见：封禁原因为 `upstream_400:<category>`，日志详情与风控面板显示类别与动作（`upstream_400_action`）
+- **行为取舍，升级前请知悉**：该功能随「封锁拒答会话」开关**默认开启**（设置项 `refusal_session_block_enabled`，在「前置 → 拒答与封禁」可关闭）。Claude Code 遇到 `prompt is too long` 的标准恢复是「压缩上下文后用同一会话 id 重发」，在该设计下这次重发会在 10 分钟内收到不可重试的 400，`tool_pair_broken` 同理；`max_tokens` 超限当前归入 `unknown`（同样封 10 分钟）。如不希望如此，关闭该开关即可。
+- 部署说明：本次改动零数据库迁移（沿用既有会话封禁表，无 DB 迁移）、零 Rust 变更、零 `deploy/payload.json` 变更；升级后重启控制面即可生效。
+
+## 1.4.261 — 2026-11-28 · 文档：vm2api 与 CRAG V4 的协议边界；内核目录标注历史 V4 载荷的升级建议
+
+- **`vm2api` ↔ CRAG 协议与整流边界文档与内核目录 label（#2093）**：
+  - `docs/PROTOCOL.md`：「CRAG native V2 部署边界」更新为「CRAG Native V4 部署与协议边界」；新增「`vm2api` ↔ CRAG 协议与整流边界（Claude Code `2.1.321`）」，写明网关入口的协议转译、第三方 `system` / `role=system|developer` 文本搬迁、CRAG 最终出口 `2.1.321` 结构整流（`src/lib/protocol/crag-321-rectifier.mjs`）与槽内 CRAG 的职责划分；新增「历史 CRAG V4 载荷升级策略（`3.1.26`–`3.1.30` → `3.1.31`）」
+  - `src/lib/admin/kernel-catalog.mjs`：仅更新 `CRAG_PINNED_RELEASES` 中 `3.1.31`（标注「推荐」）与 `3.1.30` / `3.1.29` / `3.1.27` / `3.1.26`（标注「历史·建议改用 3.1.31」）的展示 `label`；所有 `tag` / `size` / `sha256` / `manifestSha256` 保持不变，不覆写历史 Release 的不可变附件
+- 部署说明：本次改动零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更、零协议行为变更；仅文档与面板内核列表中的展示文字，升级后重启控制面即可。
+
+## 1.4.260 — 2026-11-28 · CRAG 出口新增 Claude Code 2.1.321 结构整流器
+
+- **CRAG 最终出口统一执行 2.1.321 结构整流（#2089）**：新增 `src/lib/protocol/crag-321-rectifier.mjs` 作为单一真值，在 `prepareCragRequest`（严格官方透传与非严格/第三方两条分支）以及 `count_tokens`（`user-count-tokens.mjs`、`go-worker-client.mjs` 的 `countTokensViaKernel`）出口调用，把不合法或版本漂移的结构改写成 2.1.321 的合法等价形态，而不是放行到上游触发 400。
+  - **合法请求零修改**：已满足结构与 `cache_control` 不变量的请求原引用返回，不破坏官方缓存前缀与续传哈希；仓库内真实官方抓包夹具（2.1.303 骨架）在严格与非严格模式下均零修改且幂等
+  - **`role: "system"` 整流**：非指令的 `role: "system"` 不能位于首位，必须紧跟 `user`（或以服务端 `*_tool_result` 结尾的 `assistant`）之后；首部的 `tool_addition(tool_definition)` 提升到顶层 `tools[]`（按 `name` 去重），首部纯文本提升到顶层 `system[]`，`tool_removal` / `tool_reference` / `clear_at` 延后到首条 `user` 之后；中段与尾部的违规系统回合延后或前置 `user("continue")`；连续的非指令系统回合合并；`role: "developer"` 归一为 `system`；directive-only 的空 `system` 回合保留
+  - **非 `system` 回合中的工具块**：`user` / `assistant` 内的 `tool_addition` / `tool_removal` 抽出为合法的 `role: "system"` 回合
+  - **字段整流**：`thinking.budgetTokens` → 整型 `budget_tokens`；`output_config.effort` 清理并小写；`output_config.format` 的 object schema 补 `additionalProperties: false`；剥离 `annotations`；整流后统一执行 `repairCacheBreakpoints`（修复 `thinking.cache_control`、超 4 个断点与重排引发的 `5m → 1h` 倒挂）；`canonicalRequest` 校验 `tool_choice` 时识别内联 `tool_definition`
+  - **作用范围**：仅 CRAG 原生路径（`cragPrint` 为真）；`cli-node` 路径不经过整流器，输出保持不变
+- **测试修复（#2092）**：`go-worker-client.test.mjs` 的「worker canonicalizes passthrough bodies before either kernel」此前对两条内核路径共用同一期望，#2089 合入后在 dev 上失败 1 例；现按 `cragPrint` 分路径断言。纯测试改动，无用户可见变化
+- 部署说明：本次改动零数据库迁移、零 Rust 变更、零 `deploy/payload.json` 变更；协议层改动随控制面重启生效，CRAG 内核载荷字节未变。
+
+## 1.4.259 — 2026-11-28 · V4 协议纯度收口（内联 `tool_choice`、首部 `role: "system"` 控制回合）与 CRAG `3.1.31` 钉选
+
+- **内联工具与首部系统控制回合的协议不变量收口（#2085）**：
+  - `src/lib/protocol/model-policy.mjs`：`validateToolChoice` 识别 `body.messages` 中内联的 `tool_addition`（`tool.type === 'tool_definition'`）工具，`tool_choice`（`auto` / `any` / `tool`）指向内联定义的工具时不再在入口被误判为 400
+  - `src/lib/protocol/crag-whitelist.mjs`：`tool_choice.type === 'tool'` 只匹配顶层 `tools` 或内联 `tool_addition (tool_definition)`，缺少定义的裸 `tool_reference` 会被拒绝
+  - `src/lib/protocol/sanitize.mjs`：首部 `role: "system" | "developer"` 回合只上提纯文本块，`tool_addition` / `tool_removal` / `tool_reference` 等协议块原位保留；非空的首部 `clear_at` 回合保持原位且多遍处理幂等，空的 `clear_at` 回合不再绕过首部 user 守卫；`mergeConsecutiveAnthropicMessages` 新增 `preserveConsecutiveSystem` 选项
+  - `src/lib/protocol/outbound-attempt.mjs`：第三方 `role: "system"` 折叠时保留相邻系统控制回合各自的消息级 `cache_control`，不再合并成一回合
+  - `src/lib/protocol/anthropic-policy.mjs`：收紧内联 `tool_definition` 守卫（非数组、`name` 非空、未改动时不克隆、`tool_definition` 提前返回）
+- **CRAG `3.1.31` 载荷钉选（#2085，配套 `dofastted/crag#44`）**：`deploy/payload.json` 的 `crag_release` 升级至 `payload-2026.11.28-crag-3.1.31`，并在 `src/lib/admin/kernel-catalog.mjs` 注册 `3.1.31`（收口 `wire.rs` Beta SSOT、门控 diagnostics 注入、移除重复的 runtime beta 推导）；零密钥轮换，沿用现役 `issuer_public_key_id=9dbb4bc2…` / `payload_key_id=835451e2…`，CRAGGemini 载荷不变，`3.1.30` 及更早版本保留可回退
+- 部署说明：本次改动零数据库迁移、零 Rust `kin-scheduler` 变更；`deploy/payload.json` 仅更新 CRAG 载荷（`crag-v2` 三个资产与 `crag-v2-licensed-amd64.tar.gz`），`kin-kernel` / `cli-node` / `wrap-cli` 与 CRAGGemini 字节未变，既有 `wrap` / Codex / 老 `kincli` 槽位预期 **`SLOT_SYNC=skip`**；需要在 CRAG 槽位使用 `3.1.31` 时，按内核目录单独安装或切换。协议层改动随控制面重启生效。
+
 ## 1.4.258-nekocloud.1 — 2026-11-28 · 合并上游 v1.4.258 与 CRAG 本地能力错误归因修复
 
 - 合并上游 v1.4.256–v1.4.258，采用 502 临时停调度标记十分钟过期、Gemini 独立熔断配置、多租户代理与目录过滤、上游错误语义及 V4 headless 容量修复。
@@ -35,6 +201,32 @@
   - 10 分钟为固定默认值，未做成配置项；issue 中「面板取消进行中的授权」一项未处理（独立接口，另行跟进）
 - 部署说明：本次改动零数据库迁移、零 Rust 变更、零前端改动；升级后重启控制面即可生效，已被 502 标记的账号会在各自 `at` 满 10 分钟后自动恢复。
 
+## 1.4.258 — 2026-11-28 · 控制面 Gemini 熔断改按 `gemini.pool.circuit_*` 生效
+
+- **控制面 `gemini:<环境 id>` 单元熔断跟随 `gemini.pool.circuit_*`（#2084，外部贡献）**：此前 `gemini.pool.circuit_failure_threshold` / `circuit_open_ms` 只通过 `apply-policy` 下发给 CRAGGemini 内核，控制面这一层的 Gemini 环境熔断实际借用的是 Claude 的 `pool.circuit_*`——在面板里改 Gemini 的熔断阈值（包括设为 `0` 关闭）对控制面不生效，环境详情里显示的 threshold / open_ms 也是 Claude 的值。
+  - `src/lib/pool/unit-circuit.mjs`：新增按 id 前缀的作用域 `configureScope` / `clearScope` / `settingsFor`，`inspect` / `admit` / `recordFailure` / `view` 按单元所在作用域取阈值与冷却时长，取最长匹配前缀，无匹配时用全局值；作用域阈值为 `0` 时该作用域不熔断（不计失败、始终放行、面板显示 closed）
+  - `src/lib/admin/routing-runtime.mjs`：`configureUnitCircuit` 在配置全局值后，用 `normalizeGeminiRouting(routing.gemini).pool` 配置 `gemini:` 作用域；保存路由时 `body.pool` 或 `body.gemini` 任一存在即重新配置（此前只看 `body.pool`）
+  - Claude 单元仍按 `pool.circuit_*`，不受影响；两边保持默认 `3 / 30000` 时行为不变
+- 部署说明：本次改动零数据库迁移、零 Rust 变更、零前端改动；升级后重启控制面即可生效，若运营曾在面板把 Gemini 熔断阈值设为 `0`，升级后控制面这一层才会真正关闭 Gemini 熔断。
+
+## 1.4.257 — 2026-11-28 · Gemini 多租户代理出口隔离、上游错误语义保留与 V4 headless 容量对齐
+
+- **Gemini 多租户代理出口隔离与目录过滤（#2079）**：
+  - `src/lib/gemini/routes.mjs`：`proxyEgressOptionsFor` 在取认证信息前先做租户归属校验——租户环境只能用平台共享代理或自己的代理，平台环境只能用无归属代理，别的租户的代理一律返回 `null`；`warmGeminiEnvironments` 与 `createGeminiTerminal` 按环境归属解析代理与 `egress_options`，租户环境的预热与终端不再丢失出口选项
+  - `src/lib/admin/catalog-monitor.mjs`、`src/lib/admin/panel-routes.mjs`、`src/server.mjs`：`syncGeminiCatalog` / `createCatalogMonitor` 经 `resolveGeminiProxyEgressOptions` 把 `egress_options` 带到模型目录拉取
+  - `src/lib/gemini/scheduler.mjs`：对外部传入的 `catalogSnapshot` 增加 `ownerScope` 与 `allowedEnvIds` 过滤，托管号池路径行为不变
+- **上游错误语义保留（#2079）**：`mapUpstreamError` 新增 `crag_prompt_too_large`（400）、`pool_forbidden`（403 `permission_error`）、`crag_prompt_replace_empty_unsupported`（503 `overloaded_error`，不可重试）并补入 `STRICT_LOCAL_GATEWAY_CODES`；旧槽位抛出 `crag_prompt_replace_empty_unsupported` 时保留 503 语义，混合池内直接切换到支持的节点，耗尽时向客户端保留 503（`src/lib/core/errors.mjs`、`src/lib/pool/{upstream-error-policy,failover-runner}.mjs`）
+- **V4 headless bridge 容量对齐（#2079）**：槽位持久化并透出 `capabilities` / `kernel_generation` / `transport`（`kernel-install.mjs`、`vm-registry.mjs`、`kernel-catalog.mjs`），`isHeadlessBridgeSlot` 识别 `kernel_installation.transport === 'headless_bridge'` 与 `kernel_generation >= 4`；容量对账器、看门狗、`seatCapOf` / `seatCapForVm` 与 `/api/panel/pools` 统一按同一份能力计算有效槽位数，避免面板座位数与内核实际容量不一致
+- 部署说明：本次改动零数据库迁移、零 Rust 变更；升级后重启控制面即可生效，V4 内核槽位的座位上限会按其声明的能力重新计算。
+
+## 1.4.256 — 2026-11-28 · Gemini 单次上游 502 不再把健康账号永久摘出调度
+
+- **瞬时 `upstream_502` / `proxy_502` 的 unschedulable 标记 10 分钟后自动过期（#2077，Fixes #2049）**：此前一次上游 502 会把 `settings.gemini_slot_prefs[envId].unschedulable` 持久化，而全仓没有任何自动清除路径（周期检查的自动恢复只覆盖 `reauth_required` / `verification_required` / `location_unsupported` / `ineligible`），健康账号因此被永久摘出调度，所有 Gemini 请求返回 `429 gemini_pool_overloaded`，只能手动 `recover`。
+  - `src/lib/gemini/slot-prefs.mjs`：`get()` / `resolved()` / `all()` 读取时判定，瞬时原因的标记距其 `at` 满 10 分钟即过期，并从存储中删除；新的 502 会重新计时；升级前已落盘的旧 502 标记按其既有 `at` 过期，无需迁移
+  - 确定性状态（`reauth_required`、`verification_required`、`location_unsupported`、`ineligible`）与运营手动 `schedulable:false` 不受影响；`gemini.failover.unschedulable_on_502=false` 仍可整体关闭该标记行为
+  - 10 分钟为固定默认值，未做成配置项；issue 中「面板取消进行中的授权」一项未处理（独立接口，另行跟进）
+- 部署说明：本次改动零数据库迁移、零 Rust 变更、零前端改动；升级后重启控制面即可生效，已被 502 标记的账号会在各自 `at` 满 10 分钟后自动恢复。
+
 ## 1.4.255-nekocloud.1 — 2026-11-28 · 合并上游 v1.4.255 与 Gemini 本地工具错误归因修复
 
 - 合并上游 v1.4.247–v1.4.255，采用上游 M3 调度规则恢复、节点冷却可视化、CRAG 3.1.30 工具兼容与 Codex 传输修复。
@@ -43,6 +235,84 @@
 - 升级包含上游 SQLite 073 / PostgreSQL 010 迁移：既有 API 端点的 body_policy 从 persona 回填为 caller；需项目提示词注入的端点升级后可显式切回。
 - Node 控制面和 Rust 调度器须配套更新（新增 request_protocol 错误类型）；裸机部署需先运行 npm run build:scheduler。未调整 Gemini 空闲超时或 CRAGGemini 0.5.4 载荷。
 - 合并验证：37 个后端测试文件中 576 项通过、2 项按环境条件跳过；Rust 132 项、前端 1,318 项通过，Clippy、格式检查及前端/调度器构建通过。
+
+## 1.4.255 — 2026-11-28 · 虚拟机面板透出 Rust 调度器 `node_cooldown`，测试链接给出准确原因
+
+- **面板显示与调度器一致：`node_cooldown` 不再被当成「可用」（#2069，Fixes #2057）**：Rust `kin-scheduler` 在连续上游拒答（如 `content_filter_refusal`）等情形下会让槽位进入节点级冷却并将其排除出派发，状态落在 `scheduler_node_penalties`，但面板此前只读 JS 侧的运行时冷却，于是该槽仍显示「可用 / 正在接单」、`diagnose` 全绿。
+  - `src/lib/scheduler/scheduler-runtime.mjs` 新增只读的 `activeNodePenalties()`，`src/lib/pool/pool-scheduler.mjs` 暴露为 `nodePenalties()`：仅取 `claude_vm`、节点级（`model_scope='*'`）、有时限的惩罚，模型级与永久惩罚不计入冷却
+  - `src/lib/admin/panel-api.mjs` 的 `enrichVm` 将其并入 `cooldown_until` / `cooldown_reason`（`node_cooldown:<原因>`），槽位在 `/#/vms` 归入受限区并显示「冷却中」，「清冷却」入口随之可用（既有的 `cooldown/clear` 会同步解除 Rust 节点冷却）；列表与详情新增 `node_cooldown: { until, reason, left_ms }`；Codex 槽不受影响
+  - `src/lib/admin/vm-test-chat.mjs`：测试链接的 pin 请求被调度器拒绝且该槽确在冷却时，返回 `code: node_cooldown` 与剩余分秒，调度器原文保留在 `upstream_message`，不再显示笼统的 `pinned node ... is busy · upstream_overloaded`
+- 部署说明：本次改动零数据库迁移、零 Rust 变更、零前端改动（前端已按 `availability` / `cooldown_until` 分区）；升级后重启控制面即可生效。
+
+## 1.4.254 — 2026-11-28 · 热修：`role: "system"` `tool_addition`/`tool_removal` 400、内联工具改写与 CRAG `3.1.30` beta 兼容性修复
+
+- **修复中转/第三方流量触发 `400 messages.*.content: 'tool_addition'/'tool_removal' blocks are only permitted within role: "system" messages` 及重构兼容性回归**：
+  - **收口第三方 `role: "system"|"developer"` 折叠路径（`src/lib/protocol/{third-party-system,outbound-attempt}.mjs`）**：`foldThirdPartyRoleSystemMessages` 统一复用 `extractThirdPartySystemMessages`（SSOT），仅搬迁纯文本块到 `messages[firstUser]`，完整保留 `tool_addition` / `tool_removal` / `tool_reference` 非文本块与 `output_config` / `clear_at` / `cache_control` 回合控制原位留在 `role: "system"`。
+  - **首条 `role: "system"` 工具控制回合保留（`src/lib/protocol/sanitize.mjs`）**：`normalizeAnthropicMessages` 对首条 `user` 之前的 `role: "system"` 消息保留 `tool_addition` / `tool_removal` 块在 `role: "system"`（混合文本仍上提至顶层 `system`），且不再误插 `{ role: 'user', content: '.' }`。
+  - **内联工具名与描述统一改写与白名单放行（`src/lib/protocol/{anthropic-policy,crag-whitelist}.mjs`）**：`scrubToolReferenceFields` 同步改写 `tool_addition.tool.definition.{name,description}` 并将内联声明纳入 `toolByName`/`declared` 索引后再对齐 `tool_choice.name`；`sanitizeCragBodyWhitelist` 在校验 `tool_choice: { type: 'tool', name }` 时识别消息中 `tool_addition` 声明的内联工具。
+  - **官方 `count_tokens_v1` 请求头透传（`src/lib/protocol/user-count-tokens.mjs`）**：经严格校验的官方 Claude Code 流量调用 `count_tokens_v1` 时透传 `extractCragCallerHeaders` 与 `anthropic-beta`，第三方流量仍保持 `{}`。
+- **钉选 CRAG V4 `3.1.30` 延续载荷（`dofastted/crag#43`、`payload-2026.11.28-crag-3.1.30`，零密钥轮换）**：
+  - 修复 `wire.rs::scan_body_features` 遗漏顶层 `body.cache_control`（`1h` / `evict_on_complete` / `scope`）、`synthesize_betas` 误将 `claude-haiku-5-5` 判为旧 Haiku 及 `/v1/messages/count_tokens` 缺少按需 beta，并修复 `runtime.rs::collect_body_feature_betas` 对 `fast-mode-2026-02-01` 与 `compact_20260904` 的门控。
+  - `deploy/payload.json` 与 `src/lib/admin/kernel-catalog.mjs` 升级至 `payload-2026.11.28-crag-3.1.30`（沿用生产公钥 `9dbb4bc2…` / 载荷密钥 `835451e2…`，保留 `3.1.29` 可一键回退）。
+- 部署说明：本次热修零数据库迁移、零前端与 `bin/` 变更；更新控制面至 `v1.4.254` 并刷新宿主 `share/crag/kernels/v2/amd64/` 与共享仓 `store/crag/current -> versions/3.1.30` 后滚动重载 CRAG 槽即可生效。
+
+## 1.4.253 — 2026-11-28 · 清理 M3 切换后无人读取的号池/故障转移配置键与面板滑块
+
+- **删除 M3 切换（v1.4.243）后没有任何读取方的 routing 键（#2063）**：
+  - 移除 `pool.sticky_wait_timeout_ms`、`pool.seat_grace_ms`、`pool.seat_budget_reserve_pct`、`pool.kernel_lease_queue_grace_ms`、`pool.heartbeat_stale_ms` 与 `failover.session_queue_timeout_ms` 的默认值、归一化与 `src/config/routing.json` 条目（`src/lib/pool/{pool-scheduler,failover-runner}.mjs`）；已存有这些键的 `routing.json` 照常加载，未知键原样透传、不读也不报错，生产配置无需修改
+  - 设置页「号池」移除不再生效的「每席位预算预留」滑块与余量阶梯图、「粘性等待」滑块，排队时间线只画全局排队一条线，与 Rust 调度器立即溢出一致（`web/src/features/settings/{pool-pane.tsx,routing-draft.ts}`）；`docs/INFERENCE.md`、`docs/API.md` 同步改写，`session_queue_timeout_ms` 改指向号池级配置（`scheduler_pools.session_queue_timeout_ms`，该列未改动）
+  - 保留仍在生效的 `pool.circuit_failure_threshold` / `pool.circuit_open_ms`（`unitCircuit` 全局单例仍由 Claude 与 Gemini 调度共用）
+- 测试修复（#2066）：`test/unit/failover-runner.test.mjs` 的 mock 调度器现在与生产契约一致，识别 `skipSessionGate`；此前 #2056 合入后「batch 成员并发不串行」用例会永远等待 mock 会话锁，整文件撞到 300s 上限（dev 的推送 CI 只跑被改动的测试文件，因此未被发现）。纯测试改动，无用户可见变化
+- 部署说明：本次改动零数据库迁移、零 Rust 变更；仅删除无读取方的配置与面板控件，升级无需额外操作。
+
+## 1.4.252 — 2026-11-28 · 补回 M3 切换丢失的 238 调度规则（Fable 闸、节点闸、借号不搬 pin、续聊不跨号等）
+
+- **恢复 Rust `kin-scheduler` 切换（v1.4.243，#1994）时丢失的 v1.4.238 JS 调度规则（#2056）**：规则加在 Rust 调度器或调用它的 JS 边界上，未回退到 JS 调度；逐条对照表见 `docs/scheduler-m3-parity.md`。
+  - **Fable 闸**：`pool.fable_requires_max` 与 `model_denied_until` 恢复生效，Fable 只派到 Max 槽位，池内无 Max 时立即返回 `429 fable_requires_max`，不再把请求派到 Pro 槽后挂满 600s 才 `504`；面板角标与派发共用同一判断（`src/lib/pool/slot-model-gate.mjs`、`src/lib/admin/panel-api.mjs`）
+  - **按模型等待闸与节点闸**：冷却中的模型、Fable 族冷却、`7d_oi`、周额度拆分会跳过对应账号；代理未绑定或失配、账号停用、凭据异常、并发为 0、内核故障、离线、worker 不可达的槽位带原因排除，不再接流量（`src/lib/scheduler/{node-gates,scheduler-runtime}.mjs`，遥测新增 `schedulable` / `unschedulable_reason` / `new_sessions_blocked`）
+  - **会话与 pin 语义**：`keep_pin_on_model_gate` 借号不搬 pin 与 machine；ephemeral 请求（摘要分叉、短探针）只读地跟随本会话或父会话的 pin；`keep_session_home` 续聊出错不再跨号重放，home 槽 `slot_busy` 时等待，超时返回 `529 session_home_slot_busy`（`src/lib/pool/failover-runner.mjs`）；batch 成员按成员键粘号且不被 SessionGate 串行
+  - **耗尽保护分档**：`exhaustion_guard` 的 continuing 档只接已 pin 的续聊、stop 档整槽排除；宿主内存告急时续聊豁免新会话带
+  - **Rust 协议**：`AcquireRequest` 新增 `keep_pin_on_model_gate`、`model_gated_node_keys`、`skip_session_gate`，`NodeTelemetryUpdate` 新增 `new_sessions_blocked`，均带 `serde(default)`，旧调用方不受影响
+- 部署说明：本次改动零数据库迁移、`deploy/payload.json` 未变；包含 Rust `kin-scheduler` 变更，`v1.4.252` 的控制面镜像会随发布重新构建调度器二进制，升级后重启控制面即可生效。
+
+## 1.4.251 — 2026-11-28 · Codex 控制面对齐 `kin-codex-kernel v0.4.9`：UDS packed 增量、WS `ws_replay` 续接与实时中断
+
+- **Codex 传输与 Responses WebSocket 对齐 `kin-codex-kernel v0.4.9`（#2058）**：
+  - **UDS `/packed` 压缩与滚动增量（`src/lib/transport/{codex-kernel-client,go-worker-client}.mjs`）**：仅当 worker 状态声明 `uds_packed_v1` 能力时启用（旧内核走原路径）；发送 1 级 `gzip` 与 64B 滚动 Rabin-Karp copy-span 增量，基底缓存上限 32 MiB / 64 条 / 280s；遇到 UDS miss（`409` + `x-kin-uds-miss: 1` + `x-kin-upstream-sent: 0`）时自动以完整正文重试一次
+  - **WebSocket `ws_replay` 增量续接（`src/lib/protocol/{responses-ws,handle-codex}.mjs`）**：向内核传递 `options.ws_replay`（`{}` / `{ previous_response_id }`），请求侧保留完整展开的 `body.input`；`incomplete_details.reason === "interrupted"` 且有最终输出的回合与已完成回合一样进入连接重放缓存
+  - **实时 `response.interrupt` 转发**：`x-tap-interrupt === "websocket"` 时转发到 `POST /internal/v1/interrupt`，`204` 保持上游生成不中断，`409` 返回 `response.interrupt.failed` 且不中止连接
+  - **遥测与重试安全（`src/lib/pool/codex-slot-pool.mjs` 等）**：从客户端响应中剔除内部 `x-tap-*` / `x-kin-*` 头；`x-tap-turn-timing`（头与 trailer）记入 `logBag.hop_meta.codex_vm_timing.attempts[]`；`x-kin-upstream-sent: unknown` 时停止同账号、传输层与故障转移重试，避免重复提交
+- 部署说明：本次改动零数据库迁移；`deploy/payload.json` 未变，`kin-codex-kernel` 仍为既有钉选版本；UDS packed 仅在 worker 声明 `uds_packed_v1` 时启用，实时中断仅在内核返回 `x-tap-interrupt: websocket` 时转发，升级后无需额外操作。
+
+## 1.4.250 — 2026-11-28 · 热修：钉选 CRAG `3.1.29` 修复 V4 工具续接 `409` 死锁与 `inline-tools-2026-09-15` 缺失 `400`
+
+- **CRAG V4 内核双项热修并钉选 `3.1.29` 延续载荷（`dofastted/crag#41`、`payload-2026.11.28-crag-3.1.29`）**：
+  - **修复 `409 tool_result submission conflicts with accepted results` 死锁**：修复自 `v1.4.240`（CRAG V4 `69b9cd0`）引入的 `prepare_claim_validated` 回归——原 V3 `claim_batch_with_digest` 的 `ToolTombstone::Replay => 409` 被误并入全历史快照续接路径，导致已认领的 `tool_use_id` 在首次提交因 `499`/断流/升级失败后，只要后续重试触发 `submitted_digest` 变化（如官方 Claude Code 降级非流式并下调 `max_tokens` `128000 → 64000`、CRAG 滚动升级切换 `crag_prompt` / `crag_prompt_spec`、网关重写消息或独立分支续接）即永久死锁在 `409`。现恢复 `3.1.25` 既有全历史快照续接语义：精确摘要重放仍走 `joined_replay` 幂等复用，非精确提交创建独立快照交付，完整保留跨租户隔离（400）、`NotResumable`（400）、`Cancelled`（410）、`account_changed`（409）与 `partial_provider_output_nonretryable` 冷却（409）。
+  - **修复 `400 messages.0.content.0.tool_addition.tool: a tool_definition requires anthropic-beta: inline-tools-2026-09-15`**：CRAG V4 `bridge/wire.rs`（`scan_content_block` / `synthesize_betas`，覆盖 `/v1/messages` 与 `/v1/messages/count_tokens`）与 `runtime.rs`（`collect_body_feature_betas`）复用 `prompt::is_inline_tool_addition` 按需追加 `inline-tools-2026-09-15`（仅在消息携带 `tool_addition` 且 `tool.type == "tool_definition"` 时注入，且永不进入 `sticky_rejected_betas`），对齐 `v1.4.239` 及之前行为。
+  - **零生产密钥轮换**：沿用生产公钥 `9dbb4bc2…` / 载荷密钥 `835451e2…`；`deploy/payload.json` 的 `crag_release` 升级至 `payload-2026.11.28-crag-3.1.29`，并在 `src/lib/admin/kernel-catalog.mjs` 注册 `3.1.29`（保留 `3.1.27` / `3.1.26` / `3.1.25` 可回退）。
+- 部署说明：本次热修仅更新 CRAG V4 签名载荷清单与内核目录，零数据库迁移、零前端或 `bin/` 变更；升级后在宿主刷新 `share/crag/kernels/v2/amd64/` 与共享仓 `store/crag/current -> versions/3.1.29` 并滚动重拉 CRAG 槽即可生效。
+
+## 1.4.249 — 2026-11-28 · `/system` 系统提示词页面重构为 Anthropic / Google 品牌口径
+
+- **`/system` 页面简化重构与按需 JSON 预览（#2051）**：
+  - `web/src/features/system/**` 与 `web/src/styles/index.css`：顶部品牌切换仅区分 **Anthropic** 与 **Google**，面板可见文案中不再出现内部内核代号；保存提示改为「已保存 · Anthropic/Google · …」，Google 零注入模式文案由「0提示词」改为「0注入」
+  - 新增 `sliding-tabs.tsx`、`raw-json-panel.tsx`、`raw-json.ts`、`google-prompt.ts`：出站 JSON 仅在用户点击「加载 JSON 原始内容」时惰性构造，0注入模式下禁用；`cragGeminiPersonaFromCompat` 等 Google 提示词辅助函数迁入 `google-prompt.ts`
+  - 仅前端改动：后端接口与 `craggemini_persona_preset` / `craggemini_system_prompt` 等字段名保持不变
+- 部署说明：本次改动零数据库迁移、零后端运行时变更，仅前端静态资源；升级无需额外操作。
+
+## 1.4.248 — 2026-11-28 · 面板「席位」统一更名为「执行位」
+
+- **面板文案：`session_slots`「席位」统一更名为「执行位」（#2043，拆自 #1970）**：
+  - `web/src/features/vm/{list-page,vm-detail-card,vm-list-table,vm-rack,vm-rack-blade,vm-scheduling}.tsx` 与 `web/src/features/settings/pool-pane.tsx` 中面板可见的「席位 / 席位上限 / 席位占用 / 席位与流量」改为「执行位」口径，并澄清「物理执行位」与「根会话（主会话）数」的说明；仅文案变更，不改任何接口字段与调度行为
+- 测试对齐（#2050）：`web/src/features/vm/vm-list-table.test.tsx` 的 403 文案断言对齐 `gemini-account-status` 现行「Google 403：地区或账号受限」，修复任何改动 `web/` 的 PR 在 `ci / web tests and build` 被基线断言卡住的问题；纯测试改动，无用户可见变化
+- 部署说明：本次改动零数据库迁移、零后端运行时变更，仅前端静态资源与文案；升级无需额外操作。
+
+## 1.4.247 — 2026-11-28 · API 端点默认 `body_policy` 切为 `caller` 并修复 `/#/api` 开关即时持久化
+
+- **API 端点 `body_policy` 默认透传调用方原始正文并修复 `/#/api` 开关持久化（#2045）**：
+  - 后端 `src/lib/admin/api-endpoints.mjs`（`BODY_POLICIES` 顺位调整为 `['caller', 'persona']`）与 `src/lib/db/repos/api-endpoints-repo.mjs`（`rowEp` / `_epValues` 缺省回退）全链路将默认 `body_policy` 由 `'persona'` 切为 `'caller'`（透传调用方原始请求体，不额外注入项目 persona/system；`'persona'` 保留为显式可选）；新增 SQLite 迁移 `src/lib/db/migrations/073_api_endpoint_body_policy_default.sql` 与 PostgreSQL 迁移 `src/lib/db/pg/pg-migrations/010_api_endpoint_body_policy_default.sql`，在线幂等设置列默认值（PG `SET DEFAULT 'caller'`）并将既有 `'persona'` 行自动回填为 `'caller'`（保留 `CHECK` 约束）。
+  - 前端 `web/src/features/anthropic/{index.tsx,endpoint-save.ts}` 与 `web/src/types/panel-api-endpoints.ts` 将新建草稿与 `asBodyPolicy` 默认切为 `'caller'`；已保存端点在 `/#/api` 切换「转发调用方原始正文」开关时即时下发单字段 `PATCH /api/panel/api-endpoints/:id`（`{ body_policy }`），同步更新本地 `stored.bodyPolicy` 与 React Query 缓存（`patchCachedApiEndpoint`），失败时自动回滚并提示，且与完整保存回调保持一致；补齐 `test/unit/{anthropic-console,api-endpoints,database,scheduler-m0-migrations}.test.mjs` 与 `web/src/features/anthropic/endpoint-save.test.ts`。
+- 部署说明：本次改动新增 **SQLite 迁移 `073`** 与 **PostgreSQL 迁移 `010`**（在线幂等，启动控制面时自动执行），升级后会将数据库 `api_endpoints` 表中既有 `body_policy = 'persona'` 的端点行自动回填为 `'caller'`（如需项目协议注入，升级后可在 `/#/api` 手动切回 `'persona'`）；零 `deploy/payload.json`、`docker/`、`scripts/gemini-host.py`、`protofront` 或 Rust `kin-scheduler` 变更。
 
 ## 1.4.255 — 2026-11-28 · 虚拟机面板透出 Rust 调度器 `node_cooldown`，测试链接给出准确原因
 
@@ -251,6 +521,110 @@
   - 验证 `#1995` 本地 KVM 原地内存扩容在 `crag-debian13` `custom-erofs` 下保持 15 项硬件身份零漂移与 vsock CID 租约稳定。
 - 部署说明：本次改动零新增数据库迁移（沿用 `1.4.238` 的 SQLite `071` / PostgreSQL `008`）；`deploy/payload.json` 更新了 `release`（`payload-2026.11.28-kin-computer`，仅替换 `bin/kin-computer`，`kin-kernel`/`cli-node`/`wrap-cli` 字节未变）、`crag_release`（`payload-2026.11.28-crag-3.1.26`）与 `crag_debian13_release`（`payload-2026.11.28-crag-debian13-1.0.0`），CRAGGemini 维持 `0.5.3` 不变。既有 `wrap`/Codex 槽位预期 **`SLOT_SYNC=skip`**，无需重启既有槽位；升级 CRAG `3.1.26` 可执行 `crag-update` 或在面板内核管理拉取切换；使用 `crag-debian13` KVM `custom-erofs` 槽位需先运行 `node scripts/fetch-payload.mjs --crag-debian13` 落地 `share/os/crag-debian13/` 三件套并确保宿主机已加载 `kvm` 与 `vhost_vsock`。
 
+## 1.4.246 — 2026-11-28 · KVM 共享 Store CRAG 原子同步与回滚自愈、账号预热爬坡引擎（opt-in / M3 / PG 18）与 CRAG `3.1.26`/`3.1.27` 热修载荷钉选
+
+- **KVM `crag-debian13` 共享 Store CRAG 版本同步与回滚自愈（#2040）**：
+  - `src/lib/vm/wrap-cli-runtime.mjs` 新增 `syncSharedStoreCrag()`、`resolveSharedStoreCragCurrentDir()` 与 `sharedStoreCragWouldChange()`：先经 `verifyCragV2Tree()` 严格验签，再写入不可变版本目录 `store/crag/versions/<version>`（同版本重构建使用 `<version>-<sha8>`，不覆写运行中 KVM 正在 `mmap` 的旧二进制）并原子切换 `current`/`previous` 相对软链，接入 `materializeCragV2()` 与 `inspectKernelChanges()`。
+  - `src/lib/vm/vm-runtime.mjs` 在 `buildKvmRunArgs()`、`cragCustomOsDockerMountArgs()` 及 `startVmRuntimeAdmitted()` `preserveCrag` 路径自动同步/补齐共享 store CRAG；`src/lib/vm/{kernel-install,crag-license}.mjs` 与 `src/lib/admin/kernel-catalog.mjs` 在 `restoreCragRollback()` 原子回切 `store/crag/current` 并为 `crag-debian13` 槽位透传 `allowUnbundledStore` / `sharedClaudeStoreRoot`；`src/lib/oauth/claude-auth-login.mjs` 解析真实版本目录避免传软链触发 `crag_v2_symlink`；新增 `test/unit/shared-store-crag-sync.test.mjs`。
+- **账号预热爬坡引擎落地与 M3 / PG 18 全链路对齐（#1970）**：
+  - 新增 `src/lib/pool/{account-warmup,warmup-monitor}.mjs` 与 `test/unit/{account-warmup,warmup-monitor}.test.mjs`，接入 `src/lib/admin/{panel-api,panel-routes,routing-runtime}.mjs`、`src/lib/oauth/import-commit.mjs`、`src/lib/pool/account-quota.mjs` 与 `src/server.mjs`：默认 `enabled: false`（opt-in），支持新导入/换绑账号自动启动预热并在稳定达标后自动毕业，保留人工覆写优先（operator-wins）生命周期。
+  - 端到端对齐 M3 Rust `kin-scheduler` 与 PostgreSQL 18：启动与毕业均触发 `schedulerRuntime.syncConfigNow()` 同步 `max_rpm`，毕业经 `inheritVmScheduling(id, { rpm: true })` 恢复分档/默认限流并清除 `rpm_override=0`；日志查询改用 ISO-8601 字符串比较（兼容 PG 18）并记录结构化告警；基于 `scheduler_pools`/`scheduler_pool_members` 并在无自定义 Claude 池时覆盖默认虚拟池；统一 `withVmLock(vmPath)` 完整路径锁并接入 `stopLeaderJobs()` 与备份恢复/配置热更新生命周期。
+- **CRAG `3.1.26` / `3.1.27` 热修载荷重新钉选（#2042，Fixes #2017）**：
+  - `deploy/payload.json` 与 `src/lib/admin/kernel-catalog.mjs`（`CRAG_PINNED_RELEASES`）同步包含 CRAG V4 `tool_use` `handoff_complete` 热修的重传签名载荷资产大小、SHA256 与版本说明：`payload-2026.11.28-crag-3.1.27`（`crag-v2` `aa9c9c6d…`、`crag-v2.payload.enc` `c9ffa0d1…`、`manifest.json` `6b8ad1e8…`、`crag-v2-licensed-amd64.tar.gz` `168930962`/`31d94d34…`）与 `payload-2026.11.28-crag-3.1.26`（`manifest.json` `e8a6cd7e…`、`crag-v2-licensed-amd64.tar.gz` `168863735`/`cad5fe5e…`；零密钥轮换，沿用生产公钥 `9dbb4bc2…` 与载荷密钥 `835451e2…`），并同步恢复 `v1.4.245` 因远端 prerelease 更新中断的 `amd64` 控制面镜像与多架构 `latest` 发布。
+- 部署说明：本次改动零新增数据库迁移，零 `docker/`、`scripts/gemini-host.py`、`protofront` 或 Rust `kin-scheduler` 变更；`v1.4.246` 完整发布 `amd64` + `arm64` 多架构控制面镜像并更新 `latest` tag，升级后自动同步热修版 CRAG `3.1.27` 载荷（面板同时支持 `3.1.26` 热修版钉选/回滚）并经 `#2040` 原子更新 `crag-debian13` KVM 共享 store `store/crag/current`；账号预热默认关闭（`routing.warmup.enabled = false`），按需开启。
+
+## 1.4.245 — 2026-11-28 · 统一 System Prompt `PromptSpec v1` 与 CRAG `3.1.27` 载荷钉选、严格官方 CC 校验、面板凭据 SSOT、多模型健康探测及 Gemini/KVM 多项加固
+
+- **统一 System Prompt `PromptSpec v1`、载荷钉选与 CRAG 缓存/前缀修复（#2026、#2031、#2032）**：
+  - **`PromptSpec v1` 跨仓统一与载荷钉选（#2026）**：新增 `src/lib/identity/system-prompt-spec.mjs`，重构 `src/lib/identity/{crs-persona,persona-template}.mjs`、`src/lib/protocol/{crag-print-prompt,crag-whitelist,handle-protocol,kernel-request,outbound-attempt,pool-prompt-policy}.mjs`、`src/lib/admin/{kernel-catalog,panel-api,routing-runtime,vm-test-chat}.mjs`、`src/lib/scheduler/scheduler-runtime.mjs`、`src/lib/transport/{go-worker-client,proto-front-client}.mjs`、`src/lib/vm/slot-engine.mjs`、`src/config/routing.json` 及前端 `web/src/features/{pools,settings,system,vm}/*`（移除旧 `web/src/features/system/crag-print-panel.tsx`），并更新 `docs/PROTOCOL.md` / `docs/PANEL_API.md`；`deploy/payload.json` 与 `deploy/arm64-cli.json` 同步钉选 `payload-2026.11.28-system-prompt`（`kin-kernel` 与 `cli-node`）及 `payload-2026.11.28-crag-3.1.27`（零密钥轮换）。
+  - **CRAG V3 尾部带缓存系统消息角色稳定（#2031，Fixes #2007）**：`src/lib/protocol/crag-print-prompt.mjs` 在 `assistant` 后存在带 `cache_control` 的 `system` 且后续为普通 `user` 时按 `flush()` 保持跨轮角色稳定，避免前缀缓存失效，保留 `tool_result` 续传与 CRAG V4 旁路。
+  - **旧版 CRAG V4 4-block 缓存预算滚动兜底（#2032，Fixes #2016）**：`src/lib/protocol/crag-whitelist.mjs` 与 `src/lib/protocol/crag-print-prompt.mjs` 对 CRAG `3.1.27+`（`prompt_spec_v1`）保持零预砍、完整保留 4 个调用方断点，仅对未升级的旧版 CRAG `<= 3.1.26`（`!prompt_spec_v1` + `official_full`）预留 2 个模板断点，保障滚动升级窗口不触发 `Found 6` 400。
+- **严格官方 Claude Code 校验闭环与多模型健康缓存探测（#2036、#2035）**：
+  - **严格官方 Claude Code 校验与绕过收口（#2036）**：新增 `src/lib/identity/official-cc-verifier.mjs` 及 Go `protofront/internal/detect/official_cc.go`（同步 `protofront/internal/detect/detect.go`、`src/lib/identity/{claude-code-only,crs-headers,crs-persona}.mjs`、`src/lib/pool/api-protocol.mjs`、`src/lib/protocol/{anthropic-policy,handle-protocol,outbound-attempt,third-party-system,user-count-tokens,warmup-intercept}.mjs`、`src/lib/admin/health-probe.mjs`、`src/lib/transport/go-worker-client.mjs` 与 `web/src/features/settings/protocol-pane.tsx`），统一 Node 与 `protofront` 双侧官方信封校验并在直连 Tier 2e 辅助分支强制校验锚定官方 system 前缀。
+  - **多模型健康缓存探测（#2035）**：`src/lib/admin/{health-probe,routing-runtime,panel-routes}.mjs`、`src/lib/protocol/handle-protocol.mjs`、`src/server.mjs`、`src/config/routing.json` 与 `web/src/features/settings/{health-pane.tsx,queries.ts}` 新增 Anthropic / OpenAI / Google 三平台独立多模型健康探测调度、按规范模型键隔离的缓存快照与面板设置，并接入 `stopLeaderJobs()` 生命周期管理。
+- **面板凭据单一真源（SSOT）、ARM64 CC 引导防护与 KVM SMBIOS 转义（#2028、#2033、#2037）**：
+  - **面板凭据 SSOT 与单向只读槽位投影（#2028）**：`src/lib/oauth/{oauth-credentials,official-cc-bootstrap}.mjs`、`src/lib/transport/{slot-oauth,go-worker-client,rust-kernel-supervisor}.mjs`、`src/lib/admin/{panel-api,panel-routes}.mjs`、`src/lib/cluster/{remote-fs,remote-slot-files}.mjs`、`src/lib/pool/pool-scheduler.mjs`、`src/lib/vm/slot-host.mjs`、`docker/kin-kvm/guest/kin-slot-agent`、`worker/internal/oauthcmd/oauthcmd.go` 与 `docs/OAUTH.md` 将凭据单一真源收口至控制面并单向只读投影至槽位；宿主侧加固 `test_endpoints`/URL 覆写仅由 `KIN_WORKER_TEST_ENDPOINTS=1` 门控并经 `lstat`+`O_NOFOLLOW` 校验 `worker.json`，新增 `assertSafeSlotCredentialPaths` 拒绝 `.claude`/`credentials.json` 符号链接穿越（保留 `.credentials.json` 相对软链契约）。
+  - **ARM64 官方 CC 引导防护（#2033）**：`src/lib/oauth/official-cc-bootstrap.mjs` 与 `src/lib/vm/wrap-cli-runtime.mjs` 补齐跨架构仿真检测、core dump 抑制与清晰退出码错误透传。
+  - **KVM SMBIOS 逗号转义与历史自愈（#2037）**：`src/lib/identity/kvm-fingerprint-uuid.mjs` 在 `joinSmbios` 中将 `,` 转义为 `,,`，并通过 `coalesceBrokenCommaParts` 幂等自愈历史未转义字段。
+- **Gemini 沙箱 CA 挂载、`gemini-4-neon` `xhigh` 与 Schema / 局部 502 隔离（#2029、#2030、#2034）**：
+  - **Gemini bwrap 沙箱 CA 证书只读挂载（#2029）**：`scripts/gemini-host.py` 在 `Agy.start` 与 `CragDaemonShard._start` 联网沙箱中以 `--ro-bind-try` 只读挂载各发行版公开 CA 证书信任库（排除私钥目录），并补齐 `test/unit/gemini-sandbox-apparmor.py`。
+  - **`gemini-4-neon` 保留 `xhigh` `thinkingLevel`（#2030，Fixes #1975）**：`src/lib/gemini/model-catalog.mjs` 与 `src/lib/protocol/gemini-convert.mjs` 放行 `gemini-4-neon` 的 `xhigh` 思考档位，其余模型维持 clamp 至 `high`。
+  - **剥离非 RE2 工具 Schema 正则与局部 `bridge_disconnected` 502 隔离（#2034，Fixes #1985）**：`src/lib/protocol/gemini-convert.mjs` 新增 `isRe2CompatibleRegex` 过滤不兼容 RE2 的 Schema `pattern` 约束（保留同名属性字段）；`src/lib/gemini/{direct-client,scheduler}.mjs` 将无 `upstream_status` 的局部 `bridge_disconnected` 502 隔离为单请求最多尝试 2 槽且不标永久不可调度，真实上游 502 维持原判定。
+- 部署说明：本次改动零新增数据库迁移；`deploy/payload.json` 与 `deploy/arm64-cli.json` 已升级至 `payload-2026.11.28-system-prompt`（`kin-kernel` / `cli-node`）与 `payload-2026.11.28-crag-3.1.27`（零密钥轮换），升级控制面后将同步更新槽位内核 / `wrap-cli`（滚动窗口内未升级的旧版 CRAG `<= 3.1.26` 槽位受 `#2032` 兜底兼容）；`protofront` Go 网关（`#2036`）由控制面 Docker 镜像现编（裸机部署需同步重编），`worker/internal/oauthcmd`（`#2028`）向后兼容现役 `bin/kin-worker`；因涉及 `docker/kin-kvm/guest/kin-slot-agent`（`#2028`），合入 `main` 后将自动触发 `guest-images` 工作流刷新 `kin-kvm-*` 镜像；Gemini 宿主机需同步 `scripts/gemini-host.py`（`#2029`）并重启 `vm2api-gemini` 与 `vm2api`。
+
+## 1.4.244 — 2026-11-28 · Codex 软限与临时停车状态接入 Rust 调度准入、存量 KVM 9p 挂载自动升级 `cache=none` 与跨类定时测试同步提示修正
+
+- **Codex 软限与临时停车状态接入 Rust `kin-scheduler` 准入（#2009，Refs #1874）**：
+  - `scheduler/crates/scheduler-proto/src/{config,ipc,lib,serde_patch}.rs` 新增 `CodexQuotaPolicy`、`ConfigSnapshot.codex_quota`、`BackendNodeConfig.temp_unschedulable_{until_ms,reason}` 与 `serde_patch::double_option`（并为 `NodeTelemetryUpdate` 的 3 个 `double_option` 字段补齐 `skip_serializing_if = "Option::is_none"`，防止局部遥测序列化为 JSON `null` 误清空停车状态）。
+  - `scheduler/crates/scheduler-core/src/{admission,node_state}.rs` 与 `src/lib/scheduler/scheduler-runtime.mjs` 将 `routing.codex.quota` 软限接入 Rust `codex_vm` 准入（Claude 槽维持既有 95% 门禁）；`temp_unschedulable_*` 经配置快照（冷启动 fail-closed）与实时遥测同步，清除态显式发送 `temp_unschedulable_until_ms: 0` / `reason: null` 并置 `temp_park_live_authoritative` 避免回落旧快照；补齐 `scheduler/crates/scheduler-core/tests/admission_codex_quota_tests.rs`、`test/unit/scheduler-codex-quota-snapshot.test.mjs` 及 `scheduler-proto`/`scheduler-core`/`scheduler-daemon` 回归测试。
+- **存量 legacy KVM 槽位 `kin-guest-setup` 9p 挂载自动升级 `cache=none`（#2018，Refs #1877）**：
+  - `docker/kin-kvm/guest/kin-crag-apparmor` 新增 `upgrade_guest_9p_cache`，在每次内核启动前幂等改写 `#1924` 前存量 KVM 盘内 `/usr/local/sbin/kin-guest-setup` 的 `kinhome`（`/home/kincli`）与 `kinclaude`（`/home/kincli/.claude`）两行 9p 挂载参数，由 `mmap` 原子升级为 `none`（保留 `0755` 权限，下次槽位 stop/start 或 recover 生效，缓解 v9fs getattr writeback 僵尸进程）；缺失文件返回 `no-guest-setup`，符号链接或手工编辑/重复行返回 `operator-managed` 且零写盘，不影响 `crag-debian13` custom-erofs 槽位；`test/unit/kvm-crag-apparmor.test.mjs` 补充覆盖单测。
+- **定时测试「同步到全部槽」确认框异类槽文案修正（#2008，Refs #1874）**：
+  - `web/src/features/vm/vm-test-schedule.tsx` 更新「同步到全部槽？」`AlertDialog` 说明文案，如实告知另一类槽（Claude/Codex 不同）保留自己的模型与 Prompt，但仍同步开关、时间及本表单显式提供的运行模式与自动续热，与 `src/lib/admin/vm-test-schedule.mjs` 及 `docs/PANEL_API.md` 一致。
+- 部署说明：本次改动零新增数据库迁移，零 `deploy/payload.json`、Gemini 宿主脚本或 `bin/` / `share/wrap-cli` 载荷变更；预期 **`SLOT_SYNC=skip`**，无需重启 `vm2api-gemini`。Rust `kin-scheduler` 由 `Dockerfile`（amd64）与 `deploy/Dockerfile.arm64-control`（arm64）从源码现编并经容器入口自动同步（不随 `deploy/payload.json` 或 GitHub Release 附件分发），**裸机 Node / `systemd` 宿主机重启前须先执行 `npm run build:scheduler`（需 Rust / Cargo 1.86+）** 编译安装新版 `bin/kin-scheduler`。控制面更新并重启后，`src/lib/vm/kvm-crag-apparmor.mjs` 会在下次 legacy KVM 槽启动内核前自动下发新版 `docker/kin-kvm/guest/kin-crag-apparmor` 改写旧盘脚本，存量 legacy KVM 槽待下次 stop/start 或 recover 即生效；因涉及 `docker/kin-kvm/**`，合入 `main` 后将自动触发 `guest-images` 工作流同步刷新 `kin-kvm-*` 镜像。
+
+## 1.4.243 — 2026-11-28 · 修复 CRAG 商城直充刷新与 CRAGGemini 购买、订单台账/认领、身份迁移/重建、续费自愈及双产品订阅工作台
+
+- **CRAG 商城代理双产品参数化与直充立即生效修复（#2022）**：
+  - `src/lib/crag-shop/shop-supplier.mjs` 支持按 `pathPrefix` 参数化商城上游路由（支持 Claude CRAG 根路径与 CRAGGemini `/gemini` 路径前缀）；`src/lib/crag-shop/routes.mjs` 参数化 `ownerPrefix`、`catalogCacheKey`、`orderPathPattern`、`deviceEnabled` 并导出 `createGeminiCragShopHandler`，新增 `/api/panel/gemini/crag-shop/{catalog,orders,orders/:id,orders/:id/refresh,orders/:id/cancel}` 完整代理路由，与 Claude CRAG 目录缓存、过期轮询及激活轮询严格隔离。
+  - 修复 `syncDirectCredit()` 在订单支付后直接入账时仅调只读 `status()` 未触发远端权威刷新导致页面不立即显示新额度的问题，改为调用 `subscription.status({ sync: true })` 主动同步。
+  - `src/lib/admin/panel-routes.mjs`、`src/lib/admin/panel-acl.mjs` 与 `src/server.mjs` 补齐 Gemini 商城权限映射、路由挂载与 Leader 定时轮询。
+- **CRAGGemini 宿主订阅订单台账、认领、迁移、身份重建与 CSRF 安全加固（#2022）**：
+  - `src/lib/gemini/subscription.mjs` 修复 `migrate` 请求体携带多余 `host_id` 触发权威端 `#[serde(deny_unknown_fields)]` 拒绝的问题；新增 `purchaseDeviceId`、`orders()`、`claimByOrder()`（遇到 `host_id_collision` 自动触发一次身份重建并重领）、`migrate()`、`rebuildIdentity()`、`renewalProof()`、`redeemRenewal()` 与 `callAuthorityWithRecovery()` 结构化错误透传（含 `details: { recovery, authority_request_id }`）。
+  - `src/lib/gemini/routes.mjs` 新增 `GET /api/panel/gemini/crag-subscription/orders`、`POST .../claim-by-order`、`POST .../migrate`、`POST .../rebuild-identity`，并将非 master 调用的 `sameOriginPost` CSRF 校验收口为无条件强制执行（不再依赖 `publicBaseUrl` 是否配置）。
+- **前端双产品 CRAG 订阅与购买/兑换工作台（#2022）**：
+  - `web/src/features/crag/crag-shop.tsx` 与 `web/src/routes/_authenticated/crag-subscription.tsx` 新增 `Claude CRAG` / `CRAGGemini` 双产品切换（支持 `?product=craggemini` 深链）、`GeminiHostSummary`、`GeminiHostOverview`、`GeminiSubscriptionView` 及主览回退展示；`web/src/features/import/gemini-environments.tsx` 增加直达购买 CRAGGemini 订阅入口。
+  - `web/src/features/crag/{crag-commerce,crag-cloud-orders,gemini-redeem-dialog}.tsx` 与 `web/src/features/import/gemini-environments-queries.ts` 补齐 `GeminiHostStatus`、按产品隔离的查询键、自定义报价端点、CRAGGemini 云端订单认领与主机身份冲突一键重建交互。
+- 部署说明：本次改动仅涉及控制面（`src/`）与前端（`web/src/`），零数据库迁移，零 `deploy/payload.json`、Rust `kin-scheduler`、Gemini 宿主脚本或 `bin/` / `share/wrap-cli` 变更。预期 **`SLOT_SYNC=skip`**，无需重启既有 Claude/Codex 槽位或 `vm2api-gemini`，更新并重启 `vm2api` 一次即可生效；如需启用 CRAGGemini 在线购买，需在商城侧部署支持 `CRAG_SHOP_PATH_PREFIX=/gemini` 与 `CRAG_SHOP_PRODUCT=craggemini` 的 `crag-shop` 实例并将 `/gemini/shop/*` 路由至该实例。
+
+## 1.4.242 — 2026-11-28 · WU-3 物理机深度去虚拟化、每槽随机用户名与实时时区同步、钉死版 Linux `6.12.118-1` `prctl()` 写一次自定义内核轨与新版 `kin-computer` / `crag-debian13` 1.1.0 载荷钉选
+
+- **WU-3 Phase A — 物理机去虚拟化、每槽随机 Linux 用户名与实时时区/预设同步（#2015）**：
+  - **身份单一真源与老槽零破坏兼容**：新增 `src/lib/vm/slot-identity.mjs` 统一收口 `slotUser`/`slotHome`/`slotClaudeDir`/`slotGuestUidGid`（新建 KVM `custom-erofs` 槽 `1000:1000`，存量 `kincli` 老槽维持 `999:987` 与 `/home/kincli` 不变）及 `detectHostCpuVendor`；`workstation-fingerprint.mjs` 与 `slot-computer.mjs` 为新槽分配防碰撞随机用户名、生成剥离 `kincli` 的过滤只读 `runtime-etc/{passwd,group}`，并保护已有 `hostname`/`device_id` 的存量老槽绝不被 `rememberComputer` 篡改。
+  - **定制 Debian 13 只读身份覆盖与实时热切时区**：`docker/kin-os/debian-13/Dockerfile` 与 `scripts/build-custom-debian13-os.sh` 将 `/etc/{os-release,localtime,timezone}` 及 `/usr/lib/os-release` 实体化为 `0644` 常规文件并写入镜像门控标签 `org.vm2api.regular-etc-targets=1`；`kin-guest-init` 落地 8 步无 `eval` `boot.env` 启动序列、`tmpfs /home` + 过滤 RO `/etc/{passwd,group,shadow}` 与 `dmesg_restrict=1`；`kin-slot-agent` 新增鉴权 RPC `sync_preset_tz` 以 `pwrite`+尾部 `ftruncate` 保 inode 原地刷新 `TZif` 并联动 `10-slot-preset.json`；`kin-guest-exec` 降权时清除 root `MAIL` 并从 `/etc/passwd` 反查 `USER/LOGNAME/HOME`。
+  - **全链路随机用户参数化与 KVM 去虚拟化**：覆盖本地 Docker/KVM（`vm-runtime`/`slot-host`/`slot-shell`/`slot-engine`/`rust-kernel-supervisor`）、OAuth/Bootstrap/PTY（对齐 KVM `custom-erofs` Guest UID）与远端集群（按目标节点真实 UID:GID 动态渲染 `runtime-etc/{passwd,group}`）；`load-hw-plan.sh` 与 `kin-kvm-entry` 强制宿主同厂 CPUID 锁（`kvm=off,-hypervisor,-vmx/-svm` 含跨厂保护与非导出环境变量透传）、ACPI OEM 表注入、离线 `state.ext4` `boot.env`/`etc-override` 同步与 `/proc/cmdline` `kin.*` 剥离，引入 `KIN_KVM_KERNEL_TRACK=official|custom` 双轨契约（默认 `official`、远端节点锁定 `official`）。
+- **WU-3 Phase B — 钉死版 Linux `6.12.118-1` `prctl()` 写一次内核轨与零 `kin` cmdline（#2019）**：
+  - 新增 `patches/kernel-6.12/0001-uts-prctl-write-once.patch`（针对 Debian `linux-source-6.12=6.12.118-1` 的 `--fuzz=0` 4 文件补丁）：实现 `PR_KIN_SET_UTS_ONCE (0x564d3201)`（322B `struct kin_uts_override`，限定 `CAP_SYS_ADMIN` + `GLOBAL_ROOT_UID` + `init_uts_ns` + `init_pid_ns`，校验先于封锁后以 `atomic_cmpxchg` 永久封锁并清零尾字节），保持 `/proc/sys/kernel/{osrelease,version}` `0444` 且五处内核版本读取面 100% 字节一致。
+  - 新增可复现内核构建脚本 `scripts/build-custom-debian13-kernel.sh`（内置全部 KVM/EROFS/EXT4/VirtIO/VSOCK/Overlay/nftables 驱动与 EROFS 模块版本解耦、禁用 `CONFIG_FW_CFG_SYSFS`、启用 `CONFIG_SECURITY_DMESG_RESTRICT=y`、`initrd.img-custom` 通过 `conf.d/99-kin-init` 默认引导 `kin-guest-init`）；`kin-kvm-entry` 在 `custom` 轨省略 `-append` 中的 `init=` 实现 `/proc/cmdline` 零 `kin` 字样；`scripts/fetch-payload.mjs` 与 `.github/workflows/guest-images.yml` 接入可选 `custom_kernel` 资产校验拉取与镜像构建。
+- **钉选新版 `kin-computer`（38 档案）与 `crag-debian13` 1.1.0 载荷**：
+  - `deploy/payload.json` 的 `release` 升级至 `payload-2026.11.28-kin-computer-2`（仅更新 `bin/kin-computer`，其余二进制与 `CRAG 3.1.26` / `CRAGGemini 0.5.4` 载荷及密钥零变更）；`crag_debian13_release` 升级至 `payload-2026.11.28-crag-debian13-1.1.0`（含新版常规 `/etc` EROFS 与可选 `custom_kernel` `vmlinuz-custom`/`initrd.img-custom`）。
+- 部署说明：本次改动零新增数据库迁移、零前端或 Rust `kin-scheduler` 变更；`kin-kernel`/`cli-node`/`wrap-cli` 与 `CRAG 3.1.26`/`CRAGGemini 0.5.4` 字节均未变，既有 `wrap`/Codex/老 `kincli` 槽位预期 **`SLOT_SYNC=skip`**，无需重启既有槽位。如需在 `crag-debian13` 槽位启用新版 38 档案与随机用户名，需同步 `bin/kin-computer`、拉取最新 `kin-os-debian:13-baked`/`kin-kvm-debian:13` 镜像，并在 KVM 宿主机执行 `node scripts/fetch-payload.mjs --crag-debian13` 落盘 `share/os/crag-debian13/`（含 `vmlinuz-custom`/`initrd.img-custom`）；默认走 `KIN_KVM_KERNEL_TRACK=official`，按需设 `KIN_KVM_KERNEL_TRACK=custom` 启用定制 6.12 内核并支持秒级切回 `official`。
+
+## 1.4.241 — 2026-11-28 · 修复 CRAG V4 与号池第三方客户端 Claude Code 格式转换（含 SQLite `072`/PG `009` 迁移与 `kin-scheduler` 默认策略）、Gemini OAuth/RT 导入格式（Format 1 & 2）与多客户端回退、`UMask=0077` 目录权限自愈、直连模型拉取、代理绑定透传及 CRAGGemini `0.5.4` `GRPC_PROXY` 载荷钉选
+
+- **修复 CRAG V4 与 M1b/M3 号池第三方客户端 Claude Code 格式转换（#2011）**：
+  - **号池提示词默认策略按提供商收口与存量幂等修复（RC-1）**：将非锁定提供商（`anthropic`/`mixed`/`api`）号池的 `system_prompt_mode` 默认值由 `'passthrough'` 收口为 `'inherit_global'`（`openai`/`google` 继续锁定 `'passthrough'`），同步覆盖 `src/lib/db/repos/scheduler-pools-repo.mjs`、`src/lib/admin/scheduler-pools-routes.mjs`、`src/lib/scheduler/scheduler-runtime.mjs`、Rust `kin-scheduler`（`scheduler-proto`/`scheduler-core`）及前端 `web/src/features/pools/{pool-rules,api}.ts`；新增纯幂等迁移 `src/lib/db/migrations/072_scheduler_pool_prompt_default.sql`（SQLite）与 `src/lib/db/pg/pg-migrations/009_scheduler_pool_prompt_default.sql`（PostgreSQL，不触碰已应用的 `071`/`008`），仅修复未手工修改的 `config_version = 1` 历史 `vm_pools` Anthropic 回填行，保留手动编辑与显式 `'passthrough'` 号池。
+  - **CRAG V4/V3 官方模板占位剥离与 `append` 模式修复（RC-2）**：`src/lib/protocol/crag-print-prompt.mjs` 在 `headless_claude_bridge_v1` 的 `official_full`/`official`/`inherit_global`/`append` 路径（及旧版 V3 `official`/`append` 路径，保持 `zero_inject` fail-closed）剥离单行 `CRS_OFFICIAL_CLI_SYSTEM` 占位块，确保 CRAG V4 `wire.rs` 正常前置 `tui_system_template`，并移除 `append` 模式下阻断 `crag_persona_preset = 'official_full'` 的 `!providerCompat` 门禁。
+  - **CRAG V4 第三方工具名改写与 JSON/SSE 还原（RC-3）**：`src/lib/protocol/handle-protocol.mjs` 对 `headless_claude_bridge_v1` 启用非官方工具名 `mcp__*` 改写（保持官方 CC 工具名与旧版 V3 行为不变）；`src/lib/protocol/anthropic-policy.mjs` 的 `restoreToolNamesInSSELine` 经 SSOT `restoreToolNameBlock` 完整还原 SSE 与非流式 JSON 中的 `tool_use`、`tool_search_tool_result.tool_references` 与 `tool_result.content[].tool_reference`。
+  - **全局策略解析、跨池回退搬迁、自定义模板与重试头收口（RC-4）**：修复 `resolveGlobalPromptPolicy()` 与 Rust `InheritGlobal` 解析（绝不静默退化为 `Passthrough`）；按每次尝试惰性重算第三方 `system` 搬迁以兼容跨池回退（CRAG、`cli-hop`、HTTP OAuth）；自定义 CRAG `persona_templates` 的 `caller_system` 块搬迁至 `messages[0]`（`<system-reminder>`）避免泄漏至 `crag_prompt.blocks`；`crag_env` 门禁按 `effectiveCliPersona` 收口（`zero_inject`/`passthrough` 不注入）；非透传 CRAG V4 重试（`repaired`）剥离客户端原始 `anthropic-beta` 与伪造 `user-agent`。
+- **Gemini 宿主机 `UMask=0077` 权限自愈、多客户端 RT 导入与直连模型拉取（#2010）**：
+  - 修复 `scripts/gemini-host.py` 在 `UMask=0077` 下将新建槽位/导入配置目录创建为 `0700` 的问题：在 `create` 与 `_write_imported_profile` 后显式 `.chmod(0o711)`，并在启动加载、`operation_account`、`refresh_account`、`pull_models` 与 `Agy.start` 路径自动自愈既有 `0700` 目录；始终写入 `cache/onboarding.json`（`0600`、slot `uid:gid`）并同步至 headless/daemon 分片，新建槽位同步回填 `call_models` 与 `project_id`。
+  - `scripts/gemini_host_account.py` 补齐第 3 套内置 `agy` OAuth 客户端（`antigravity_enterprise`）并支持 `oauth_client_key` 优先、遇到 `invalid_grant` 时跨客户端自动回退、常规 `oauth`/`oauth-models` 刷新透传 `oauth_clients`，并移除僵尸 access-only 降级。
+  - `pull_models` 改为直连 Google OAuth `fetchAvailableModels`（`POST daily-cloudcode-pa...` 载荷 `{}` + 回退端点），直接持久化 `call_models` 并返回真实非 502 错误码；`bind_proxy` 保留 `_runtime_proxies`，`CragDaemonShard` 跟踪 `egress_options` 且不破坏 CRAGGemini `#[serde(deny_unknown_fields)]` 约束。
+- **Gemini 控制面与面板导入、代理绑定及模型错误透传（#2010）**：
+  - `src/lib/gemini/oauth-import.mjs`、`src/lib/gemini/routes.mjs` 与前端 `web/src/features/import/{gemini-account-import.ts,gemini-environments.tsx}` 全面支持 Format 1（裸数组 `[{ email, refresh_token }]`）与 Format 2（`{ schema_version: 2, accounts: [{ email, refresh_token, oauth_client_key, is_gcp_tos, project_id }] }`），支持多账号单选与一键批量导入。
+  - `PUT /api/panel/gemini/environments/:id/proxy` 经 `proxyEgressOptionsFor` 透传 `egress_options`；前端 `isGeminiProxy` 与后端 `proxyFor` SSOT 对齐并更新 `SOCKS5 / HTTP` 代理文案；`POST .../models` 维持 `HOST_ERRORS` 安全白名单同时精确映射未编码 `401`/`403`/`429` 并投影 `call_models` / `models`。
+- **CRAGGemini `0.5.4` 延续签名载荷钉选（#2010，`dofastted/antigravity-cli-proxy#24`）**：
+  - `deploy/payload.json` 的 `geminiDefaultLinuxAmd64` 升级至 `payload-2026.11.28-gemini-0.5.4`（零密钥轮换，沿用现役 `issuer_public_key_id=f9572077…` / `payload_key_id=d2470877…`），在 `LocalProxyBridge` 导出 `GRPC_PROXY`/`grpc_proxy` 并修复 IPv6/SOCKS5/HTTP 代理转发边界。
+- 部署说明：本次改动新增幂等数据库迁移 SQLite `072_scheduler_pool_prompt_default.sql` / PostgreSQL `009_scheduler_pool_prompt_default.sql`（在线自动执行，仅修复未手工修改的历史 `vm_pools` Anthropic 回填行）并更新了 Docker 镜像内置的 Rust `kin-scheduler`（裸机 Node/`systemd` 宿主机重启前需执行 `npm run build:scheduler`）；`release`、`crag_release`、`crag_debian13_release` 与 `bin/` / `share/wrap-cli` 相对 `1.4.240` 未变，预期 **`SLOT_SYNC=skip`**，无需重启既有 Claude/Codex 槽位，重启 `vm2api` 一次即可生效。Gemini 宿主机需同步 `scripts/gemini-host.py`、`scripts/gemini_host_account.py` 与 `scripts/gemini-host-egress.sh`，切换至 CRAGGemini `0.5.4` 载荷后重启 `vm2api-gemini` 与 `vm2api`（既有 `0700` 环境目录会在重启/操作时自动自愈为 `0711`）。
+
+## 1.4.240 — 2026-11-28 · CRAG V4 3.1.26 与 `crag-debian13` 定制系统/KVM EROFS 底座、导入流程接入与槽位占用提示、新版 `kin-computer` 载荷钉选及 M3 调度器 V4 能力投影
+
+- **CRAG V4 `3.1.26` 延续签名载荷与协议桥接增强（#2004，`dofastted/crag#37`）**：
+  - `deploy/payload.json` 的 `crag_release` 升级至 `payload-2026.11.28-crag-3.1.26`（零密钥轮换，沿用现役 `issuer_public_key_id=9dbb4bc2…` / `payload_key_id=835451e2…`，支持 `headless_claude_bridge_v1`、`pr_set_dumpable_v1`、`vsock_transport_v1`、`count_tokens_v1`、`prompt_replace_empty`），并同步注册至 `src/lib/admin/kernel-catalog.mjs`（CRAGGemini 维持 `payload-2026.11.27-gemini-0.5.3`）。
+  - 合入 `opt2a-bridge` 严格透传（`crag_strict_passthrough`）、官方响应头/错误体透传、面板自定义系统模板直接替换、动态官方 `claude` 版本校验桥接与 `/v1/messages/count_tokens` 直通 `kernel.sock` 能力；对齐 M1b/M3 号池提示词策略回退（`zero_inject` / `override` / `passthrough`），确保 `headless_bridge` 回退至直控池时使用未搬迁的 `preRelocateBody`。
+- **`crag-debian13` 定制 Debian 13 底座、KVM `custom-erofs` 代理/OAuth 闭环与新版 `kin-computer` 载荷钉选（#2004）**：
+  - 新增 `docker/kin-os/debian-13/`（`kin-os-debian:13-baked`，统一 glibc 2.41、只读 `/opt/kin/store` 与 `managed-settings.json` 基线）、`docker/kin-kvm/` `custom-erofs` 直启 + vsock + `kin-slot-agent`（零 systemd/AppArmor 依赖，覆盖代理、OAuth、CRAG 订阅与 `restart_crag`）、原子 A/B 更新模块 `src/lib/vm/claude-store-updater.mjs` 与底座构建/脱敏校验脚本 `scripts/{build-custom-debian13-os.sh,verify-os-image-secrets.mjs}`。
+  - 更新 `.github/workflows/guest-images.yml` 自动发布 `ghcr.io/${owner}/kin-os-debian:13-baked` 与 `ghcr.io/${owner}/kin-kvm-debian:13`（`SKIP_CLOUD_IMAGE=1`）。
+  - `deploy/payload.json` 钉选新版 32 品牌 DMI/SMBIOS 单文件载荷 `release: payload-2026.11.28-kin-computer`（`bin/kin-computer`）与纯 `size+sha256` 明文底座载荷 `crag_debian13_release: payload-2026.11.28-crag-debian13-1.0.0`（`kin-kvm-debian-13.erofs`、`vmlinuz`、`initrd.img`）。
+- **导入流程与建槽接入 `crag-debian13` 并明确提示「使用会占用 CRAG 槽位」（#2004）**：
+  - 前端导入页「上线一台」（`web/src/features/import/onboard-flow.tsx`）、「导入 JSON 包」（`vm-package-card.tsx`）及新建槽位弹窗（`web/src/features/vm/{create-options.ts,create-vm-form.tsx}`）统一开放 `crag-debian13`，在系统选项、内联警示与右栏规格单中明确提示「使用会占用 CRAG 槽位」；选中时自动锁定 `dataplane='crag'`，OpenAI/Codex 或不支持 CRAG 的目标节点自动禁用并回落标准系统。
+  - 后端 `POST /api/panel/vms/create` 与 `POST /api/panel/vms/package`（`src/lib/vm/vm-package.mjs`、`src/lib/admin/panel-routes.mjs`）统一规范化 `debian-13` → `crag-debian13`、拒绝 Codex 槽位、自动收口 `dataplane='crag'` + `v2`，并在 CRAG 授权额度不足时走 `deferredCrag` 保持 `status='stopped'` 不阻断创建。
+- **M3 Rust 调度器 V4 能力投影与 `#1995` 本地 KVM 原地扩容兼容（#2004）**：
+  - `src/lib/scheduler/scheduler-runtime.mjs` 接入 V4 `effectiveSlotCount` 容量模型（未 pin 的 `POST /vms/create` 默认策略自动回落 V4 容量，冷启动无内存健康缓存时回退读取磁盘 staged `manifest.json`），并向 Rust 调度器 `NodeTelemetryUpdate.runtime_capabilities` 投射 CRAG V4 与 `crag-debian13` 能力键。
+  - 验证 `#1995` 本地 KVM 原地内存扩容在 `crag-debian13` `custom-erofs` 下保持 15 项硬件身份零漂移与 vsock CID 租约稳定。
+- 部署说明：本次改动零新增数据库迁移（沿用 `1.4.238` 的 SQLite `071` / PostgreSQL `008`）；`deploy/payload.json` 更新了 `release`（`payload-2026.11.28-kin-computer`，仅替换 `bin/kin-computer`，`kin-kernel`/`cli-node`/`wrap-cli` 字节未变）、`crag_release`（`payload-2026.11.28-crag-3.1.26`）与 `crag_debian13_release`（`payload-2026.11.28-crag-debian13-1.0.0`），CRAGGemini 维持 `0.5.3` 不变。既有 `wrap`/Codex 槽位预期 **`SLOT_SYNC=skip`**，无需重启既有槽位；升级 CRAG `3.1.26` 可执行 `crag-update` 或在面板内核管理拉取切换；使用 `crag-debian13` KVM `custom-erofs` 槽位需先运行 `node scripts/fetch-payload.mjs --crag-debian13` 落地 `share/os/crag-debian13/` 三件套并确保宿主机已加载 `kvm` 与 `vhost_vsock`。
+
 ## 1.4.239-nekocloud.1 — 2026-11-28 · 合并官方 v1.4.239 并保留工具续接关联
 
 - 完整合并官方 v1.4.239：M3 Rust 统一调度、CRAGGemini 0.5.3、Gemini 403/连接池修复、Claude 出站会话连续性与 Codex 自动续热改进。
@@ -259,6 +633,26 @@
 - 修正两处上游前端测试过期断言/Mock，使其匹配新版 Google 403 文案与 VM 统计详情查询接口；运行时行为不变。
 - 合入上游全 429 日志测试修正：每个账号包含一次重试，两个账号共 4 次尝试。
 - 升级要求与官方 v1.4.239 一致：Docker 镜像已包含 `kin-scheduler`；裸机需在重启前执行 `npm run build:scheduler`。蓝绿部署需更新 compose 的颜色隔离配置；Gemini 宿主需同步脚本及 0.5.3 载荷并重启相关服务。详细说明见下方官方条目。
+
+## 1.4.239 — 2026-11-28 · 统一调度中心 M3 全面切换与蓝绿隔离/打包补齐、钉选 CRAGGemini 0.5.3 载荷及 Gemini 403/EMFILE 修复、Codex 续热闭环、本地 KVM 槽位原地扩容与风控 UI 优化
+
+- **统一调度中心 M3 全面切换、蓝绿隔离与出站会话账本修复（#1994、#1998、#1999、#2000）**：
+  - **全数据面与面板切入 Rust `kin-scheduler`（#1994）**：新增 `src/lib/scheduler/scheduler-runtime.mjs`，将 Claude（`pool-scheduler.mjs`、`failover-runner.mjs`、`handle-protocol.mjs`）、Codex（`codex-slot-pool.mjs`、`openai-account-selector.mjs`、`handle-codex.mjs`、`responses-ws.mjs`）、API 渠道（`api-scheduler.mjs`）、Gemini（`src/lib/gemini/{scheduler,routes}.mjs`）及面板号池接口（`scheduler-pools-routes.mjs`、`panel-routes.mjs`）统一收口至 Rust `kin-scheduler` 单一选点与并发租约；同步剥离公网数据面错误响应中的内部 `DecisionExplain` 诊断细节，并按鉴权范围隔离调度 `request_id`（忽略客户端伪造 `X-Request-Id`）。
+  - **蓝绿 `kin-scheduler` 按颜色隔离与 M3 打包补齐（#1998）**：`deploy/bluegreen/compose.bluegreen.yml` 补齐 `KIN_BG_COLOR`、`KIN_SCHEDULER_BIN=/opt/vm2api/image-bin/kin-scheduler` 与按 `${BG_COLOR}` 隔离的 `KIN_SCHEDULER_{SOCK,TOKEN_FILE,CAP_FILE}`，避免 standby 实例启动时找不到二进制或解绑线上活跃 leader 的调度 UDS；`package.json` 新增原子安装脚本 `build:scheduler`，`.dockerignore` 排除 `scheduler/target`，`test/deploy/smoke_arm64_image.py` 增加 `kin-scheduler` AArch64 ELF 与 `bin/` 字节一致性校验，同步更新 `docs/BUILD.md`、`docs/DEPLOY.md` 并新增 `test/unit/bluegreen-scheduler-isolation.test.mjs`。
+  - **修复 Claude OAuth 出站 `session_id` 账本回归与无状态原因码映射（#2000）**：`src/lib/pool/failover-runner.mjs` 恢复向 `applyAttempt` 传递 `stickyBound` 并持久化出站 `attemptMeta.sessionId` 账本（跳过借用跳与 `slot_busy` 容量溢出，保持 Rust `kin-scheduler` 为唯一入站选点与 `SessionGate`，零双脑分叉），修复 M3 切换后 Claude OAuth 多轮对话出站会话连续性与提示词缓存失效；`src/lib/pool/schedule-state.mjs` 补齐 `runtime_missing` 及 6 项无状态原因码（`invalid_request_schema`、`thinking_incompatible`、`pre_reset_generation`、`pre_reset_started_at`、`pre_reset_probed_at`、`missing_reset_timing`）映射。
+  - **33 个 M3 单元测试修复与共享 Mock 收口（#1999、#2000）**：新增统一测试辅助 `test/helpers/mock-scheduler-runtime.mjs`，修复 9 个 Gemini 单元测试（#1999，含消除 `gemini-host.test.mjs` 超时挂起）与 24 个数据面单元测试（#2000，含重写 `pool-reservation-release-race.test.mjs` 对齐 M3 异步 `selectAndReserve`）。
+- **钉选 CRAGGemini `0.5.3` 载荷、Gemini 上游 403 细粒度区分与 Unix 连接池防 `EMFILE`（#1997、#1968、#1969，`dofastted/antigravity-cli-proxy#23`）**：
+  - **钉选 CRAGGemini `0.5.3` 签名载荷（#1997，`dofastted/antigravity-cli-proxy#23`）**：`deploy/payload.json` 的 `geminiDefaultLinuxAmd64.tag` 升级至 `payload-2026.11.27-gemini-0.5.3`（CRAG 沿用 `payload-2026.11.27-crag-3.1.25`，零密钥轮换）。`agy acp` 默认启用 `--dangerously-skip-permissions` 与 `session/request_permission` 自动批准；`libagy_bridge.so` 新增轻量 `CRAGGEMINI_ACP_HOOK_MODE=client_mcp_only` 剥离全部 `agy` 内置工具并避免大体积客户端 MCP 目录被 20k-token 截断，同时抑制原始内置 `tool_call` SSE 泄漏并修复冷启动 ACP worker 的 5s MCP 同步等待。
+  - **Gemini 上游 403 `TOS_VIOLATION` 与地区限制细粒度区分（#1968）**：`scripts/gemini_host_{account,inference,native}.py` 与 `src/lib/gemini/{direct-client,routes,scheduler}.mjs` 按 CRAGGemini 返回的 `upstream_reason` 稳定排序解析（优先识别 `TOS_VIOLATION`），将服务条款违规归类为 `gemini_account_ineligible` 与地区受限区分，并同步对齐后端与前端（`web/src/lib/gemini-account-status.ts`）排查提示文案。
+  - **Gemini Unix 控制连接池上限回收与 `EMFILE`/`ENFILE` 503 透传（#1969）**：`scripts/gemini-host.py` 与 `scripts/gemini_host_native.py` 为 `_UnixConnectionPool` 增加跨路径空闲回收与全局上限（128，按最旧优先淘汰），防止许可 CLI 异常泄漏 `kernel.sock` 文件描述符；将宿主机 `EMFILE`/`ENFILE` 映射为 `503 gemini_host_resource_exhausted`（许可状态返回 `host_resource_exhausted` 而非误报 `unconfigured`），经 `src/lib/gemini/{subscription,scheduler,routes}.mjs` 全链路透传至准入与调度层，前端（`web/src/features/import/gemini-environments.tsx`、`web/src/lib/{gemini-account-status,gemini-recovery}.ts`）按宿主资源耗尽展示并隐藏误导性的座席重绑操作。
+- **Codex 续热终态校验、续热认领持久化与定时检测面板模式配置（#1993、#1972、#1971）**：
+  - **Codex 续热严格判 Responses 终态（#1993）**：`src/lib/admin/vm-test-chat.mjs` 与 `vm-test-schedule.mjs` 为定时续热启用 `requireCodexTerminal`，要求 Responses 2xx 流必须收到完成态终结事件（非 `completed` 终态判为 `response_not_completed` 失败），面板手工测试保留原有 `ok` 语义。
+  - **#1874 自动续热周期认领持久化与门禁收紧（#1972）**：`src/lib/admin/vm-test-preheat-window.mjs`、`vm-test-schedule.mjs` 与 `src/server.mjs` 按槽持久化 `vm_test_renew_claim` 防止停机/重载重复触发同一 5h/7d 续热窗口；跳过不再消耗认领、探测失败记 `probe_unavailable`、统一实时读取全局 `routingConfig.codex.quota` 软限并遵守 `isCodexSlotParked` 门禁，门禁跳过节流不再污染 `SettingsRepo`。
+  - **定时检测表单支持续热模式与自动续热同步（#1971）**：`web/src/features/vm/vm-test-schedule.tsx` 与 `src/lib/admin/vm-test-schedule.mjs` 开放 `mode` 与 `auto_renew` 面板配置，贯通单槽 PUT、按 ID / 全量同步及全局默认模板保存回显，并同步更新 `docs/PANEL_API.md`。
+- **控制面本地 KVM 槽位原地扩容与风控/日志 UI 打磨（#1995、#1974）**：
+  - **控制面本地 KVM 槽位原地内存扩容（#1995）**：新增 `src/lib/vm/slot-resize-local.mjs` 并接入 `src/lib/cluster/slot-migration.mjs`、`src/lib/vm/vm-runtime.mjs` 与前端 `web/src/features/cluster/{machine-detail,migrate-slot-dialog}.tsx`，支持无 `node_id` 的本地 KVM 槽位（含 CRAG 槽位）通过 `target='local'` 原地升配内存：持锁、排空、停机、旧容器改名留底、按原精确基础镜像 ID 挂载既有 qcow overlay 启动新容器并校验身份环境变量（MAC、磁盘序列号、SMBIOS、主机名、machine-id、vCPU、磁盘）一致，失败自动回滚至留底容器；跨节点远端 CRAG 槽位继续禁迁。
+  - **风控拦截面板与日志详情审查卡 UI/UX 优化（#1974）**：优化 `web/src/features/risk/{index,status-panel,question-bank,refusal-settings,hits,feed,blocks,risk-policy-form}.tsx` 与日志详情 `web/src/features/logs/log-detail/summary-tab.tsx` 的信息层级、题库/拒答设置交互与风控裁决对照展示。
+- 部署说明：本次改动零新增数据库迁移（沿用 `1.4.238` 的 SQLite `071` / PostgreSQL `008`）；单容器 Docker 镜像（amd64 / arm64 与 `--from-source`）会自动构建并同步 `bin/kin-scheduler`。**蓝绿部署宿主机升级前必须同步更新 `deploy/bluegreen/compose.bluegreen.yml`**（确保包含 `KIN_BG_COLOR` 与按颜色隔离的 `KIN_SCHEDULER_*`），避免 standby 找不到二进制或解绑线上 leader 的调度 UDS；**裸机 Node / `systemd` 宿主机重启前必须先执行 `npm run build:scheduler`（需 Rust / Cargo 1.86+）编译安装 `bin/kin-scheduler`**（该二进制不随 `deploy/payload.json` 或 GitHub Release 附件分发，缺失时 `/health` 仍返回 `200` 但 M3 全数据面按 fail-closed 返回 `503`）。`release`（`payload-2026.11.26-kernel-advisor-iterations`）、`crag_release`（`payload-2026.11.27-crag-3.1.25`）及 `bin/` / `share/wrap-cli` 相对 `1.4.238` 未变，预期 **`SLOT_SYNC=skip`**，无需同步槽内 `wrap-cli` 或重启既有 Claude/Codex 槽位；Gemini 宿主机需同步 `scripts/gemini-host.py`（及同目录 `gemini_host_{account,inference,native}.py`）并切换至 CRAGGemini `0.5.3` 载荷后重启 `vm2api-gemini` 与 `vm2api`。
 
 ## 1.4.239 — 2026-11-28 · 统一调度中心 M3 全面切换与蓝绿隔离/打包补齐、钉选 CRAGGemini 0.5.3 载荷及 Gemini 403/EMFILE 修复、Codex 续热闭环、本地 KVM 槽位原地扩容与风控 UI 优化
 
