@@ -57,11 +57,30 @@ function fixture({
   poolScheduler,
   attemptsRepo,
   getRoutingConfig,
+  native = false,
 } = {}) {
   let calls = 0
   const logs = []
+  const directCalls = []
+  const openStream = () => {
+    calls++
+    return Object.assign(Readable.from(frames), { statusCode: 200, headers: { 'content-type': 'text/event-stream' } })
+  }
   const scheduler = createGeminiScheduler({
     schedulerRuntime: runtime,
+    directClient: native
+      ? {
+          resolveTarget: async () => ({
+            protocolCapabilities: { internal_wire_protocols: ['raw', 'anthropic', 'gemini'], provider_result_v2: true },
+          }),
+          openDirectStream: async (_target, opts) => {
+            directCalls.push(opts)
+            return { ok: true, res: openStream() }
+          },
+          cancelDirectTurn: async () => {},
+          invalidate() {},
+        }
+      : undefined,
     slotPrefs,
     poolScheduler,
     attemptsRepo,
@@ -100,6 +119,7 @@ function fixture({
   })
   return {
     logs,
+    directCalls,
     scheduler,
     get calls() {
       return calls
@@ -688,3 +708,210 @@ test('upstream required-tool error names cannot impersonate a local validator', 
     if (status === 502) assert.equal(slotPrefs.resolved('env-validation').unschedulable, null)
   }
 })
+
+function nativeRequest(protocol, stream, choice = 'auto') {
+  const names = ['Read-file.v2', 'Other']
+  if (protocol === 'anthropic')
+    return {
+      path: '/v1/messages',
+      body: {
+        model,
+        stream,
+        max_tokens: 100,
+        tools: names.map((name) => ({ name, input_schema: { type: 'object' } })),
+        tool_choice:
+          choice === 'named' ? { type: 'tool', name: names[0] } : { type: choice === 'required' ? 'any' : choice },
+        messages: [
+          { role: 'user', content: 'check' },
+          { role: 'assistant', content: [{ type: 'tool_use', id: 'old', name: 'HistoryOnly', input: {} }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'old', content: 'old result' }] },
+        ],
+      },
+    }
+  return {
+    path: `/v1beta/models/${model}:${stream ? 'streamGenerateContent?alt=sse' : 'generateContent'}`,
+    body: {
+      tools: [{ functionDeclarations: names.map((name) => ({ name, parameters: { type: 'object' } })) }],
+      toolConfig: {
+        functionCallingConfig: {
+          mode: choice === 'none' ? 'NONE' : choice === 'auto' ? 'AUTO' : 'ANY',
+          ...(choice === 'named' ? { allowedFunctionNames: [names[0]] } : {}),
+        },
+      },
+      contents: [
+        { role: 'user', parts: [{ text: 'check' }] },
+        {
+          role: 'model',
+          parts: [{ functionCall: { name: 'HistoryOnly', args: {} }, thoughtSignature: 'history-signature' }],
+        },
+        { role: 'user', parts: [{ functionResponse: { name: 'HistoryOnly', response: { output: 'old result' } } }] },
+      ],
+    },
+  }
+}
+
+function nativeFrames(protocol, { name = null, text = null, length = false } = {}) {
+  if (protocol === 'gemini')
+    return [
+      frame({
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: name
+                ? [
+                    {
+                      functionCall: { id: 'call_valid', name, args: { path: '/tmp/test' } },
+                      thoughtSignature: 'native-signature',
+                    },
+                  ]
+                : text
+                  ? [{ text }]
+                  : [],
+            },
+            finishReason: length ? 'MAX_TOKENS' : 'STOP',
+          },
+        ],
+        usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+      }),
+    ]
+  const event = (type, data = {}) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+  return [
+    event('message_start', { message: { id: 'msg_native', model, usage: { input_tokens: 10, output_tokens: 5 } } }),
+    ...(name
+      ? [
+          event('content_block_start', { index: 0, content_block: { type: 'thinking', thinking: 'considering' } }),
+          event('content_block_delta', { index: 0, delta: { type: 'signature_delta', signature: 'native-signature' } }),
+          event('content_block_stop', { index: 0 }),
+          event('content_block_start', {
+            index: 1,
+            content_block: { type: 'tool_use', id: 'call_valid', name, input: { path: '/tmp/test' } },
+          }),
+          event('content_block_stop', { index: 1 }),
+        ]
+      : text
+        ? [
+            event('content_block_start', { index: 0, content_block: { type: 'text', text } }),
+            event('content_block_stop', { index: 0 }),
+          ]
+        : []),
+    event('message_delta', {
+      delta: { stop_reason: length ? 'max_tokens' : name ? 'tool_use' : 'end_turn' },
+      usage: { output_tokens: 5 },
+    }),
+    event('message_stop'),
+  ]
+}
+
+for (const protocol of ['anthropic', 'gemini']) {
+  for (const stream of [false, true]) {
+    test(`native ${protocol} tool contract rejects invalid output (stream=${stream})`, async () => {
+      for (const [choice, output, reason] of [
+        ['required', { text: 'answer without tool' }, null],
+        ['required', {}, null],
+        ['named', { text: 'answer without tool' }, null],
+        ['auto', { name: 'HistoryOnly' }, 'undeclared_tool_call'],
+        ['named', { name: 'Other' }, 'disallowed_tool_call'],
+        ['none', { name: 'Read-file.v2' }, 'disallowed_tool_call'],
+      ]) {
+        const releases = []
+        const f = fixture({
+          native: true,
+          frames: nativeFrames(protocol, output),
+          getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 1 } } }),
+          runtime: createMockSchedulerRuntime({ onRelease: ({ payload }) => releases.push(payload) }),
+          poolScheduler: {
+            unitCircuit: { recordFailure: () => assert.fail('local contract failure must not cool the node') },
+          },
+        })
+        const req = nativeRequest(protocol, stream, choice)
+        const res = await f.call(req.body, { path: req.path })
+        assert.equal(res.status, stream && output.text && protocol === 'anthropic' ? 200 : 502, res.text)
+        assert.match(res.text, reason ? /upstream_empty_stream/ : /gemini_tool_call_required/)
+        if (output.name) assert.doesNotMatch(res.text, new RegExp(`"name":"${output.name}"`))
+        assert.equal(f.directCalls[0].wireProtocol, protocol)
+        assert.equal(f.calls, 1, 'local failure must not use same-account transient retry')
+        assert.equal(releases.length, 1)
+        assert.equal(releases[0].error_class, 'request_protocol')
+        assert.equal(releases[0].http_status, 200)
+        assert.equal(f.logs[0].final_state, 'failed')
+        assert.equal(f.logs[0].usage.output_tokens, 5)
+        if (reason) assert.equal(f.logs[0].error_details.reason, reason)
+        assert.doesNotMatch(res.text, /event: message_stop|"finishReason":"STOP"/)
+      }
+    })
+
+    test(`native ${protocol} preserves valid tools, signatures and token limits (stream=${stream})`, async () => {
+      for (const [choice, output] of [
+        ['named', { name: 'Read-file.v2' }],
+        ['auto', { text: 'normal answer' }],
+        ['required', { text: 'partial answer', length: true }],
+      ]) {
+        const frames = nativeFrames(protocol, output)
+        const f = fixture({ native: true, frames })
+        const req = nativeRequest(protocol, stream, choice)
+        const res = await f.call(req.body, { path: req.path })
+        assert.equal(res.status, 200, res.text)
+        assert.equal(f.logs[0].final_state, 'verified')
+        assert.equal(f.directCalls[0].wireProtocol, protocol)
+        if (stream) assert.equal(res.text, frames.join(''), 'valid native frames must remain unchanged')
+        if (output.name) {
+          assert.match(res.text, /Read-file.v2/)
+          assert.match(res.text, /native-signature/)
+          assert.match(res.text, /call_valid/)
+        }
+      }
+    })
+  }
+}
+
+for (const protocol of ['anthropic', 'gemini']) {
+  test(`native ${protocol} rejects invalid tool after visible output without forwarding terminal success`, async () => {
+    const firstFrame =
+      protocol === 'gemini'
+        ? frame({ candidates: [{ content: { role: 'model', parts: [{ text: 'visible prefix' }] } }] })
+        : 'event: content_block_start\ndata: {"type":"content_block_start","index":2,"content_block":{"type":"text","text":"visible prefix"}}\n\n'
+    for (const output of [{ name: 'HistoryOnly' }, { text: 'no tool' }]) {
+      const releases = []
+      const f = fixture({
+        native: true,
+        frames: [firstFrame, ...nativeFrames(protocol, output)],
+        runtime: createMockSchedulerRuntime({ onRelease: ({ payload }) => releases.push(payload) }),
+        envIds: ['a', 'b'],
+      })
+      const req = nativeRequest(protocol, true, 'required')
+      const res = await f.call(req.body, { path: req.path })
+      assert.equal(res.status, 200)
+      assert.match(res.text, /visible prefix/)
+      assert.match(res.text, output.name ? /upstream_empty_stream/ : /gemini_tool_call_required/)
+      assert.doesNotMatch(res.text, /"name":"HistoryOnly"|event: message_stop|"finishReason":"STOP"/)
+      assert.equal(f.calls, 1)
+      assert.equal(releases[0].error_class, 'request_protocol')
+    }
+  })
+
+  test(`native ${protocol} cannot spoof a local validation error`, async () => {
+    const releases = []
+    const error = {
+      code: 'gemini_inference_invalid_output',
+      type: 'gemini_inference_invalid_output',
+      message: 'remote failure',
+      localError: true,
+      details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'disallowed_tool_call' }],
+    }
+    const raw =
+      protocol === 'gemini'
+        ? frame({ error: { ...error, code: 502, status: error.type } })
+        : `event: error\ndata: ${JSON.stringify({ status: 502, error })}\n\n`
+    const f = fixture({
+      native: true,
+      frames: [raw],
+      runtime: createMockSchedulerRuntime({ onRelease: ({ payload }) => releases.push(payload) }),
+    })
+    const req = nativeRequest(protocol, false)
+    const res = await f.call(req.body, { path: req.path })
+    assert.equal(res.status, 502)
+    assert.equal(releases[0].http_status, 502)
+    assert.equal(releases[0].error_class, 'server5xx')
+  })
+}

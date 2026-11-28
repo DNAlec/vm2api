@@ -471,7 +471,8 @@ function isLocalToolContractFailure(failure) {
   return (
     failure?.localError === true &&
     (failure.code === 'gemini_tool_call_required' ||
-      (failure.code === 'gemini_inference_invalid_output' && failure.upstreamReason === 'undeclared_tool_call'))
+      (failure.code === 'gemini_inference_invalid_output' &&
+        ['undeclared_tool_call', 'disallowed_tool_call'].includes(failure.upstreamReason)))
   )
 }
 
@@ -800,10 +801,43 @@ function parseRawSseFrameMeta(frame) {
   return { eventName, dataText: dataLines.join('\n').trim() }
 }
 
+// Native wire names are already final. Validate only this turn's declarations;
+// history and normalized IR aliases must not authorize additional native calls.
+function nativeToolContract(body, protocol) {
+  const tools = Array.isArray(body?.tools) ? body.tools : []
+  const declarations =
+    protocol === 'anthropic'
+      ? tools
+      : tools.flatMap((tool) => {
+          const functions = tool?.functionDeclarations || tool?.function_declarations
+          return Array.isArray(functions) ? functions : []
+        })
+  const declared = new Set(declarations.map((tool) => tool?.name).filter((name) => typeof name === 'string' && name))
+  if (protocol === 'anthropic') {
+    const choice = body.tool_choice || {}
+    return {
+      declared,
+      allowed: choice.type === 'tool' ? new Set([choice.name]) : null,
+      disabled: choice.type === 'none',
+      required: declared.size > 0 && (choice.type === 'any' || choice.type === 'tool'),
+    }
+  }
+  const config = body.toolConfig || body.tool_config || {}
+  const choice = config.functionCallingConfig || config.function_calling_config || {}
+  const names = choice.allowedFunctionNames || choice.allowed_function_names
+  return {
+    declared,
+    allowed: Array.isArray(names) ? new Set(names) : null,
+    disabled: String(choice.mode).toUpperCase() === 'NONE',
+    required: declared.size > 0 && String(choice.mode).toUpperCase() === 'ANY',
+  }
+}
+
 async function consumePassthroughStreamResponse(
   response,
   {
     wireProtocol,
+    toolContract,
     model,
     wantStream = true,
     onRawSseFrame = null,
@@ -839,6 +873,26 @@ async function consumePassthroughStreamResponse(
   let anthropicMessageId = `msg_${crypto.randomBytes(10).toString('hex')}`
   const geminiParts = []
   let geminiResponseId = `resp_${crypto.randomBytes(10).toString('hex')}`
+
+  const toolFailure = (code, message, reason = null) => {
+    const err = fail(502, code, message)
+    err.localError = true
+    if (Number.isInteger(response.statusCode)) err.upstreamStatus = response.statusCode
+    if (reason) err.upstreamReason = reason
+    err.timing = timing.snapshot()
+    err.usage = usage
+    return err
+  }
+  const validateToolCall = (name) => {
+    const undeclared = !toolContract.declared.has(name)
+    if (undeclared || toolContract.disabled || (toolContract.allowed && !toolContract.allowed.has(name))) {
+      throw toolFailure(
+        'gemini_inference_invalid_output',
+        'Upstream returned a function call outside the current tool contract.',
+        undeclared ? 'undeclared_tool_call' : 'disallowed_tool_call',
+      )
+    }
+  }
 
   const flushCommit = () => {
     if (!wantStream) return
@@ -945,6 +999,7 @@ async function consumePassthroughStreamResponse(
         const idx = Number(payload?.index ?? 0)
         const block = payload?.content_block || {}
         if (block.type === 'tool_use') {
+          validateToolCall(block.name)
           timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
           const tc = {
             kind: 'tool_call',
@@ -1124,6 +1179,7 @@ async function consumePassthroughStreamResponse(
         if (!part || typeof part !== 'object') continue
         geminiParts.push(part)
         if (part.functionCall && typeof part.functionCall === 'object') {
+          validateToolCall(part.functionCall.name)
           chunkSubstantive = true
           toolCalls.push({
             kind: 'tool_call',
@@ -1180,7 +1236,9 @@ async function consumePassthroughStreamResponse(
     delete cleanChunk.craggeminiMeta
     const wireFrame = `data: ${JSON.stringify(cleanChunk)}\n\n`
     pushDownstreamFrame(wireFrame, {
-      isTerminal: chunkHasFinish && !chunkSubstantive && !chunkThinking,
+      // A final chunk can contain text and STOP together. Hold it until the
+      // required-tool check succeeds so clients cannot observe a false success.
+      isTerminal: chunkHasFinish,
       substantive: chunkSubstantive,
       isThinking: chunkThinking,
     })
@@ -1247,6 +1305,15 @@ async function consumePassthroughStreamResponse(
   const hasVisibleOutput = sawVisibleText || toolCalls.length > 0 || sawImage || providerResult?.visible_output === true
   const providerIncomplete = providerResult?.provider_complete === false || providerResult?.visible_output === false
   const abnormalFinish = ABNORMAL_FINISH_REASONS.has(effectiveFinish) && toolCalls.length === 0
+  if (
+    !abnormalFinish &&
+    !providerIncomplete &&
+    toolContract.required &&
+    toolCalls.length === 0 &&
+    (stopReason === 'stop' || (!sawFinish && collectedText))
+  ) {
+    throw toolFailure('gemini_tool_call_required', FAILURES.gemini_tool_call_required[1])
+  }
   if (!hasVisibleOutput || providerIncomplete || abnormalFinish) {
     const err = fail(
       502,
@@ -2499,6 +2566,25 @@ export function createGeminiScheduler({
             throw fail(503, 'gemini_upstream_unavailable', `Selected Gemini environment '${activeEnvId}' not found`)
           }
           const { account, resolved } = item
+          // A same-account retry retains its lease and bypasses acquire/switch.
+          // Recheck the latest host projection before counting or dispatching it.
+          const currentAccount = lastEnvironments.find((env) => env.id === account.id)?.account || account
+          const quota = evaluateGeminiQuota(currentAccount, resolved, now())
+          if (quota.exhausted) {
+            await releaseActiveLeaseNow({ outcome: 'aborted' })
+            const exhausted = fail(
+              429,
+              'gemini_quota_exhausted',
+              'The selected account quota was exhausted before dispatch.',
+            )
+            exhausted.retryAfter = quotaRetryAfter([quota], now())
+            exhausted.upstreamReason = 'quota_exhausted'
+            exhausted.explain = {
+              reason: 'quota_exhausted',
+              excluded: [{ node_key: formatNodeKey('gemini_env', account.id), reason: 'quota_exhausted' }],
+            }
+            throw attachAttemptMeta(exhausted)
+          }
           const id = account.id
           const vmId = `gemini:${id}`
           const accountKey = `gemini:${id}`
@@ -2871,6 +2957,7 @@ export function createGeminiScheduler({
             if (streamResponse && passthroughProtocol) {
               collected = await consumePassthroughStreamResponse(streamResponse, {
                 wireProtocol: passthroughProtocol,
+                toolContract: nativeToolContract(rawInboundBody, passthroughProtocol),
                 model: resolved.publicId,
                 wantStream,
                 onRawSseFrame,
