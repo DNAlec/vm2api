@@ -2,9 +2,7 @@
  * Host-side Codex kernel lifecycle. Dedicated Codex VMs listen on
  * vms/<id>/run/codex-kernel.sock; Claude workers are never reused.
  */
-import { spawn, execFile } from 'node:child_process'
-import { promisify } from 'node:util'
-import { fileURLToPath } from 'node:url'
+import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -12,19 +10,48 @@ import { boundProxyUrl, isLocalEgressProxy, localEgressProxyUrl } from '../vm/eg
 import { vmNodeId } from '../cluster/placement.mjs'
 import { assertProxyAllowed } from '../vm/proxy-policy.mjs'
 import { maxRequestBytes } from '../core/config.mjs'
-import { deferUntilExclusive, handoverRole, isOverlap } from '../core/handover.mjs'
 import { openAIRuntimeSignals } from '../pool/openai-account-runtime.mjs'
-import { codexKernelUsers, ownsCodexKernelUse } from './codex-kernel-activity.mjs'
-import { clearCodexKernelSocketCache, codexKernelHealth, codexKernelPaths } from './codex-kernel-client.mjs'
+import {
+  clearCodexKernelSocketCache,
+  codexKernelHealth,
+  codexKernelPaths,
+  getCachedCodexKernelHealth,
+  getCodexKernelInFlight,
+  invalidateCodexKernelHealthCache,
+  recordCodexKernelHealthCache,
+} from './codex-kernel-client.mjs'
 import { computedUpstreamTransport, normalizeCodexRouting } from '../protocol/codex-route.mjs'
 
+const DEFAULT_HEALTH_CACHE_TTL_MS = 5_000
 const starts = new Map()
-const ensuring = new Map()
 const startedMeta = new Map()
 const stops = new Map()
 const binDigestCache = new Map()
-const runFile = promisify(execFile)
-const ownerHelper = fileURLToPath(new URL('../../../scripts/codex-kernel-owner.py', import.meta.url))
+const configWriteCache = new Map()
+const supervisorStats = {
+  configCacheHits: 0,
+  configWrites: 0,
+  healthCacheHits: 0,
+  healthProbes: 0,
+}
+
+export function codexKernelSupervisorStats() {
+  return { ...supervisorStats }
+}
+
+export function resetCodexKernelSupervisorCachesForTests() {
+  configWriteCache.clear()
+  binDigestCache.clear()
+  invalidateCodexKernelHealthCache()
+  supervisorStats.configCacheHits = 0
+  supervisorStats.configWrites = 0
+  supervisorStats.healthCacheHits = 0
+  supervisorStats.healthProbes = 0
+}
+
+function effectiveCodexInFlight(vmId) {
+  return Math.max(getCodexKernelInFlight(vmId), openAIRuntimeSignals(vmId).inFlight)
+}
 
 // The kernel exits only through config.proxy_url; inherited proxy variables would give it a second, unseen exit.
 function kernelEnv(env = process.env) {
@@ -79,19 +106,13 @@ export function writeCodexKernelConfig(projectRoot, vm, { token, proxyUrl, proxy
   assertProxyAllowed(vm.proxy)
   if (proxyUrl) assertProxyAllowed({ url: proxyUrl })
   const runDir = path.join(projectRoot, 'vms', vm.id, 'run')
-  fs.mkdirSync(runDir, { recursive: true, mode: 0o700 })
   const socketPath = path.join(runDir, 'codex-kernel.sock')
   const configPath = path.join(runDir, 'codex-kernel.json')
   const tokenPath = path.join(runDir, 'internal.token')
   const credentialPath = path.join(projectRoot, 'vms', vm.id, 'codex-credentials.json')
-  let secret = String(token || '').trim()
-  if (!secret) {
-    try {
-      secret = fs.readFileSync(tokenPath, 'utf8').trim()
-    } catch {}
-  }
-  if (!secret) secret = crypto.randomBytes(24).toString('hex')
-  fs.writeFileSync(tokenPath, secret + '\n', { mode: 0o600 })
+  const installationPath = path.join(runDir, 'codex-installation-id')
+  const cached = configWriteCache.get(configPath) || null
+  const trackedAlive = !childHasExited(starts.get(vm.id)) && startedMeta.get(vm.id)?.configPath === configPath
   const local = isLocalEgressProxy(vm?.proxy)
   // Only a slot on this host treats local egress as the deployment proxy.
   // A node slot is handed that node's forwarder; replacing it would exit from here.
@@ -99,7 +120,49 @@ export function writeCodexKernelConfig(projectRoot, vm, { token, proxyUrl, proxy
   const proxy = hostLocal ? localEgressProxyUrl() : String(proxyUrl || boundProxyUrl(vm?.proxy) || '').trim()
   // A configured deployment proxy is this slot's exit: fail closed instead of going direct.
   const required = hostLocal ? !!proxy : proxyRequired == null ? !!proxy : !!proxyRequired
-  const installationPath = path.join(runDir, 'codex-installation-id')
+  const explicitToken = String(token || '').trim()
+
+  if (cached && (trackedAlive || fs.existsSync(configPath))) {
+    const secret = explicitToken || cached.secret
+    const deviceId = cached.deviceId
+    const limitBytes = maxRequestBytes(routing)
+    const config = {
+      vm_id: vm.id,
+      device_id: deviceId,
+      socket_path: socketPath,
+      credential_path: credentialPath,
+      proxy_url: proxy,
+      proxy_required: required,
+      internal_token: secret,
+      max_request_bytes: limitBytes,
+      ...codexKernelRequestOptions(routing, vm),
+      test_endpoints: process.env.KIN_CODEX_TEST_ENDPOINTS === '1',
+    }
+    const nextConfigText = JSON.stringify(config, null, 2) + '\n'
+    if (cached.configText === nextConfigText && cached.secret === secret) {
+      supervisorStats.configCacheHits += 1
+      return { runDir, socketPath, configPath, credentialPath, tokenPath, installationId: deviceId }
+    }
+    fs.mkdirSync(runDir, { recursive: true, mode: 0o700 })
+    if (cached.secret !== secret) {
+      fs.writeFileSync(tokenPath, secret + '\n', { mode: 0o600 })
+    }
+    fs.writeFileSync(configPath, nextConfigText, { mode: 0o600 })
+    configWriteCache.set(configPath, { secret, deviceId, configText: nextConfigText, maxRequestBytes: limitBytes })
+    supervisorStats.configWrites += 1
+    invalidateCodexKernelHealthCache(vm.id)
+    return { runDir, socketPath, configPath, credentialPath, tokenPath, installationId: deviceId }
+  }
+
+  fs.mkdirSync(runDir, { recursive: true, mode: 0o700 })
+  let secret = explicitToken
+  if (!secret) {
+    try {
+      secret = fs.readFileSync(tokenPath, 'utf8').trim()
+    } catch {}
+  }
+  if (!secret) secret = crypto.randomBytes(24).toString('hex')
+  fs.writeFileSync(tokenPath, secret + '\n', { mode: 0o600 })
   let deviceId = ''
   try {
     deviceId = fs.readFileSync(installationPath, 'utf8').trim()
@@ -111,6 +174,7 @@ export function writeCodexKernelConfig(projectRoot, vm, { token, proxyUrl, proxy
     deviceId = crypto.randomUUID()
     fs.writeFileSync(installationPath, `${deviceId}\n`, { mode: 0o600 })
   }
+  const limitBytes = maxRequestBytes(routing)
   const config = {
     vm_id: vm.id,
     device_id: deviceId,
@@ -119,11 +183,14 @@ export function writeCodexKernelConfig(projectRoot, vm, { token, proxyUrl, proxy
     proxy_url: proxy,
     proxy_required: required,
     internal_token: secret,
-    max_request_bytes: maxRequestBytes(routing),
+    max_request_bytes: limitBytes,
     ...codexKernelRequestOptions(routing, vm),
     test_endpoints: process.env.KIN_CODEX_TEST_ENDPOINTS === '1',
   }
-  fs.writeFileSync(configPath, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 })
+  const configText = JSON.stringify(config, null, 2) + '\n'
+  fs.writeFileSync(configPath, configText, { mode: 0o600 })
+  configWriteCache.set(configPath, { secret, deviceId, configText, maxRequestBytes: limitBytes })
+  supervisorStats.configWrites += 1
   return { runDir, socketPath, configPath, credentialPath, tokenPath, installationId: deviceId }
 }
 
@@ -242,37 +309,6 @@ export async function finishCodexRecycle(child, socketPath, { termMs = 2000, kil
   return { exited: true }
 }
 
-// A detached process survives its controller. Verify actual socket ownership instead
-// of trusting persisted PIDs (which may already belong to an unrelated process).
-async function stopDetachedKernel(paths, { termMs = 2000, killMs = 1000 } = {}) {
-  let original
-  try {
-    original = fs.statSync(paths.socketPath)
-  } catch {
-    return { ok: false, reason: 'untracked_kernel' }
-  }
-  try {
-    const { stdout } = await runFile(
-      'python3',
-      [ownerHelper, paths.socketPath, paths.configPath, String(termMs), String(killMs)],
-      {
-        timeout: termMs + killMs + 5000,
-      },
-    )
-    const result = JSON.parse(stdout)
-    if (!result.ok)
-      return { ...result, reason: result.reason === 'recycle_timeout' ? result.reason : 'untracked_kernel' }
-    try {
-      const current = fs.statSync(paths.socketPath)
-      if (current.dev === original.dev && current.ino === original.ino) fs.unlinkSync(paths.socketPath)
-    } catch {}
-    clearCodexKernelSocketCache(paths.socketPath)
-    return { ok: true, stopped: true }
-  } catch {
-    return { ok: false, reason: 'untracked_kernel' }
-  }
-}
-
 /** Explicit reload must stop the host process, not just its slot container. */
 export function stopCodexKernelAndWait(exec, opts = {}) {
   const vmId = exec?.vmId
@@ -283,10 +319,9 @@ export function stopCodexKernelAndWait(exec, opts = {}) {
     if (!child) {
       const health = await codexKernelHealth(exec, { timeoutMs: 500 })
       if (health.code === 'ENOENT' || health.code === 'ECONNREFUSED') return { ok: true, stopped: false }
-      // A prior controller may have left a detached kernel; verify its owner
-      // and wait for its exit before touching the listening socket.
-      if (isOverlap() || handoverRole() !== 'leader') return { ok: false, reason: 'controller_overlap' }
-      return stopDetachedKernel(paths, opts)
+      // A prior Node process may have left a detached kernel. Do not unlink a
+      // listening socket or claim success when we cannot verify its owner's exit.
+      return { ok: false, reason: 'untracked_kernel' }
     }
     const gone = await finishCodexRecycle(child, paths.socketPath, opts)
     if (!gone.exited) return { ok: false, reason: 'recycle_timeout' }
@@ -303,22 +338,12 @@ export function stopCodexKernelAndWait(exec, opts = {}) {
   return settled
 }
 
-export function ensureCodexKernel(exec, opts = {}) {
+export async function ensureCodexKernel(
+  exec,
+  { timeoutMs = 8000, healthCacheTtlMs = DEFAULT_HEALTH_CACHE_TTL_MS, forceHealthCheck = false } = {},
+) {
   const vmId = exec?.vmId
-  const previous = ensuring.get(vmId)
-  // Serialize starts, but re-evaluate each caller's own lease and current users.
-  const run = previous
-    ? previous.catch(() => {}).then(() => ensureCodexKernelOnce(exec, opts))
-    : ensureCodexKernelOnce(exec, opts)
-  const pending = run.finally(() => {
-    if (ensuring.get(vmId) === pending) ensuring.delete(vmId)
-  })
-  ensuring.set(vmId, pending)
-  return pending
-}
-
-async function ensureCodexKernelOnce(exec, { timeoutMs = 8000, requestLease = null } = {}) {
-  const stopping = stops.get(exec?.vmId)
+  const stopping = stops.get(vmId)
   if (stopping) {
     const stopped = await stopping
     if (!stopped.ok) return stopped
@@ -327,47 +352,83 @@ async function ensureCodexKernelOnce(exec, { timeoutMs = 8000, requestLease = nu
   if (!bin) return { ok: false, reason: 'bin_missing' }
   const paths = codexKernelPaths(exec)
   if (!paths.configPath) return { ok: false, reason: 'config_missing' }
-  const wanted = configRequestBytes(paths.configPath)
-  const stamped = readLimitStamp(paths.configPath)
+  const meta = startedMeta.get(vmId) || null
+  const trackedChild = starts.get(vmId)
+  const trackedAlive = !childHasExited(trackedChild) && meta?.configPath === paths.configPath
+  const cachedCfg = configWriteCache.get(paths.configPath) || null
+  const wanted = cachedCfg?.maxRequestBytes || configRequestBytes(paths.configPath)
+  const stamped = (trackedAlive && meta?.stampedLimit) || readLimitStamp(paths.configPath)
   const binDigest = codexKernelBinDigest(bin)
-  const stampedBinDigest = startedMeta.get(exec.vmId)?.binDigest || readBinStamp(paths.configPath)
-  const inFlight = Math.max(codexKernelUsers(exec.vmId), openAIRuntimeSignals(exec.vmId).inFlight)
-  const ownSeat = ownsCodexKernelUse(exec.vmId, requestLease) ? 1 : 0
-  // A successor cannot infer the draining controller's requests from its local
-  // counter. Recycle only once exclusive, including kernels predating digest stamps.
-  const stale =
-    !stampedBinDigest || shouldRecycleCodexKernel({ wanted, stamped, inFlight, binDigest, stampedBinDigest })
-  if (stale && inFlight <= ownSeat && !isOverlap() && handoverRole() === 'leader') {
-    const stopped = await stopCodexKernelAndWait(exec)
-    if (!stopped.ok) return stopped
+  const stampedBinDigest = (trackedAlive && meta?.binDigest) || readBinStamp(paths.configPath)
+  const inFlight = effectiveCodexInFlight(vmId)
+  // Only the request that holds this seat may recycle. A timeout is not an
+  // exit: leave the socket and the tracked child in place.
+  if (shouldRecycleCodexKernel({ wanted, stamped, inFlight, binDigest, stampedBinDigest })) {
+    const prevMeta = startedMeta.get(vmId)
+    const child = stopCodexKernel(vmId)
+    if (child) {
+      const gone = await finishCodexRecycle(child, paths.socketPath)
+      if (!gone.exited) {
+        starts.set(vmId, child)
+        if (prevMeta) startedMeta.set(vmId, prevMeta)
+        return { ok: false, reason: 'recycle_timeout' }
+      }
+    }
+  } else if (trackedAlive && !forceHealthCheck && healthCacheTtlMs > 0) {
+    const cachedHealth = getCachedCodexKernelHealth(vmId, paths.socketPath, healthCacheTtlMs)
+    if (cachedHealth) {
+      supervisorStats.healthCacheHits += 1
+      return { ok: true, reused: true, cachedHealth: true, health: cachedHealth }
+    }
   }
   const live = await waitForHealth(exec, Math.min(800, Math.max(200, Number(timeoutMs) || 800)))
-  if (live.ok) return { ok: true, reused: true, health: live.health }
-  // An unhealthy or slow listener still owns this path. Never replace its socket.
-  if (!['ENOENT', 'ECONNREFUSED'].includes(live.health?.code)) return live
-  const current = starts.get(exec.vmId)
-  if (!childHasExited(current)) return waitForHealth(exec, timeoutMs)
+  if (live.ok) {
+    if (trackedAlive) recordCodexKernelHealthCache(vmId, paths.socketPath, live.health)
+    return { ok: true, reused: true, health: live.health }
+  }
+  const current = starts.get(vmId)
+  if (!childHasExited(current)) {
+    const waited = await waitForHealth(exec, timeoutMs)
+    if (waited.ok) recordCodexKernelHealthCache(vmId, paths.socketPath, waited.health)
+    return waited
+  }
   try {
     if (paths.socketPath) fs.unlinkSync(paths.socketPath)
   } catch {}
   clearCodexKernelSocketCache(paths.socketPath)
+  invalidateCodexKernelHealthCache(vmId)
   const child = spawn(bin, [paths.configPath], {
     env: kernelEnv(),
     stdio: 'ignore',
     detached: true,
   })
   child.unref()
-  starts.set(exec.vmId, child)
-  startedMeta.set(exec.vmId, { binDigest, socketPath: paths.socketPath, configPath: paths.configPath })
+  child.once('exit', () => {
+    invalidateCodexKernelHealthCache(vmId)
+    if (starts.get(vmId) === child) {
+      starts.delete(vmId)
+      startedMeta.delete(vmId)
+    }
+  })
+  starts.set(vmId, child)
+  startedMeta.set(vmId, {
+    binDigest,
+    stampedLimit: wanted,
+    socketPath: paths.socketPath,
+    configPath: paths.configPath,
+  })
   writeLimitStamp(paths.configPath, wanted)
   writeBinStamp(paths.configPath, binDigest)
-  return waitForHealth(exec, timeoutMs)
+  const ready = await waitForHealth(exec, timeoutMs)
+  if (ready.ok) recordCodexKernelHealthCache(vmId, paths.socketPath, ready.health)
+  return ready
 }
 
 async function waitForHealth(exec, timeoutMs) {
   const deadline = Date.now() + Math.max(200, Number(timeoutMs) || 8000)
   let last = { ok: false, reason: 'not_ready' }
   while (Date.now() < deadline) {
+    supervisorStats.healthProbes += 1
     last = await codexKernelHealth(exec, { timeoutMs: 500 }).catch((error) => ({
       ok: false,
       reason: 'health_error',
@@ -380,6 +441,7 @@ async function waitForHealth(exec, timeoutMs) {
 }
 
 export function stopCodexKernel(vmId) {
+  invalidateCodexKernelHealthCache(vmId)
   const child = starts.get(vmId)
   if (child) {
     try {
@@ -395,55 +457,47 @@ export function stopCodexKernel(vmId) {
  * Stop tracked Codex kernels whose on-disk binary changed while idle (inFlight === 0).
  * Busy slots keep serving and recycle lazily in ensureCodexKernel once idle.
  */
-export async function recycleStaleCodexKernels({
-  termMs = 2000,
-  killMs = 1000,
-  getInFlight = null,
-  projectRoot = null,
-} = {}) {
+export async function recycleStaleCodexKernels({ termMs = 2000, killMs = 1000, getInFlight = null } = {}) {
   const bin = codexKernelBinPath()
   const currentDigest = codexKernelBinDigest(bin)
   if (!currentDigest) return { recycled: [], deferred: [], failed: [] }
   const recycled = []
   const deferred = []
   const failed = []
-  const candidates = new Map([...startedMeta].map(([vmId, meta]) => [vmId, { ...meta }]))
-  if (projectRoot) {
-    let ids = []
-    try {
-      ids = fs.readdirSync(path.join(projectRoot, 'vms'))
-    } catch {}
-    for (const vmId of ids) {
-      const runDir = path.join(projectRoot, 'vms', vmId, 'run')
-      const configPath = path.join(runDir, 'codex-kernel.json')
-      if (!candidates.has(vmId) && fs.existsSync(configPath)) {
-        candidates.set(vmId, {
-          configPath,
-          socketPath: path.join(runDir, 'codex-kernel.sock'),
-          binDigest: readBinStamp(configPath),
-        })
+  for (const vmId of [...starts.keys()]) {
+    const child = starts.get(vmId)
+    const meta = startedMeta.get(vmId)
+    if (!child || childHasExited(child)) {
+      if (starts.get(vmId) === child) {
+        starts.delete(vmId)
+        startedMeta.delete(vmId)
       }
+      invalidateCodexKernelHealthCache(vmId)
+      continue
     }
-  }
-  for (const [vmId, meta] of candidates) {
-    if (meta.binDigest === currentDigest) continue
-    const inFlight = Math.max(
-      codexKernelUsers(vmId),
-      typeof getInFlight === 'function' ? getInFlight(vmId) : openAIRuntimeSignals(vmId).inFlight,
-    )
-    if (inFlight > 0 || stops.has(vmId) || isOverlap() || handoverRole() !== 'leader') {
+    if (!meta?.binDigest || meta.binDigest === currentDigest) continue
+    const inFlight = typeof getInFlight === 'function' ? getInFlight(vmId) : effectiveCodexInFlight(vmId)
+    if (inFlight > 0 || stops.has(vmId)) {
       deferred.push(vmId)
       continue
     }
-    const exec = { vmId, homeDir: path.join(path.dirname(path.dirname(meta.configPath)), 'cli-home') }
-    const result = await stopCodexKernelAndWait(exec, { termMs, killMs })
-    if (result.ok && result.stopped) recycled.push(vmId)
-    else if (!result.ok) failed.push(vmId)
-  }
-  if (isOverlap() && handoverRole() === 'leader') {
-    deferUntilExclusive('codex-kernel-recycle', () =>
-      recycleStaleCodexKernels({ termMs, killMs, getInFlight, projectRoot }),
-    )
+    const pending = (async () => {
+      invalidateCodexKernelHealthCache(vmId)
+      const gone = await finishCodexRecycle(child, meta.socketPath, { termMs, killMs })
+      if (!gone.exited) return { ok: false, reason: 'recycle_timeout' }
+      if (starts.get(vmId) === child) {
+        starts.delete(vmId)
+        startedMeta.delete(vmId)
+      }
+      return { ok: true, stopped: true }
+    })()
+    const settled = pending.finally(() => {
+      if (stops.get(vmId) === settled) stops.delete(vmId)
+    })
+    stops.set(vmId, settled)
+    const result = await settled
+    if (result.ok) recycled.push(vmId)
+    else failed.push(vmId)
   }
   return { recycled, deferred, failed }
 }

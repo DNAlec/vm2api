@@ -31,8 +31,11 @@ import {
   CODEX_DEFAULT_PARK_MS,
 } from './codex-usage.mjs'
 import { disjointOpenaiUsage, mergeUsage, preferUsage } from './openai-usage.mjs'
-import { streamCodexKernel } from '../transport/codex-kernel-client.mjs'
-import { acquireCodexKernelUse } from '../transport/codex-kernel-activity.mjs'
+import {
+  acquireCodexKernelInFlight,
+  invalidateCodexKernelHealthCache,
+  streamCodexKernel,
+} from '../transport/codex-kernel-client.mjs'
 import { ensureRedaction, maskJson, restoreJsonValue } from '../redaction/runtime.mjs'
 import {
   codexKernelRequestOptions,
@@ -919,6 +922,7 @@ export async function handleCodexProtocol({
   let activeStoodIn = false
   let activeCommitted = false
   let commitPromise = null
+  let releaseLocalInFlight = null
   let last = null
   let hops = 0
   let attempts = 0
@@ -926,18 +930,20 @@ export async function handleCodexProtocol({
   let counted = false
   let compatibleTools = null
 
-  let activeKernelUse = null
+  const releaseLocalInFlightNow = () => {
+    const fn = releaseLocalInFlight
+    releaseLocalInFlight = null
+    fn?.()
+  }
+
   const releaseActiveLeaseNow = async (payload) => {
+    releaseLocalInFlightNow()
     const lid = activeLeaseId
     activeLeaseId = null
-    const kernelUse = activeKernelUse
-    activeKernelUse = null
+    if (!lid) return
     try {
-      if (lid) await rt.releaseLease(lid, payload)
-    } catch {
-    } finally {
-      kernelUse?.release()
-    }
+      await rt.releaseLease(lid, payload)
+    } catch {}
   }
 
   const markCommitted = () => {
@@ -965,11 +971,11 @@ export async function handleCodexProtocol({
 
     activeLeaseId = acquired.lease_id
     activeVmId = String(acquired.selected_node?.node_id || '')
-    activeKernelUse = acquireCodexKernelUse(activeVmId)
     activeStoodIn = acquired.stood_in === true
     if (acquired.resolved_pool_id) logBag.resolved_pool_id = acquired.resolved_pool_id
 
     const switchCodexNode = async (failureReport) => {
+      releaseLocalInFlightNow()
       excludedNodeKeys.add(formatNodeKey('codex_vm', activeVmId))
       switches += 1
       if (switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts || preCheck.pin) {
@@ -1000,8 +1006,6 @@ export async function handleCodexProtocol({
         )
         activeLeaseId = switched.lease_id
         activeVmId = String(switched.selected_node?.node_id || '')
-        activeKernelUse?.release()
-        activeKernelUse = acquireCodexKernelUse(activeVmId)
         activeStoodIn = switched.stood_in === true
         activeCommitted = false
         commitPromise = null
@@ -1021,6 +1025,7 @@ export async function handleCodexProtocol({
     }
 
     for (;;) {
+      releaseLocalInFlightNow()
       const vm = getVm(projectRoot, activeVmId)
       if (!vm || !isCodexVm(vm)) {
         const sw = await switchCodexNode({
@@ -1047,13 +1052,14 @@ export async function handleCodexProtocol({
         stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
       }
 
+      releaseLocalInFlight = acquireCodexKernelInFlight(vm.id)
       const localExit = isLocalEgressProxy(vm.proxy)
       const written = writeCfg(projectRoot, vm, {
         proxyUrl: localExit && !vmNodeId(vm) ? '' : hostProxyUrlForVm(vm),
         proxyRequired: true,
         routing,
       })
-      const ready = await ensure(execFor(projectRoot, vm), { requestLease: activeKernelUse })
+      const ready = await ensure(execFor(projectRoot, vm))
       if (!ready?.ok) {
         last = {
           ok: false,
@@ -1162,8 +1168,8 @@ export async function handleCodexProtocol({
       let hopEmitted = false
       let clientFirstWriteMs = null
       const hopExec = ready?.health
-        ? { ...execFor(projectRoot, vm), workerStatus: ready.health }
-        : execFor(projectRoot, vm)
+        ? { ...execFor(projectRoot, vm), workerStatus: ready.health, _codexInFlightTracked: true }
+        : { ...execFor(projectRoot, vm), _codexInFlightTracked: true }
       const wsReplay =
         req?._responsesWsReplay && typeof req._responsesWsReplay === 'object' ? req._responsesWsReplay : undefined
       const recordTimingAttempt = (attemptResult) => {
@@ -1338,6 +1344,9 @@ export async function handleCodexProtocol({
         result.terminalState = 'incomplete'
         result.body = { error: conversionError }
       }
+      if (result?.transportError === true || Number(result?.status) === 0) {
+        invalidateCodexKernelHealthCache(vm.id)
+      }
       ingestCodexHop(projectRoot, vm.id, result, Date.now(), normalizeCodexRouting(routing.codex).quota)
       if (result?.hopRequestId) {
         logBag.hop_meta = { ...logBag.hop_meta, hop_request_id: result.hopRequestId }
@@ -1507,7 +1516,8 @@ export async function handleCodexProtocol({
       break
     }
   } finally {
-    if (activeLeaseId || activeKernelUse) {
+    releaseLocalInFlightNow()
+    if (activeLeaseId) {
       await releaseActiveLeaseNow({
         outcome: gone.signal.aborted ? 'aborted' : activeCommitted ? 'ok' : 'error',
       })
