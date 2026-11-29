@@ -112,12 +112,12 @@ function fixture({
     get calls() {
       return calls
     },
-    async call(body, { path = '/v1/responses', raw } = {}) {
+    async call(body, { path = '/v1/responses', raw, headers = {}, onWrite } = {}) {
       const req = Object.assign(raw === undefined ? new EventEmitter() : Readable.from([raw]), {
         method: 'POST',
         url: path,
         body,
-        headers: {},
+        headers,
         apiKeyKind: 'managed',
         apiKeyRecord: { id: 'test', group_type: 'gemini' },
       })
@@ -134,6 +134,7 @@ function fixture({
       res.write = (data) => {
         res.headersSent = true
         res.chunks.push(String(data))
+        onWrite?.(String(data), res.chunks.join(''))
         return true
       }
       res.end = (data) => {
@@ -432,12 +433,12 @@ function requiredToolFixture({
     get calls() {
       return calls
     },
-    async call(body, { path = '/v1/responses', raw } = {}) {
+    async call(body, { path = '/v1/responses', raw, headers = {}, onWrite } = {}) {
       const req = Object.assign(raw === undefined ? new EventEmitter() : Readable.from([raw]), {
         method: 'POST',
         url: path,
         body,
-        headers: {},
+        headers,
         apiKeyKind: 'managed',
         apiKeyRecord: { id: 'test', group_type: 'gemini' },
       })
@@ -454,6 +455,7 @@ function requiredToolFixture({
       res.write = (data) => {
         res.headersSent = true
         res.chunks.push(String(data))
+        onWrite?.(String(data), res.chunks.join(''))
         return true
       }
       res.end = (data) => {
@@ -1218,6 +1220,183 @@ for (const stream of [false, true]) {
       assert.equal(evidence?.valid === true, scenario.valid)
       assert.doesNotMatch(response.text, /nativeProtocolCompletion|protocolComplete/)
       if (scenario.path === '/v1/messages') assert.equal(f.directCalls[0].providerResult, false)
+    })
+  }
+}
+
+// Gateways may stop reading at the first terminal event, before lease cleanup.
+for (const protocol of ['anthropic', 'openai-chat', 'openai-responses', 'gemini']) {
+  for (const negotiated of [false, true]) {
+    test(`native ${protocol} usage link precedes terminal (negotiated: ${negotiated})`, async () => {
+      const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+      const tool = { name: 'probe', parameters: { type: 'object' } }
+      const callFrames = (id, paid) => {
+        let result
+        if (protocol === 'anthropic') {
+          result = [
+            event('message_start', { message: { id: `msg_${id}`, content: [] } }),
+            event('content_block_start', {
+              index: 0,
+              content_block: { type: 'tool_use', id, name: 'probe', input: {} },
+            }),
+            event('content_block_stop', { index: 0 }),
+            event('message_delta', { delta: { stop_reason: 'tool_use' } }),
+            event('message_stop', {}),
+          ]
+        } else if (protocol === 'openai-chat') {
+          result = [
+            frame({
+              id,
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [{ index: 0, id, type: 'function', function: { name: 'probe', arguments: '{}' } }],
+                  },
+                },
+              ],
+            }),
+            frame({ id, choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] }),
+            'data: [DONE]\n\n',
+          ]
+        } else if (protocol === 'openai-responses') {
+          const item = { type: 'function_call', id: `item_${id}`, call_id: id, name: 'probe', arguments: '{}' }
+          result = [
+            event('response.output_item.added', { output_index: 0, item }),
+            event('response.completed', { response: { id: `resp_${id}`, status: 'completed', output: [item] } }),
+          ]
+        } else {
+          result = [
+            frame({
+              candidates: [
+                {
+                  content: { role: 'model', parts: [{ functionCall: { id, name: 'probe', args: {} } }] },
+                  finishReason: 'STOP',
+                },
+              ],
+            }),
+          ]
+        }
+        result.push(
+          event('kin_provider_result', {
+            conversation_id: 'gc_abcdef0123456789abcdef01',
+            awaiting_tool_results: true,
+            provider_complete: true,
+            visible_output: true,
+            usage: { input_tokens: paid ? 5 : 0, output_tokens: paid ? 2 : 0 },
+          }),
+        )
+        return result
+      }
+      const request = (continued) => {
+        if (protocol === 'anthropic')
+          return {
+            path: '/v1/messages',
+            body: {
+              model,
+              stream: true,
+              max_tokens: 100,
+              tools: [{ name: 'probe', input_schema: tool.parameters }],
+              messages: [
+                { role: 'user', content: 'check' },
+                ...(continued
+                  ? [
+                      { role: 'assistant', content: [{ type: 'tool_use', id: 'call_1', name: 'probe', input: {} }] },
+                      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'done' }] },
+                    ]
+                  : []),
+              ],
+            },
+          }
+        if (protocol === 'openai-chat')
+          return {
+            path: '/v1/chat/completions',
+            body: {
+              model,
+              stream: true,
+              tools: [{ type: 'function', function: tool }],
+              messages: [
+                { role: 'user', content: 'check' },
+                ...(continued
+                  ? [
+                      {
+                        role: 'assistant',
+                        content: null,
+                        tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'probe', arguments: '{}' } }],
+                      },
+                      { role: 'tool', tool_call_id: 'call_1', content: 'done' },
+                    ]
+                  : []),
+              ],
+            },
+          }
+        if (protocol === 'openai-responses')
+          return {
+            path: '/v1/responses',
+            body: {
+              model,
+              stream: true,
+              tools: [{ type: 'function', ...tool }],
+              input: [
+                { role: 'user', content: 'check' },
+                ...(continued
+                  ? [
+                      { type: 'function_call', call_id: 'call_1', name: 'probe', arguments: '{}' },
+                      { type: 'function_call_output', call_id: 'call_1', output: 'done' },
+                    ]
+                  : []),
+              ],
+            },
+          }
+        return {
+          path: `/v1beta/models/${model}:streamGenerateContent?alt=sse`,
+          body: {
+            tools: [{ functionDeclarations: [tool] }],
+            contents: [
+              { role: 'user', parts: [{ text: 'check' }] },
+              ...(continued
+                ? [
+                    { role: 'model', parts: [{ functionCall: { id: 'call_1', name: 'probe', args: {} } }] },
+                    {
+                      role: 'user',
+                      parts: [{ functionResponse: { id: 'call_1', name: 'probe', response: { output: 'done' } } }],
+                    },
+                  ]
+                : []),
+            ],
+          },
+        }
+      }
+      const frames = callFrames('call_1', true)
+      const f = fixture({ frames, native: true })
+      const headers = negotiated ? { 'x-vm2api-usage-link': '1' } : {}
+      const first = request(false)
+      const paid = await f.call(first.body, { path: first.path, headers })
+      assert.equal(paid.status, 200, paid.text)
+      assert.ok(!paid.text.includes(': vm2api-usage-link'))
+      frames.splice(0, frames.length, ...callFrames('call_2', false))
+      const next = request(true)
+      const terminalPattern =
+        /event: message_delta|"finish_reason":"tool_calls"|event: response.completed|"finishReason":"STOP"/
+      let atTerminal = null
+      const drain = await f.call(next.body, {
+        path: next.path,
+        headers,
+        onWrite(chunk, all) {
+          if (atTerminal === null && terminalPattern.test(chunk)) atTerminal = all
+        },
+      })
+      assert.equal(drain.status, 200, drain.text)
+      assert.equal(f.directCalls.length, 2)
+      assert.ok(atTerminal, drain.text)
+      assert.equal((drain.text.match(/: vm2api-usage-link /g) || []).length, negotiated ? 1 : 0, drain.text)
+      if (negotiated) {
+        assert.ok(atTerminal.includes(': vm2api-usage-link '), 'gateway stopped at terminal without seeing usage link')
+        const link = JSON.parse(atTerminal.match(/^: vm2api-usage-link (.+)$/m)[1])
+        assert.equal(link.parent_request_id, paid.headers['x-vm2api-request-id'])
+        assert.equal(link.request_id, drain.headers['x-vm2api-request-id'])
+        assert.ok(atTerminal.indexOf(': vm2api-usage-link ') < atTerminal.search(terminalPattern))
+      }
     })
   }
 }

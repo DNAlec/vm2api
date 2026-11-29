@@ -359,7 +359,7 @@ function buildMappedInferFailure(errBody, statusCode, headers = null) {
         ? mapped.status
         : effectiveErrStatus || FAILURES[errCode][0]
   const err = fail(finalStatus, errCode, errMsg)
-  if (extracted.code) err.workerCode = extracted.code
+  if (mapped.workerCode) err.workerCode = mapped.workerCode
   if (typeof mapped.retryable === 'boolean') err.retryable = mapped.retryable
   if (typeof mapped.failoverable === 'boolean') err.failoverable = mapped.failoverable
   if (mapped.tripCircuit === false) err.tripCircuit = false
@@ -416,6 +416,7 @@ function mapStreamFailure(streamError, fallbackHttpStatus = null) {
             : {}),
           ...(typeof streamError?.message === 'string' && streamError.message ? { message: streamError.message } : {}),
           ...(Number.isInteger(streamError?.upstream_status) ? { upstream_status: streamError.upstream_status } : {}),
+          ...(typeof streamError?.worker_code === 'string' ? { worker_code: streamError.worker_code } : {}),
           ...(typeof streamError?.retryable === 'boolean' ? { retryable: streamError.retryable } : {}),
           ...(typeof streamError?.failoverable === 'boolean' ? { failoverable: streamError.failoverable } : {}),
           ...(streamError?.content_rejected === true ? { content_rejected: true } : {}),
@@ -1140,6 +1141,7 @@ function nativeToolContract(body, protocol) {
 // Native protocol completion is stricter than response normalization. Keep this
 // evidence-only state private so it cannot leak through returned result spreads.
 const nativeProtocolCompletion = new WeakMap()
+const nativeTerminalFrames = new WeakMap()
 
 async function consumePassthroughStreamResponse(
   response,
@@ -2082,7 +2084,6 @@ async function consumePassthroughStreamResponse(
 
   if (wantStream) {
     flushCommit()
-    for (const tf of terminalFrames) onRawSseFrame?.(tf)
   }
 
   let passthroughJson = null
@@ -2311,6 +2312,7 @@ async function consumePassthroughStreamResponse(
     },
     timing: timing.snapshot(),
   }
+  if (wantStream) nativeTerminalFrames.set(result, terminalFrames)
   nativeProtocolCompletion.set(
     result,
     wireProtocol === 'anthropic'
@@ -3192,6 +3194,7 @@ export function createGeminiScheduler({
       onResetStream = null,
       onOutboundBody = null,
       onRawSseFrame = null,
+      onBeforeNativeFinish = null,
       thinkingCommitGraceMs = THINKING_COMMIT_GRACE_MS,
       onEvent = null,
     }) {
@@ -4154,6 +4157,19 @@ export function createGeminiScheduler({
             poolScheduler?.unitCircuit?.recordSuccess?.(accountKey)
             poolScheduler?.lastUsed?.set?.(accountKey, finishedAt)
 
+            // Send gateway metadata before terminal frames: downstream readers may
+            // stop at the terminal event without waiting for lease cleanup.
+            const nativeFinishFrames = nativeTerminalFrames.get(collected)
+            if (nativeFinishFrames) {
+              nativeTerminalFrames.delete(collected)
+              signal?.throwIfAborted()
+              onBeforeNativeFinish?.({
+                local_tool_drain: isLocalToolDrain,
+                tool_continuation_parent_request_id: effectiveParentRequestId,
+              })
+              for (const frame of nativeFinishFrames) onRawSseFrame?.(frame)
+            }
+
             // Commit and release lease in Rust `kin-scheduler`.
             if (activeLeaseId) {
               await (commitPromise || rt.commitLease(activeLeaseId).catch(() => {}))
@@ -4420,6 +4436,7 @@ export function createGeminiScheduler({
             const canSessionConflictRetry =
               !emittedOutput &&
               failureCode === 'gemini_session_conflict' &&
+              failure?.retryable !== false &&
               failure?.workerCode !== 'partial_output_nonretryable' &&
               !sessionConflictRetried &&
               maxAccountSwitches > 0 &&

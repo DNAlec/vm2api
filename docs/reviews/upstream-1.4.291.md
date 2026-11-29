@@ -45,3 +45,50 @@ upstream exactly.
 No production deployment, model-account probe, release or ARM verification was
 performed. Upstream changes the conversation/response binding idle lifetime to
 30 minutes and requires updating the Gemini host alongside the control plane.
+
+## Post-merge review fixes
+
+The review identified seven reproducible defects: account-import deletion failures
+could remove the old tenant boundary, rejected panel updates could change ownership,
+three error-envelope/retry paths could replay non-retryable requests, a successor
+controller could retain an obsolete detached Codex kernel, and native streaming
+could send the fork's usage-link metadata after the protocol's terminal event.
+
+- Validate panel updates before mutation, preserve ownership on host failures,
+  compensate partial changes, and leave uncertain replacements paused. An ambiguous
+  delete response must not cause deletion of the only remaining account copy.
+- Preserve host worker codes and retry/failover flags through JSON and SSE, including
+  nested control fields; honor explicit non-retryability during conflict recovery.
+- Identify detached Linux kernels by the listening UDS inode, config argument and
+  UID, then signal through a verified pidfd. Unknown owners keep their process and
+  socket. Defer recycling during controller overlap and active kernel use.
+- Emit negotiated usage-link comments before native terminal frames in Anthropic,
+  Chat Completions, Responses and Gemini streams, without duplicating metadata.
+
+Cross-review caught two additional concurrency issues during implementation: panel
+rollback could overwrite a concurrent manual pause, and background kernel startup
+could mistake another request's seat for its own. Panel mutations are serialized
+per environment while preserving scheduler-written quota restrictions. Kernel
+recycling must account for actual inference requests rather than only legacy
+JavaScript scheduler counters.
+
+### Fix validation and independent re-review
+
+- Core CI: 224 passed. The first run omitted `KIN_SCHEDULER_BIN`; the 48 affected
+  tests passed after supplying the already-built scheduler binary.
+- Twelve Gemini protocol, host, native stream, panel and request-log files:
+  209 passed. Panel mutation and AFO lifecycle files: 26 passed.
+- Codex kernel client, slot reload, protocol and reliability: 97 passed across
+  the full run and the corrected cancellation-test rerun; handover: 15 passed.
+  The cancellation fixture initially omitted the expected `AbortError`; the final
+  reliability file passed all 28 tests. Total distinct Node tests: 571.
+- Python host shard checks, syntax checks of the changed Python files, Biome
+  formatting and Git whitespace checks passed.
+- Three subagents cross-reviewed implementations they did not author. Both
+  follow-up concurrency findings were fixed and independently reproduced again;
+  the final reviews found no remaining P1/P2 findings. A real UDS response stayed
+  alive while background startup and recycle checks ran, then the idle kernel
+  upgraded successfully. No production or ARM validation was performed.
+
+These fixes are local source changes; they do not create a release or deploy the
+control plane or Gemini host.

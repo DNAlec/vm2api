@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { EventEmitter } from 'node:events'
+import { codexKernelUsers, ownsCodexKernelUse } from '../../src/lib/transport/codex-kernel-activity.mjs'
 import { handleCodexProtocol } from '../../src/lib/protocol/handle-codex.mjs'
 import { resetOpenAIAccountRuntime } from '../../src/lib/pool/openai-account-runtime.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
@@ -170,7 +172,11 @@ const response = {
 
 function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', hop } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-relay-'))
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+    assert.equal(codexKernelUsers('gpt-a'), 0, 'first kernel lease leaked')
+    assert.equal(codexKernelUsers('gpt-b'), 0, 'failover kernel lease leaked')
+  })
   for (const id of ['gpt-a', 'gpt-b']) {
     fs.mkdirSync(path.join(root, 'vms', id), { recursive: true })
     fs.writeFileSync(
@@ -245,7 +251,12 @@ function fixture(t, { body = {}, headers = {}, protocol = 'openai.responses', ho
     schedulerRuntime: mockSchedulerRuntime,
     ops: {
       writeCodexKernelConfig() {},
-      ensureCodexKernel: async () => ({ ok: true }),
+      ensureCodexKernel: async (exec, opts) => {
+        assert.equal(ownsCodexKernelUse(exec.vmId, opts?.requestLease), true)
+        assert.equal(codexKernelUsers(exec.vmId), 1)
+        assert.equal(codexKernelUsers(exec.vmId === 'gpt-a' ? 'gpt-b' : 'gpt-a'), 0)
+        return { ok: true }
+      },
       streamCodexKernel:
         hop ||
         (async ({ onEvent }) => {
@@ -518,4 +529,17 @@ test('handleCodexProtocol forwards ws_replay, workerStatus, onInterruptReady, an
   assert.equal(attempt?.upstream?.first_text_ms, 12)
   assert.deepEqual(attempt?.uds_packed, { used: true, delta: true, retriedFull: false })
   assert.equal(attempt?.node?.first_generated_event_type, 'response.completed')
+})
+
+test('Codex kernel use is released when the caller cancels an active hop', async (t) => {
+  const fx = fixture(t, {
+    hop: async ({ exec, signal }) => {
+      assert.equal(codexKernelUsers(exec.vmId), 1)
+      fx.args.req.emit('aborted')
+      signal.throwIfAborted()
+    },
+  })
+  fx.args.req = Object.assign(new EventEmitter(), fx.args.req)
+  await assert.rejects(() => handleCodexProtocol(fx.args), { name: 'AbortError' })
+  assert.equal(codexKernelUsers('gpt-a'), 0)
 })

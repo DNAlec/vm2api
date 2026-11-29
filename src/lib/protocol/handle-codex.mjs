@@ -32,6 +32,7 @@ import {
 } from './codex-usage.mjs'
 import { disjointOpenaiUsage, mergeUsage, preferUsage } from './openai-usage.mjs'
 import { streamCodexKernel } from '../transport/codex-kernel-client.mjs'
+import { acquireCodexKernelUse } from '../transport/codex-kernel-activity.mjs'
 import { ensureRedaction, maskJson, restoreJsonValue } from '../redaction/runtime.mjs'
 import {
   codexKernelRequestOptions,
@@ -925,13 +926,18 @@ export async function handleCodexProtocol({
   let counted = false
   let compatibleTools = null
 
+  let activeKernelUse = null
   const releaseActiveLeaseNow = async (payload) => {
     const lid = activeLeaseId
     activeLeaseId = null
-    if (!lid) return
+    const kernelUse = activeKernelUse
+    activeKernelUse = null
     try {
-      await rt.releaseLease(lid, payload)
-    } catch {}
+      if (lid) await rt.releaseLease(lid, payload)
+    } catch {
+    } finally {
+      kernelUse?.release()
+    }
   }
 
   const markCommitted = () => {
@@ -959,6 +965,7 @@ export async function handleCodexProtocol({
 
     activeLeaseId = acquired.lease_id
     activeVmId = String(acquired.selected_node?.node_id || '')
+    activeKernelUse = acquireCodexKernelUse(activeVmId)
     activeStoodIn = acquired.stood_in === true
     if (acquired.resolved_pool_id) logBag.resolved_pool_id = acquired.resolved_pool_id
 
@@ -993,6 +1000,8 @@ export async function handleCodexProtocol({
         )
         activeLeaseId = switched.lease_id
         activeVmId = String(switched.selected_node?.node_id || '')
+        activeKernelUse?.release()
+        activeKernelUse = acquireCodexKernelUse(activeVmId)
         activeStoodIn = switched.stood_in === true
         activeCommitted = false
         commitPromise = null
@@ -1044,7 +1053,7 @@ export async function handleCodexProtocol({
         proxyRequired: true,
         routing,
       })
-      const ready = await ensure(execFor(projectRoot, vm))
+      const ready = await ensure(execFor(projectRoot, vm), { requestLease: activeKernelUse })
       if (!ready?.ok) {
         last = {
           ok: false,
@@ -1498,7 +1507,7 @@ export async function handleCodexProtocol({
       break
     }
   } finally {
-    if (activeLeaseId) {
+    if (activeLeaseId || activeKernelUse) {
       await releaseActiveLeaseNow({
         outcome: gone.signal.aborted ? 'aborted' : activeCommitted ? 'ok' : 'error',
       })
