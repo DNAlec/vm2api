@@ -115,6 +115,11 @@ const RUN_ERRORS = {
     403,
     'Google 判定该账号不符合 Antigravity 资格或可能已被停用（403）。若上游原因为 TOS_VIOLATION，请在 Google 侧申诉或更换账号；资格查询不一定反映停用状态，请以实际对话为准',
   ],
+  gemini_account_suspended: [
+    403,
+    'Google 已停用或封禁该账号的 Antigravity 服务（403），请在 Google 侧申诉或更换其他健康账号',
+  ],
+  gemini_auth_failed: [403, 'Google 拒绝了该账号的认证凭据（403），请在「账号」页重新授权或更换账号'],
   gemini_proxy_error: [
     502,
     '无法通过绑定代理连接 Google 上游，请在「代理」页探活检查代理节点连通性与出口质量，或更换代理后重试',
@@ -205,6 +210,14 @@ const OAUTH_ISSUES = new Set([
   'gemini_sandbox_apparmor_restricted',
   'gemini_sandbox_unavailable',
 ])
+// A slow or restarting host should not blank an inventory the panel already shows.
+// Only these blips qualify; a denied socket or incompatible host is a fault to show at once.
+const TRANSIENT_HOST_ERRORS = new Set([
+  'gemini_host_timeout',
+  'gemini_host_socket_refused',
+  'gemini_host_socket_missing',
+])
+const STALE_INVENTORY_TTL_MS = 60_000
 const HOST_ERRORS = {
   ...RUN_ERRORS,
   gemini_operation_busy: [409, '此 Gemini 环境正在执行其他操作，请稍后重试'],
@@ -1325,8 +1338,19 @@ export function createGeminiPanelHandler({
   callHost = callGeminiHost,
   billingReady = Boolean(requestLog),
   publicBaseUrl = null,
+  now = Date.now,
 }) {
   const maintenance = createGeminiMaintenanceHandler({ json, readBody })
+  // Last good inventory per owner filter, so one tenant's view never answers another's.
+  const lastGoodInventory = new Map()
+  const inventoryKeyOf = (req) => {
+    try {
+      const raw = new URL(req?.url || PANEL_PATH, 'http://127.0.0.1').searchParams.get('owner_user_id')
+      return raw != null && raw !== '' ? String(normalizeOwnerId(raw)) : ''
+    } catch {
+      return ''
+    }
+  }
   const slotPrefs = geminiSlotPrefs || createGeminiSlotPrefs()
   const envOwnerOf = (envId) => geminiOwnersRepo?.getOwner?.(envId) ?? null
   const resolvePoolScheduler = () => (typeof poolScheduler === 'function' ? poolScheduler() : poolScheduler)
@@ -1504,7 +1528,7 @@ export function createGeminiPanelHandler({
           ? view.environments.filter((env) => envOwnerOf(env.id) === filterOwner)
           : view.environments
         const billingByEnvId = indexGeminiBillingAccounts(requestLog)
-        return ok({
+        const inventory = {
           available: true,
           payload_state: PAYLOAD_STATES.has(view.payload_state) ? view.payload_state : 'unknown',
           ...(view.payload_mode === 'crag_subscription' ? { payload_mode: 'crag_subscription' } : {}),
@@ -1518,7 +1542,9 @@ export function createGeminiPanelHandler({
               usage: geminiUsageView(billingByEnvId.get(value?.id)),
             }),
           ),
-        })
+        }
+        lastGoodInventory.set(inventoryKeyOf(req), { at: now(), inventory })
+        return ok(inventory)
       }
       // All Gemini panel routes pass through the existing admin-only panel ACL.
       if (req.method === 'POST' && pathname === `${PANEL_PATH}/payload/redeem`) {
@@ -1931,6 +1957,16 @@ export function createGeminiPanelHandler({
     } catch (error) {
       if (req.method === 'GET' && pathname === PANEL_PATH) {
         const code = Object.hasOwn(HOST_ERRORS, error?.code) ? error.code : FAILURE
+        const remembered = lastGoodInventory.get(inventoryKeyOf(req))
+        if (remembered && TRANSIENT_HOST_ERRORS.has(code) && now() - remembered.at < STALE_INVENTORY_TTL_MS) {
+          return ok({
+            ...remembered.inventory,
+            stale: true,
+            stale_age_ms: Math.max(0, now() - remembered.at),
+            host_error: code,
+            host_message: HOST_ERRORS[code]?.[1] || '',
+          })
+        }
         return ok({
           available: false,
           host_error: code,
@@ -1990,7 +2026,9 @@ const PUBLIC_CLIENT_PASSTHROUGH_CODES = new Set([
   'gemini_quota_exhausted',
   'gemini_location_unsupported',
   'gemini_account_ineligible',
+  'gemini_account_suspended',
   'gemini_account_verification_required',
+  'gemini_auth_failed',
   'api_key_disabled',
   'api_key_expired',
   'api_key_quota_exhausted',
@@ -2010,7 +2048,9 @@ const PUBLIC_CLIENT_NON_RETRYABLE_CODES = new Set([
   'gemini_content_rejected',
   'gemini_location_unsupported',
   'gemini_account_ineligible',
+  'gemini_account_suspended',
   'gemini_account_verification_required',
+  'gemini_auth_failed',
   'api_key_disabled',
   'api_key_expired',
   'api_key_model_not_allowed',
@@ -2019,7 +2059,9 @@ const PUBLIC_CLIENT_NON_RETRYABLE_CODES = new Set([
 const PUBLIC_FIXED_MESSAGE_CODES = new Set([
   'gemini_location_unsupported',
   'gemini_account_ineligible',
+  'gemini_account_suspended',
   'gemini_account_verification_required',
+  'gemini_auth_failed',
 ])
 
 const PUBLIC_ENGLISH_DEFAULTS = Object.freeze({
@@ -2037,7 +2079,9 @@ const PUBLIC_ENGLISH_DEFAULTS = Object.freeze({
   gemini_quota_exhausted: [429, 'Upstream quota or rate limit exceeded; please retry later.'],
   gemini_location_unsupported: [403, 'The selected upstream account is not eligible in this region.'],
   gemini_account_ineligible: [403, 'The selected upstream account is not eligible for this service.'],
+  gemini_account_suspended: [403, 'The selected upstream account is suspended for this service.'],
   gemini_account_verification_required: [403, 'The selected upstream account requires verification.'],
+  gemini_auth_failed: [403, 'Upstream account authentication failed.'],
 })
 
 function publicError(error) {
@@ -2478,10 +2522,31 @@ function logProtocolName(protocol) {
   }
 }
 
+const CODEX_PASSTHROUGH_HEADER_KEYS = Object.freeze(['x-codex-turn-metadata', 'x-codex-exclude-stream-fields'])
+
+function extractCodexPassthroughHeaders(rawHeaders) {
+  if (!rawHeaders || typeof rawHeaders !== 'object') return null
+  const out = {}
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    const lower = String(k).toLowerCase()
+    if (!CODEX_PASSTHROUGH_HEADER_KEYS.includes(lower)) continue
+    const rawVal = Array.isArray(v) ? v[0] : v
+    if (typeof rawVal !== 'string') continue
+    const clean = rawVal.replace(/[\r\n\x00-\x1f\x7f]/g, '').trim()
+    if (clean) out[lower] = clean.slice(0, 4096)
+  }
+  return Object.keys(out).length ? out : null
+}
+
 function extractGeminiSessionId(req, body, sessionPathId = '') {
   const fromMeta = parseUserId(body?.metadata?.user_id)?.session_id
   if (typeof fromMeta === 'string' && fromMeta.trim()) return fromMeta.trim()
-  const headers = req?.headers || {}
+  const rawHeaders = req?.headers || {}
+  const headers = {}
+  for (const [k, v] of Object.entries(rawHeaders)) {
+    const rawVal = Array.isArray(v) ? v[0] : v
+    if (typeof rawVal === 'string' && rawVal.trim()) headers[String(k).toLowerCase()] = rawVal.trim()
+  }
   for (const key of [
     'x-claude-code-session-id',
     'x-session-id',
@@ -2489,12 +2554,17 @@ function extractGeminiSessionId(req, body, sessionPathId = '') {
     'x-opencode-session',
     'x-opencode-session-id',
     'session-id',
+    'session_id',
     'thread-id',
   ]) {
-    if (typeof headers[key] === 'string' && headers[key].trim()) return headers[key].trim()
+    if (headers[key]) return headers[key]
   }
   for (const field of ['conversation_id', 'conversationId', 'session_id', 'thread_id', 'prompt_cache_key']) {
     if (typeof body?.[field] === 'string' && body[field].trim()) return body[field].trim()
+  }
+  if (headers['x-codex-window-id']) return headers['x-codex-window-id']
+  if (typeof body?.previous_response_id === 'string' && body.previous_response_id.trim()) {
+    return body.previous_response_id.trim()
   }
   if (typeof body?.metadata?.user_id === 'string' && body.metadata.user_id.trim()) {
     const rawUser = body.metadata.user_id.trim()
@@ -3445,11 +3515,12 @@ export function createGeminiPublicHandler({
       return ''
     }
     const codexStyleKey = stickyRouter?.extractPoolKey?.(req, body, { platform: 'gemini' }) || null
-    const stickySeed =
-      stickyHeader ||
-      deriveFirstUserFingerprint() ||
-      (typeof body?.previous_response_id === 'string' && body.previous_response_id.trim()) ||
-      ''
+    const previousResponseId =
+      typeof body?.previous_response_id === 'string' && body.previous_response_id.trim()
+        ? body.previous_response_id.trim()
+        : null
+    const passthroughHeaders = extractCodexPassthroughHeaders(req.headers)
+    const stickySeed = stickyHeader || previousResponseId || deriveFirstUserFingerprint() || ''
     const stickyKey =
       codexStyleKey || (stickySeed ? `${req.apiKeyRecord?.id || 'anon'}:${stickySeed.slice(0, 128)}` : null)
 
@@ -3524,6 +3595,8 @@ export function createGeminiPublicHandler({
         restoreContext: parsed.restoreContext,
         continuationCallIds,
         inboundConversationId: parsed.conversationId || null,
+        previousResponseId,
+        passthroughHeaders,
         requiredCapabilities: parsed.requiredCapabilities,
         unsupportedFields: parsed.unsupportedFields,
         plainText: parsed.plainText,

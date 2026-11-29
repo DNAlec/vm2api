@@ -26,6 +26,7 @@ import { FULL_GEMINI_CAPABILITIES, NATIVE_TUI_CAPABILITIES } from '../../src/lib
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 import fs from 'node:fs'
 import {
+  buildDirectEnvelope,
   createDirectCragClient,
   mapCragWorkerError,
   prepareDirectNativeTurnBody,
@@ -3271,14 +3272,26 @@ function ccJsonResponder(res, status, body) {
 
 function ccMakeRecordingRuntime(recordedAcquires = []) {
   let seq = 0
+  const stickyBySession = new Map()
+  const activeLeases = new Map()
   return {
     async acquireNode(params) {
       recordedAcquires.push({ ...params })
+      if (params.pinNodeKey && !params.isAdminDiagnostic) {
+        throw new SchedulerApiError({
+          status: 403,
+          code: 'forbidden',
+          message: 'pin_node_key requires is_admin_diagnostic=true',
+        })
+      }
       const excluded = new Set(params.excludeNodes || [])
       const allowed = Array.isArray(params.allowedNodeKeys) ? params.allowedNodeKeys : []
+      const sticky = params.sessionId ? stickyBySession.get(params.sessionId) : null
       let key = null
       if (params.pinNodeKey && allowed.includes(params.pinNodeKey) && !excluded.has(params.pinNodeKey)) {
         key = params.pinNodeKey
+      } else if (sticky && allowed.includes(sticky) && !excluded.has(sticky)) {
+        key = sticky
       } else {
         key = allowed.find((k) => !excluded.has(k))
       }
@@ -3291,19 +3304,31 @@ function ccMakeRecordingRuntime(recordedAcquires = []) {
         })
       }
       const id = key.split(':').slice(1).join(':')
+      const leaseId = `gem-lease-${++seq}`
+      activeLeases.set(leaseId, { sessionId: params.sessionId || null, nodeKey: key })
       return {
-        lease_id: `gem-lease-${++seq}`,
+        lease_id: leaseId,
         lease_ttl_ms: 30_000,
         resolved_pool_id: params.originPoolId || '__default_gemini__',
         selected_node: { node_type: 'gemini_env', node_id: id, node_key: key },
-        explain: { affinity: { why: params.pinNodeKey === key ? 'pinned' : 'balanced' } },
+        explain: {
+          affinity: { why: params.pinNodeKey === key ? 'pinned' : sticky === key ? 'session_sticky' : 'balanced' },
+        },
       }
     },
     async switchNode(body) {
+      activeLeases.delete(body.release_lease_id)
       return this.acquireNode(body.next_attempt || {})
     },
-    async commitLease() {},
-    async releaseLease() {},
+    async commitLease(leaseId) {
+      const rec = activeLeases.get(leaseId)
+      if (rec?.sessionId) stickyBySession.set(rec.sessionId, rec.nodeKey)
+    },
+    async releaseLease(leaseId, payload) {
+      const rec = activeLeases.get(leaseId)
+      activeLeases.delete(leaseId)
+      if (rec?.sessionId && payload?.outcome === 'ok') stickyBySession.set(rec.sessionId, rec.nodeKey)
+    },
   }
 }
 
@@ -3956,9 +3981,10 @@ test('(B) inbound conversationId extraction enforces metadata.user_id > headers 
   assert.equal(fromBody, 'body-conv')
 })
 
-test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continuationCallIds and pins continuation account', async () => {
+test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continuationCallIds and keeps sessionId stickiness without non-admin pinNodeKey', async () => {
   const envs = [ccMakeEnv('env-pin-a'), ccMakeEnv('env-pin-b')]
   const acquires = []
+  const hostCalls = []
   let turn = 0
 
   const scheduler = createRawGeminiScheduler({
@@ -3968,7 +3994,8 @@ test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continu
       if (op === 'get') return { id: payload.id, proxy_id: `proxy-${payload.id}`, auth_method: 'oauth' }
       throw new Error(`unexpected op ${op}`)
     },
-    callHostStream: async () => {
+    callHostStream: async (_op, payload) => {
+      hostCalls.push({ id: payload.id, conversationId: payload.conversation_id || payload.body?.conversation_id })
       turn += 1
       if (turn === 1) {
         return ccMakeSseStream([
@@ -4016,6 +4043,7 @@ test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continu
   assert.equal(r1.statusCode, 200)
 
   // Turn 2 sends [user(tool_result), user(<system-reminder>)] (Magpie / CC style trailing reminder turn)
+  // even without repeating metadata.user_id, continuation binding reuses Turn 1 sessionId (NO pinNodeKey).
   const r2 = ccMakeRes()
   await handler(
     ccMakeReq({
@@ -4023,7 +4051,6 @@ test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continu
       body: {
         model: 'gemini-4-hydrogen-high',
         max_tokens: 1024,
-        metadata: { user_id: 'user_a_session_33333333-4444-4555-8666-777777777777' },
         tools: [{ name: 'Read', input_schema: { type: 'object', properties: { path: { type: 'string' } } } }],
         messages: [
           { role: 'user', content: 'Read /etc/hosts' },
@@ -4046,7 +4073,14 @@ test('(B) trailing [user(tool_result), user(<system-reminder>)] extracts continu
   )
   assert.equal(r2.statusCode, 200)
   assert.equal(acquires.length, 2)
-  assert.equal(acquires[1].pinNodeKey, 'gemini_env:env-pin-a')
+  assert.equal(acquires[1].pinNodeKey ?? null, null, 'non-admin tool continuation must never send pinNodeKey')
+  assert.equal(
+    acquires[1].sessionId,
+    acquires[0].sessionId,
+    'tool continuation must reuse Turn 1 sessionId for Rust sticky affinity',
+  )
+  assert.equal(hostCalls[1].id, 'env-pin-a')
+  assert.equal(hostCalls[1].conversationId, 'sess-pin-1')
 })
 
 // ---------------------------------------------------------------------------
@@ -4626,4 +4660,946 @@ test('(V5) MALFORMED_FUNCTION_CALL after valid functionCall preserves stopReason
     (ev) => evs.push(ev),
   )
   assert.equal(evs.find((e) => e.kind === 'stop')?.stopReason, 'tool')
+})
+
+// ---------------------------------------------------------------------------
+// 7. P0 Five-Wire Passthrough & Codex Continuity Regressions
+// ---------------------------------------------------------------------------
+
+test('(P0-1) targetSupportsWireProtocol & buildDirectEnvelope support 5 wire modes with clean legacy kernel fallback', async () => {
+  const fiveModeTarget = {
+    capabilities: [
+      'internal_wire_protocol_v1',
+      'internal_anthropic_wire_v1',
+      'internal_gemini_wire_v1',
+      'internal_openai_responses_wire_v1',
+      'internal_openai_chat_wire_v1',
+      'provider_result_v2',
+    ],
+    protocolCapabilities: {
+      internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+      provider_result_v2: true,
+      per_session_mcp: true,
+    },
+  }
+  for (const proto of ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat']) {
+    assert.equal(targetSupportsWireProtocol(fiveModeTarget, proto), true)
+  }
+
+  const capsOnlyTarget = {
+    capabilities: ['internal_openai_responses_wire_v1', 'internal_openai_chat_wire_v1'],
+    protocolCapabilities: {},
+  }
+  assert.equal(targetSupportsWireProtocol(capsOnlyTarget, 'openai-responses'), true)
+  assert.equal(targetSupportsWireProtocol(capsOnlyTarget, 'openai-chat'), true)
+  assert.equal(targetSupportsWireProtocol(capsOnlyTarget, 'anthropic'), false)
+
+  // Old kernel (0.5.5/0.5.6) without openai-responses / openai-chat capabilities
+  const oldKernelTarget = {
+    capabilities: ['internal_wire_protocol_v1', 'internal_anthropic_wire_v1', 'internal_gemini_wire_v1'],
+    protocolCapabilities: {
+      internal_wire_protocols: ['raw', 'gemini', 'anthropic'],
+      provider_result_v2: true,
+    },
+  }
+  assert.equal(targetSupportsWireProtocol(oldKernelTarget, 'openai-responses'), false)
+  assert.equal(targetSupportsWireProtocol(oldKernelTarget, 'openai-chat'), false)
+
+  // buildDirectEnvelope accepts native openai-responses & openai-chat and lifts system_prompt_mode cleanly
+  const respEnv = buildDirectEnvelope({
+    model: 'gemini-4-hydrogen-high',
+    requestId: 'req_p0_resp',
+    wireProtocol: 'openai-responses',
+    conversationId: 'cs_aaaaaaaaaaaaaaaaaaaaaaaa',
+    bodyObj: {
+      model: 'ignored',
+      input: 'hello',
+      service_tier: 'priority',
+      truncation: 'auto',
+      parallel_tool_calls: true,
+      store: false,
+      system_prompt_mode: 'zero',
+    },
+  })
+  assert.equal(respEnv.system_prompt_mode, 'zero')
+  assert.equal(respEnv.conversation_id, 'cs_aaaaaaaaaaaaaaaaaaaaaaaa')
+  assert.equal(respEnv.body.model, 'gemini-4-hydrogen-high')
+  assert.equal(respEnv.body.system_prompt_mode, undefined)
+  assert.equal(respEnv.body.service_tier, 'priority')
+  assert.equal(respEnv.body.store, false)
+
+  const chatEnv = buildDirectEnvelope({
+    model: 'gemini-4-hydrogen-high',
+    requestId: 'req_p0_chat',
+    wireProtocol: 'openai-chat',
+    bodyObj: {
+      model: 'ignored',
+      messages: [{ role: 'user', content: 'hi' }],
+      stream_options: { include_usage: true },
+      system_prompt_mode: 'official_full',
+    },
+  })
+  assert.equal(chatEnv.system_prompt_mode, undefined)
+  assert.equal(chatEnv.body.model, 'gemini-4-hydrogen-high')
+  assert.equal(chatEnv.body.system_prompt_mode, undefined)
+  assert.deepEqual(chatEnv.body.stream_options, { include_usage: true })
+
+  // Verify old kernel falls back to gemini-convert.mjs IR conversion for /v1/responses & /v1/chat/completions
+  const envs = [ccMakeEnv('env-p0-legacy')]
+  const sent = []
+  const directClient = {
+    async resolveTarget({ id }) {
+      return {
+        kind: 'session',
+        socketPath: '/tmp/p0-legacy.sock',
+        token: 't'.repeat(32),
+        envId: id,
+        accountRoute: false,
+        ...oldKernelTarget,
+      }
+    },
+    async openDirectStream(_target, opts) {
+      sent.push(opts)
+      return {
+        ok: true,
+        res: ccMakeSseStream([
+          `data: ${JSON.stringify({
+            candidates: [{ content: { role: 'model', parts: [{ text: 'legacy fallback ok' }] }, finishReason: 'STOP' }],
+          })}\n\n`,
+        ]),
+      }
+    },
+    async cancelDirectTurn() {},
+    invalidate() {},
+  }
+  const scheduler = createRawGeminiScheduler({
+    schedulerRuntime: ccMakeRecordingRuntime(),
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return { id: payload.id, proxy_id: `proxy-${payload.id}`, auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('should use directClient')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    directClient,
+  })
+  const handler = createGeminiPublicHandler({ json: ccJsonResponder, readBody: async () => ({}), scheduler })
+
+  const resResp = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/responses',
+      headers: {
+        'x-codex-turn-metadata': '{"turn":1}',
+        'x-codex-window-id': 'win-legacy-1',
+        'x-codex-exclude-stream-fields': 'obfuscation',
+      },
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        input: 'hello legacy',
+        service_tier: 'priority',
+        truncation: 'auto',
+        parallel_tool_calls: true,
+        store: false,
+      },
+    }),
+    resResp,
+  )
+  assert.equal(resResp.statusCode, 200)
+  assert.equal(sent[0].wireProtocol, 'gemini')
+  assert.ok(Array.isArray(sent[0].bodyObj.contents), 'old kernel must fall back to converted Gemini contents')
+
+  const resChat = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/chat/completions',
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        messages: [{ role: 'user', content: 'hello chat legacy' }],
+        service_tier: 'auto',
+        parallel_tool_calls: false,
+        store: false,
+      },
+    }),
+    resChat,
+  )
+  assert.equal(resChat.statusCode, 200)
+  assert.equal(sent[1].wireProtocol, 'gemini')
+  assert.ok(Array.isArray(sent[1].bodyObj.contents))
+})
+
+test('(P0-2) openai-responses passthrough locks system_prompt_mode, strips kin_provider_result, handles Codex tools & uncached billing', async () => {
+  const envs = [ccMakeEnv('env-p0-resp')]
+  const sent = []
+  const billed = []
+  let streamFrames = []
+
+  const directClient = {
+    async resolveTarget({ id }) {
+      return {
+        kind: 'session',
+        socketPath: '/tmp/p0-resp.sock',
+        token: 't'.repeat(32),
+        envId: id,
+        accountRoute: false,
+        capabilities: ['internal_openai_responses_wire_v1', 'provider_result_v2'],
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+          provider_result_v2: true,
+          per_session_mcp: true,
+        },
+      }
+    },
+    async openDirectStream(_target, opts) {
+      sent.push(opts)
+      const stream = ccMakeSseStream(streamFrames)
+      stream.headers = { 'x-kin-provider-result': JSON.stringify({ response_id: 'resp_hdr_fallback' }) }
+      return { ok: true, res: stream }
+    },
+    async cancelDirectTurn() {},
+    invalidate() {},
+  }
+
+  const scheduler = createRawGeminiScheduler({
+    schedulerRuntime: ccMakeRecordingRuntime(),
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return { id: payload.id, proxy_id: `proxy-${payload.id}`, auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('should use directClient')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    apiKeyStore: {
+      recordUsage: (_rec, usage) => billed.push(usage),
+    },
+    directClient,
+  })
+  const handler = createGeminiPublicHandler({ json: ccJsonResponder, readBody: async () => ({}), scheduler })
+
+  // Streaming Responses with Codex apply_patch_call + malicious system_prompt_mode override attempt
+  streamFrames = [
+    `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_p0_1', object: 'response', status: 'in_progress', model: 'gemini-4-hydrogen-high', output: [] } })}\n\n`,
+    `event: response.output_item.added\ndata: ${JSON.stringify({ type: 'response.output_item.added', output_index: 0, item: { id: 'ap_1', type: 'apply_patch_call', call_id: 'call_ap_1', operation: { type: 'update_file', path: 'a.txt', diff: '+ok' } } })}\n\n`,
+    `event: response.output_item.done\ndata: ${JSON.stringify({ type: 'response.output_item.done', output_index: 0, item: { id: 'ap_1', type: 'apply_patch_call', status: 'completed', call_id: 'call_ap_1', operation: { type: 'update_file', path: 'a.txt', diff: '+ok' } } })}\n\n`,
+    `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_p0_1', object: 'response', status: 'completed', model: 'gemini-4-hydrogen-high', output: [{ id: 'ap_1', type: 'apply_patch_call', status: 'completed', call_id: 'call_ap_1', operation: { type: 'update_file', path: 'a.txt', diff: '+ok' } }], usage: { input_tokens: 100, input_tokens_details: { cached_tokens: 30 }, output_tokens: 25, total_tokens: 125 } } })}\n\n`,
+    `event: kin_provider_result\ndata: ${JSON.stringify({ response_id: 'resp_p0_1', conversation_id: 'cs_p0_1', visible_output: true, provider_complete: true, finish_reason: 'tool_use', usage: { input_tokens: 70, cache_read_input_tokens: 30, output_tokens: 25, thinking_tokens: 4 } })}\n\n`,
+  ]
+  const resStream = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/responses',
+      headers: {
+        'x-codex-turn-metadata': '{"turn_id":"t1"}',
+        'x-codex-window-id': 'win-p0-1',
+        'x-codex-exclude-stream-fields': 'obfuscation',
+      },
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        stream: true,
+        input: 'patch file',
+        tools: [{ type: 'apply_patch' }],
+        service_tier: 'priority',
+        truncation: 'auto',
+        parallel_tool_calls: true,
+        store: false,
+        system_prompt_mode: 'zero',
+        crag_prompt: 'injected',
+        gateway_policy: { queue_wait_ms: 1 },
+      },
+    }),
+    resStream,
+  )
+  assert.equal(resStream.statusCode, 200)
+  assert.equal(sent[0].wireProtocol, 'openai-responses')
+  assert.equal(sent[0].providerResult, true)
+  assert.equal(
+    sent[0].bodyObj.system_prompt_mode,
+    'official_full',
+    'client must never override gateway system_prompt_mode',
+  )
+  assert.equal(sent[0].bodyObj.crag_prompt, undefined)
+  assert.equal(sent[0].bodyObj.gateway_policy, undefined)
+  assert.equal(sent[0].bodyObj.service_tier, 'priority')
+  assert.equal(sent[0].bodyObj.truncation, 'auto')
+  assert.equal(sent[0].bodyObj.parallel_tool_calls, true)
+  assert.equal(sent[0].bodyObj.store, false)
+  assert.deepEqual(sent[0].passthroughHeaders, {
+    'x-codex-turn-metadata': '{"turn_id":"t1"}',
+    'x-codex-exclude-stream-fields': 'obfuscation',
+  })
+  assert.equal(
+    sent[0].passthroughHeaders['x-codex-window-id'],
+    undefined,
+    'raw x-codex-window-id must not be forwarded to shared worker (tenant-scoped envelope.conversation_id is used)',
+  )
+  const sseText = resStream.bodyText()
+  assert.match(sseText, /apply_patch_call/)
+  assert.match(sseText, /response\.completed/)
+  assert.doesNotMatch(
+    sseText,
+    /kin_provider_result/,
+    'kin_provider_result must be strictly stripped from downstream SSE',
+  )
+  assert.equal(billed[0].input_tokens, 70)
+  assert.equal(billed[0].cache_read_input_tokens, 30)
+  assert.equal(billed[0].output_tokens, 25)
+  assert.equal(billed[0].reasoning_tokens, 4)
+
+  // Non-streaming Responses returns native response JSON
+  streamFrames = [
+    `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_p0_2', object: 'response', status: 'in_progress', model: 'gemini-4-hydrogen-high', output: [] } })}\n\n`,
+    `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: 'hello codex' })}\n\n`,
+    `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_p0_2', object: 'response', status: 'completed', model: 'gemini-4-hydrogen-high', output: [{ id: 'msg_1', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'hello codex' }] }], output_text: 'hello codex' } })}\n\n`,
+    `event: kin_provider_result\ndata: ${JSON.stringify({ response_id: 'resp_p0_2', visible_output: true, provider_complete: true, finish_reason: 'STOP', usage: { input_tokens: 40, cache_read_input_tokens: 10, output_tokens: 12 } })}\n\n`,
+  ]
+  const resJson = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/responses',
+      body: { model: 'gemini-4-hydrogen-high', stream: false, input: 'hi' },
+    }),
+    resJson,
+  )
+  assert.equal(resJson.statusCode, 200)
+  const parsedJson = resJson.jsonBody()
+  assert.equal(parsedJson.id, 'resp_p0_2')
+  assert.equal(parsedJson.output_text, 'hello codex')
+  assert.equal(resJson.headers['x-kin-provider-result'], undefined)
+
+  // Empty/incomplete provider_result fails with 502 before commit
+  streamFrames = [
+    `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_empty', object: 'response', status: 'in_progress', model: 'gemini-4-hydrogen-high', output: [] } })}\n\n`,
+    `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_empty', object: 'response', status: 'completed', model: 'gemini-4-hydrogen-high', output: [] } })}\n\n`,
+    `event: kin_provider_result\ndata: ${JSON.stringify({ response_id: 'resp_empty', visible_output: false, provider_complete: false, finish_reason: 'STOP' })}\n\n`,
+  ]
+  const resEmpty = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/responses',
+      body: { model: 'gemini-4-hydrogen-high', stream: true, input: 'trigger empty' },
+    }),
+    resEmpty,
+  )
+  assert.equal(resEmpty.statusCode, 502)
+  assert.doesNotMatch(resEmpty.bodyText(), /kin_provider_result/)
+})
+
+test('(P0-3) openai-chat passthrough locks system_prompt_mode, strips kin_provider_result, and bills uncached tokens', async () => {
+  const envs = [ccMakeEnv('env-p0-chat')]
+  const sent = []
+  const billed = []
+  let streamFrames = []
+
+  const directClient = {
+    async resolveTarget({ id }) {
+      return {
+        kind: 'session',
+        socketPath: '/tmp/p0-chat.sock',
+        token: 't'.repeat(32),
+        envId: id,
+        accountRoute: false,
+        capabilities: ['internal_openai_chat_wire_v1', 'provider_result_v2'],
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+          provider_result_v2: true,
+        },
+      }
+    },
+    async openDirectStream(_target, opts) {
+      sent.push(opts)
+      return { ok: true, res: ccMakeSseStream(streamFrames) }
+    },
+    async cancelDirectTurn() {},
+    invalidate() {},
+  }
+
+  const scheduler = createRawGeminiScheduler({
+    schedulerRuntime: ccMakeRecordingRuntime(),
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return { id: payload.id, proxy_id: `proxy-${payload.id}`, auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('should use directClient')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    apiKeyStore: {
+      recordUsage: (_rec, usage) => billed.push(usage),
+    },
+    directClient,
+  })
+  const handler = createGeminiPublicHandler({ json: ccJsonResponder, readBody: async () => ({}), scheduler })
+
+  streamFrames = [
+    `data: ${JSON.stringify({ id: 'chatcmpl_p0_1', object: 'chat.completion.chunk', created: 1700000000, model: 'gemini-4-hydrogen-high', choices: [{ index: 0, delta: { role: 'assistant', reasoning_content: 'thinking step' }, finish_reason: null }] })}\n\n`,
+    `data: ${JSON.stringify({ id: 'chatcmpl_p0_1', object: 'chat.completion.chunk', created: 1700000000, model: 'gemini-4-hydrogen-high', choices: [{ index: 0, delta: { content: 'final answer' }, finish_reason: null }] })}\n\n`,
+    `data: ${JSON.stringify({ id: 'chatcmpl_p0_1', object: 'chat.completion.chunk', created: 1700000000, model: 'gemini-4-hydrogen-high', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`,
+    `data: ${JSON.stringify({ id: 'chatcmpl_p0_1', object: 'chat.completion.chunk', created: 1700000000, model: 'gemini-4-hydrogen-high', choices: [], usage: { prompt_tokens: 90, prompt_tokens_details: { cached_tokens: 20 }, completion_tokens: 15, total_tokens: 105 } })}\n\n`,
+    'data: [DONE]\n\n',
+    `event: kin_provider_result\ndata: ${JSON.stringify({ conversation_id: 'cs_chat_1', visible_output: true, provider_complete: true, finish_reason: 'stop', usage: { input_tokens: 70, cache_read_input_tokens: 20, output_tokens: 15, thinking_tokens: 6 } })}\n\n`,
+  ]
+  const resStream = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/chat/completions',
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        stream: true,
+        stream_options: { include_usage: true },
+        reasoning_effort: 'high',
+        service_tier: 'auto',
+        parallel_tool_calls: true,
+        store: false,
+        system_prompt_mode: 'zero',
+        messages: [{ role: 'user', content: 'hi chat' }],
+      },
+    }),
+    resStream,
+  )
+  assert.equal(resStream.statusCode, 200)
+  assert.equal(sent[0].wireProtocol, 'openai-chat')
+  assert.equal(sent[0].providerResult, true)
+  assert.equal(sent[0].bodyObj.system_prompt_mode, 'official_full')
+  const chatSse = resStream.bodyText()
+  assert.match(chatSse, /reasoning_content/)
+  assert.match(chatSse, /final answer/)
+  assert.match(chatSse, /data: \[DONE\]/)
+  assert.doesNotMatch(chatSse, /kin_provider_result/)
+  assert.equal(billed[0].input_tokens, 70)
+  assert.equal(billed[0].cache_read_input_tokens, 20)
+  assert.equal(billed[0].output_tokens, 15)
+  assert.equal(billed[0].reasoning_tokens, 6)
+
+  // Non-streaming Chat completion
+  const resJson = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/chat/completions',
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        stream: false,
+        messages: [{ role: 'user', content: 'hi chat json' }],
+      },
+    }),
+    resJson,
+  )
+  assert.equal(resJson.statusCode, 200)
+  const chatJson = resJson.jsonBody()
+  assert.equal(chatJson.id, 'chatcmpl_p0_1')
+  assert.equal(chatJson.object, 'chat.completion')
+  assert.equal(chatJson.choices[0].message.content, 'final answer')
+  assert.equal(chatJson.choices[0].message.reasoning_content, 'thinking step')
+  assert.equal(chatJson.usage.prompt_tokens, 90)
+  assert.equal(chatJson.usage.prompt_tokens_details.cached_tokens, 20)
+  assert.equal(chatJson.usage.completion_tokens, 15)
+})
+
+test('(P0-4) Codex session identity, previous_response_id sessionId stickiness (no non-admin pinNodeKey), tenant isolation & _r<epoch> degradation', async () => {
+  // 1. Unified identity extraction from prompt_cache_key, x-codex-window-id, session_id, x-session-id, previous_response_id
+  assert.equal(resolveSchedulerIdentity({ inbound: { prompt_cache_key: 'pck_abc' } }).sessionId, 'pck_abc')
+  assert.equal(resolveSchedulerIdentity({ headers: { 'x-codex-window-id': 'win_xyz' } }).sessionId, 'win_xyz')
+  assert.equal(resolveSchedulerIdentity({ headers: { session_id: 'hdr_sid_1' } }).sessionId, 'hdr_sid_1')
+  assert.equal(resolveSchedulerIdentity({ headers: { 'x-session-id': 'hdr_xsid_1' } }).sessionId, 'hdr_xsid_1')
+  assert.equal(resolveSchedulerIdentity({ inbound: { previous_response_id: 'resp_prev_9' } }).sessionId, 'resp_prev_9')
+  // prompt_cache_key beats x-codex-window-id so two threads in the same window stay isolated
+  assert.equal(
+    resolveSchedulerIdentity({
+      inbound: { prompt_cache_key: 'pck_thread_1' },
+      headers: { 'x-codex-window-id': 'win_shared' },
+    }).sessionId,
+    'pck_thread_1',
+  )
+
+  // 2. previous_response_id stickiness via Rust sessionId sticky bindings (strictly enforcing
+  // Rust's 403 forbidden when pinNodeKey is passed without isAdminDiagnostic=true), tenant isolation,
+  // degraded _r<epoch> recovery, and forbidden fallback on admin pinNodeKey.
+  const envs = [ccMakeEnv('env-p0-a'), ccMakeEnv('env-p0-b')]
+  let blockEnvASticky = false
+  let forbidAdminPin = false
+  const acquireLog = []
+  const directCalls = []
+  const stickyBySession = new Map()
+  const activeLeases = new Map()
+  let nextRespId = 'resp_turn_1'
+
+  const runtime = {
+    async acquireNode(params) {
+      acquireLog.push({
+        pinNodeKey: params.pinNodeKey || null,
+        isAdminDiagnostic: Boolean(params.isAdminDiagnostic),
+        sessionId: params.sessionId,
+      })
+      if (params.pinNodeKey && (!params.isAdminDiagnostic || forbidAdminPin)) {
+        throw new SchedulerApiError({
+          status: 403,
+          code: 'forbidden',
+          message: 'pin_node_key requires is_admin_diagnostic=true',
+        })
+      }
+      const sticky = params.sessionId ? stickyBySession.get(params.sessionId) : null
+      let chosen = 'env-p0-b'
+      let why = 'rust-scheduler'
+      if (sticky === 'gemini_env:env-p0-a' && !blockEnvASticky) {
+        chosen = 'env-p0-a'
+        why = 'session_sticky'
+      } else if (!sticky && !blockEnvASticky && params.sessionId === 'win-tenant-a') {
+        chosen = 'env-p0-a'
+      }
+      const leaseId = `lease_${acquireLog.length}`
+      activeLeases.set(leaseId, { sessionId: params.sessionId || null, nodeKey: `gemini_env:${chosen}` })
+      return {
+        lease_id: leaseId,
+        selected_node: { node_type: 'gemini_env', node_id: chosen, node_key: `gemini_env:${chosen}` },
+        explain: { affinity: { why } },
+      }
+    },
+    async commitLease(leaseId) {
+      const rec = activeLeases.get(leaseId)
+      if (rec?.sessionId) stickyBySession.set(rec.sessionId, rec.nodeKey)
+    },
+    async releaseLease(leaseId, payload) {
+      const rec = activeLeases.get(leaseId)
+      activeLeases.delete(leaseId)
+      if (rec?.sessionId && payload?.outcome === 'ok') stickyBySession.set(rec.sessionId, rec.nodeKey)
+    },
+    async switchNode() {
+      throw new Error('unexpected switchNode')
+    },
+  }
+
+  const directClient = {
+    async resolveTarget({ id }) {
+      return {
+        kind: 'session',
+        socketPath: `/tmp/${id}.sock`,
+        token: 't'.repeat(32),
+        envId: id,
+        accountRoute: false,
+        capabilities: ['internal_openai_responses_wire_v1', 'provider_result_v2'],
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+          provider_result_v2: true,
+        },
+      }
+    },
+    async openDirectStream(target, opts) {
+      directCalls.push({
+        envId: target.envId,
+        conversationId: opts.conversationId,
+        sessionReset: opts.sessionReset,
+        bodyObj: opts.bodyObj,
+      })
+      const rid = nextRespId
+      return {
+        ok: true,
+        res: ccMakeSseStream([
+          `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: rid, object: 'response', status: 'in_progress', model: 'gemini-4-hydrogen-high', output: [] } })}\n\n`,
+          `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', delta: `reply ${rid}` })}\n\n`,
+          `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: rid, object: 'response', status: 'completed', model: 'gemini-4-hydrogen-high', output: [{ id: 'm1', type: 'message', role: 'assistant', content: [{ type: 'output_text', text: `reply ${rid}` }] }], output_text: `reply ${rid}` } })}\n\n`,
+          `event: kin_provider_result\ndata: ${JSON.stringify({ response_id: rid, conversation_id: opts.conversationId, visible_output: true, provider_complete: true, finish_reason: 'STOP' })}\n\n`,
+        ]),
+      }
+    },
+    async cancelDirectTurn() {},
+    invalidate() {},
+  }
+
+  const scheduler = createRawGeminiScheduler({
+    schedulerRuntime: runtime,
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return { id: payload.id, proxy_id: `proxy-${payload.id}`, auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('should use directClient')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    directClient,
+  })
+  const handler = createGeminiPublicHandler({ json: ccJsonResponder, readBody: async () => ({}), scheduler })
+
+  // Turn 1 (Tenant A with x-codex-window-id): lands on env-p0-a and records resp_turn_1 + sessionId
+  nextRespId = 'resp_turn_1'
+  const r1 = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/responses',
+      headers: { 'x-codex-window-id': 'win-tenant-a' },
+      apiKeyRecord: { id: 'key-tenant-a', group_type: 'gemini' },
+      body: { model: 'gemini-4-hydrogen-high', stream: false, input: 'turn 1' },
+    }),
+    r1,
+  )
+  assert.equal(r1.statusCode, 200)
+  const turn1ConvId = directCalls[0].conversationId
+  assert.match(turn1ConvId, /^cs_[a-f0-9]{24}$/)
+
+  // Turn 2 (Tenant A with ONLY previous_response_id): reuses Turn 1 sessionId (NO pinNodeKey -> no 403),
+  // lands on env-p0-a via Rust sticky binding & reuses exact turn1ConvId.
+  nextRespId = 'resp_turn_2'
+  const r2 = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/responses',
+      apiKeyRecord: { id: 'key-tenant-a', group_type: 'gemini' },
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        stream: false,
+        previous_response_id: 'resp_turn_1',
+        input: 'turn 2',
+      },
+    }),
+    r2,
+  )
+  assert.equal(r2.statusCode, 200)
+  assert.equal(acquireLog[1].pinNodeKey, null, 'normal previous_response_id must NEVER send pinNodeKey')
+  assert.equal(
+    acquireLog[1].sessionId,
+    'win-tenant-a',
+    'previous_response_id must reuse Turn 1 sessionId for Rust sticky routing',
+  )
+  assert.equal(directCalls[1].envId, 'env-p0-a')
+  assert.equal(directCalls[1].conversationId, turn1ConvId)
+
+  // Turn 2b (Tenant B forging Tenant A's previous_response_id): NO pin, DIFFERENT sessionId & conversationId,
+  // AND forged previous_response_id / prompt_cache_key / conversation_id MUST NOT be forwarded in outbound body.
+  nextRespId = 'resp_turn_other'
+  const rOther = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/responses',
+      apiKeyRecord: { id: 'key-tenant-b', group_type: 'gemini' },
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        stream: false,
+        previous_response_id: 'resp_turn_1',
+        prompt_cache_key: 'forged_cache_key',
+        conversation_id: 'cs_forged_conv_id',
+        session_id: 'forged_session_id',
+        input: 'cross-tenant probe',
+      },
+    }),
+    rOther,
+  )
+  assert.equal(rOther.statusCode, 200)
+  assert.equal(acquireLog[2].pinNodeKey, null, 'cross-tenant previous_response_id must not pin another tenant node')
+  assert.notEqual(
+    acquireLog[2].sessionId,
+    'win-tenant-a',
+    'cross-tenant request must never inherit another tenant sessionId',
+  )
+  assert.notEqual(
+    directCalls[2].conversationId,
+    turn1ConvId,
+    'cross-tenant previous_response_id must never reuse another tenant conversation_id',
+  )
+  assert.equal(
+    directCalls[2].bodyObj.previous_response_id,
+    undefined,
+    'forged previous_response_id must be stripped from outbound worker body to prevent cross-tenant session lookup',
+  )
+  assert.equal(directCalls[2].bodyObj.prompt_cache_key, undefined)
+  assert.equal(directCalls[2].bodyObj.conversation_id, undefined)
+  assert.equal(directCalls[2].bodyObj.session_id, undefined)
+
+  // Turn 3 (Tenant A when sticky env-p0-a is unavailable): Rust degrades cleanly to env-p0-b + _r1 (zero colons)
+  blockEnvASticky = true
+  nextRespId = 'resp_turn_3'
+  const r3 = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/responses',
+      apiKeyRecord: { id: 'key-tenant-a', group_type: 'gemini' },
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        stream: false,
+        previous_response_id: 'resp_turn_2',
+        input: 'turn 3 degraded',
+      },
+    }),
+    r3,
+  )
+  assert.equal(r3.statusCode, 200)
+  assert.equal(acquireLog[3].pinNodeKey, null)
+  assert.equal(acquireLog[3].sessionId, 'win-tenant-a')
+  assert.equal(directCalls[3].envId, 'env-p0-b')
+  assert.equal(directCalls[3].conversationId, `${turn1ConvId}_r1`)
+  assert.equal(directCalls[3].conversationId.includes(':'), false, 'recovery conversation_id must never contain ":"')
+  assert.equal(directCalls[3].bodyObj.previous_response_id, undefined)
+  assert.equal(directCalls[3].sessionReset, true)
+
+  // Turn 4 (Explicit admin pinNodeKey rejected with 403 forbidden): safely degrades to unpinned acquire
+  forbidAdminPin = true
+  const beforePinFallback = acquireLog.length
+  const rAdminFallback = await scheduler.complete({
+    model: 'gemini-4-hydrogen-high',
+    text: 'admin pin fallback',
+    pinNodeKey: 'gemini_env:env-p0-a',
+    isAdminDiagnostic: true,
+    apiKeyRecord: { id: 'key-tenant-a', group_type: 'gemini' },
+  })
+  assert.equal(rAdminFallback.account_id, 'env-p0-b')
+  assert.equal(acquireLog[beforePinFallback].pinNodeKey, 'gemini_env:env-p0-a')
+  assert.equal(
+    acquireLog[beforePinFallback + 1].pinNodeKey,
+    null,
+    '403 forbidden on pinNodeKey must degrade to unpinned acquire',
+  )
+})
+
+test('(P1-1) Anthropic passthrough preserves role:system inline tools, advisor/web_search history & output_config without 400 or false tool contract rejection', async () => {
+  const envs = [ccMakeEnv('env-p1-cc')]
+  const sent = []
+  let streamFrames = []
+
+  const directClient = {
+    async resolveTarget({ id }) {
+      return {
+        kind: 'session',
+        socketPath: '/tmp/p1-cc.sock',
+        token: 't'.repeat(32),
+        envId: id,
+        accountRoute: false,
+        capabilities: ['internal_anthropic_wire_v1', 'provider_result_v2'],
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+          provider_result_v2: true,
+        },
+      }
+    },
+    async openDirectStream(_target, opts) {
+      sent.push(opts)
+      return { ok: true, res: ccMakeSseStream(streamFrames) }
+    },
+    async cancelDirectTurn() {},
+    invalidate() {},
+  }
+
+  const scheduler = createRawGeminiScheduler({
+    schedulerRuntime: ccMakeRecordingRuntime(),
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return { id: payload.id, proxy_id: `proxy-${payload.id}`, auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('should use directClient')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    directClient,
+  })
+  const handler = createGeminiPublicHandler({ json: ccJsonResponder, readBody: async () => ({}), scheduler })
+
+  // Upstream emits server_tool_use(web_search) + web_search_tool_result + inline-added DynamicTool call
+  streamFrames = [
+    `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_p1', type: 'message', role: 'assistant', model: 'gemini-4-hydrogen-high', content: [], usage: { input_tokens: 50, output_tokens: 0 } } })}\n\n`,
+    `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'server_tool_use', id: 'srv_1', name: 'web_search', input: {} } })}\n\n`,
+    `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"query":"p1"}' } })}\n\n`,
+    `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+    `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 1, content_block: { type: 'web_search_tool_result', tool_use_id: 'srv_1', content: [{ type: 'web_search_result', title: 'Doc', url: 'https://example.com' }] } })}\n\n`,
+    `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 1 })}\n\n`,
+    `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 2, content_block: { type: 'tool_use', id: 'tu_dyn_1', name: 'DynamicTool', input: {} } })}\n\n`,
+    `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '{"q":"ok"}' } })}\n\n`,
+    `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 2 })}\n\n`,
+    `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 20 } })}\n\n`,
+    `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+    `event: kin_provider_result\ndata: ${JSON.stringify({ conversation_id: 'cs_p1', visible_output: true, provider_complete: true, finish_reason: 'tool_use', usage: { input_tokens: 50, cache_read_input_tokens: 10, output_tokens: 20 } })}\n\n`,
+  ]
+
+  const res = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/messages',
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        max_tokens: 1024,
+        stream: false,
+        output_config: {
+          effort: 'high',
+          format: { type: 'json_schema', schema: { type: 'object', properties: { ok: { type: 'boolean' } } } },
+        },
+        tools: [
+          { type: 'advisor_20260301', name: 'advisor' },
+          { type: 'web_search_20250305', name: 'web_search' },
+          { name: 'RemovedTool', input_schema: { type: 'object', properties: {} } },
+        ],
+        messages: [
+          {
+            role: 'system',
+            content: [
+              {
+                type: 'tool_addition',
+                tool_definition: {
+                  name: 'DynamicTool',
+                  input_schema: { type: 'object', properties: { q: { type: 'string' } } },
+                },
+              },
+              { type: 'tool_removal', tool_name: 'RemovedTool' },
+            ],
+          },
+          {
+            role: 'assistant',
+            content: [
+              { type: 'server_tool_use', id: 'srv_old', name: 'advisor', input: {} },
+              {
+                type: 'advisor_tool_result',
+                tool_use_id: 'srv_old',
+                content: { type: 'advisor_result', text: 'advice' },
+              },
+            ],
+          },
+          { role: 'user', content: 'Run dynamic tool.' },
+        ],
+      },
+    }),
+    res,
+  )
+
+  assert.equal(res.statusCode, 200)
+  assert.equal(sent[0].wireProtocol, 'anthropic')
+  // Native Anthropic passthrough forwards messages[] and output_config intact to CRAGGemini
+  assert.equal(sent[0].bodyObj.messages[0].role, 'system')
+  assert.equal(sent[0].bodyObj.messages[0].content[0].type, 'tool_addition')
+  assert.equal(sent[0].bodyObj.output_config.format.type, 'json_schema')
+  assert.equal(sent[0].bodyObj.output_config.effort, 'high')
+  // Non-streaming response preserves server_tool_use, web_search_tool_result, and DynamicTool tool_use
+  const outJson = res.jsonBody()
+  assert.equal(outJson.content[0].type, 'server_tool_use')
+  assert.deepEqual(outJson.content[0].input, { query: 'p1' })
+  assert.equal(outJson.content[1].type, 'web_search_tool_result')
+  assert.equal(outJson.content[2].type, 'tool_use')
+  assert.equal(outJson.content[2].name, 'DynamicTool')
+  assert.deepEqual(outJson.content[2].input, { q: 'ok' })
+})
+
+test('(Hotfix) Anthropic/Gemini 5-mode passthrough 403 ToS failover + nested Gemini 409 non-conflict unwrapping', async () => {
+  const envs = [ccMakeEnv('env-s1'), ccMakeEnv('env-s0'), ccMakeEnv('env-s2')]
+  const acquires = []
+  const switchFailures = []
+  const baseRt = ccMakeRecordingRuntime(acquires)
+  const runtime = {
+    ...baseRt,
+    async switchNode(body) {
+      switchFailures.push(body.failure)
+      return baseRt.switchNode(body)
+    },
+  }
+
+  let directMode = 'sse_403_tos_on_s1'
+  const directCalls = []
+  const directClient = {
+    async resolveTarget({ id }) {
+      return {
+        kind: 'session',
+        socketPath: `/tmp/${id}.sock`,
+        token: 't'.repeat(32),
+        envId: id,
+        accountRoute: false,
+        capabilities: ['internal_anthropic_wire_v1', 'internal_gemini_wire_v1', 'provider_result_v2'],
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+          provider_result_v2: true,
+        },
+      }
+    },
+    async openDirectStream(target, opts) {
+      directCalls.push({ envId: target.envId, wireProtocol: opts.wireProtocol })
+      if (directMode === 'sse_403_tos_on_s1' && target.envId === 'env-s1') {
+        return {
+          ok: true,
+          res: ccMakeSseStream([
+            `event: error\ndata: ${JSON.stringify({
+              type: 'error',
+              error: {
+                type: 'permission_error',
+                code: 'TOS_VIOLATION',
+                message: 'This service has been disabled in this account for violation of Terms of Service.',
+              },
+            })}\n\n`,
+          ]),
+        }
+      }
+      if (directMode === 'nb2_409_cancelled') {
+        const mapped = mapCragWorkerError(409, {
+          error: {
+            code: 409,
+            message: 'native turn cancelled',
+            status: 'ABORTED',
+            details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'cancelled' }],
+          },
+        })
+        return { ok: false, fallback: false, error: mapped }
+      }
+      return {
+        ok: true,
+        res: ccMakeSseStream([
+          `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_ok', type: 'message', role: 'assistant', model: 'gemini-4-hydrogen-high', content: [], usage: { input_tokens: 5, output_tokens: 0 } } })}\n\n`,
+          `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`,
+          `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `ok-from-${target.envId}` } })}\n\n`,
+          `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+          `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 3 } })}\n\n`,
+          `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+          `event: kin_provider_result\ndata: ${JSON.stringify({ conversation_id: opts.conversationId, visible_output: true, provider_complete: true, finish_reason: 'STOP' })}\n\n`,
+        ]),
+      }
+    },
+    async cancelDirectTurn() {},
+    invalidate() {},
+  }
+
+  const scheduler = createRawGeminiScheduler({
+    schedulerRuntime: runtime,
+    callHost: async (op, payload) => {
+      if (op === 'list') return { payload_state: 'installed', environments: envs }
+      if (op === 'get') return { id: payload.id, proxy_id: `proxy-${payload.id}`, auth_method: 'oauth' }
+      throw new Error(`unexpected op ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('should use directClient')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    directClient,
+  })
+  const handler = createGeminiPublicHandler({ json: ccJsonResponder, readBody: async () => ({}), scheduler })
+
+  // 1. Anthropic passthrough SSE 403 ToS error on env-s1 -> fails over cleanly to env-s0 (200)
+  const r1 = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1/messages',
+      body: {
+        model: 'gemini-4-hydrogen-high',
+        max_tokens: 256,
+        messages: [{ role: 'user', content: 'hello' }],
+      },
+    }),
+    r1,
+  )
+  assert.equal(r1.statusCode, 200)
+  assert.deepEqual(
+    directCalls.map((c) => c.envId),
+    ['env-s1', 'env-s0'],
+  )
+  assert.equal(switchFailures[0]?.error_class, 'permanent_ban')
+  assert.equal(r1.jsonBody().content[0].text, 'ok-from-env-s0')
+
+  // 2. Nested Gemini 409 cancelled error must NOT masquerade as suspended-tool gemini_session_conflict
+  directMode = 'nb2_409_cancelled'
+  directCalls.length = 0
+  const r2 = ccMakeRes()
+  await handler(
+    ccMakeReq({
+      url: '/v1beta/models/gemini-4-hydrogen-high:generateContent',
+      body: { contents: [{ role: 'user', parts: [{ text: 'NB2 test' }] }] },
+    }),
+    r2,
+  )
+  assert.notEqual(r2.statusCode, 409, 'nested cancelled 409 must not be mislabeled as 409 gemini_session_conflict')
+  assert.equal(directCalls.length, 1, 'cancelled 409 must not trigger spurious session_retry')
 })

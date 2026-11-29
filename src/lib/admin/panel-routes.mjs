@@ -281,6 +281,7 @@ import {
   hasKernelInstallSafetyHold,
   installKernelTargets,
   cancelKernelInstall,
+  cancelAllKernelInstalls,
   listActiveKernelInstalls,
   releaseKernelInstallSafetyHold,
   retainKernelInstallSafetyHold,
@@ -356,6 +357,7 @@ import {
   syncSlotIdentityTimezoneAndPreset,
 } from '../identity/slot-computer.mjs'
 import { runFleetUpdate, fleetStatus } from '../vm/fleet-update.mjs'
+import { reconcileFleet } from '../vm/fleet-reconcile.mjs'
 import {
   captureWrapSample,
   cragTargetArch,
@@ -1995,6 +1997,7 @@ export function createPanelHandler(ctx) {
       pathname.startsWith('/admin/vms/') ||
       pathname.startsWith('/admin/vm/') ||
       pathname === '/api/panel/dataplane' ||
+      pathname === '/api/panel/fleet/reconcile' ||
       pathname.startsWith('/api/panel/kernels/') ||
       pathname.startsWith('/api/panel/wrap-cli/') ||
       pathname === '/api/panel/probe' ||
@@ -4144,6 +4147,50 @@ export function createPanelHandler(ctx) {
         })
         return json(res, 200, panel.ok(report))
       }
+      if (req.method === 'POST' && p === '/api/panel/fleet/reconcile') {
+        const body = await readBody(req, 32 * 1024).catch(() => ({}))
+        if (
+          !body ||
+          typeof body !== 'object' ||
+          Array.isArray(body) ||
+          (body.dry_run !== undefined && typeof body.dry_run !== 'boolean') ||
+          (body.pull_crag !== undefined && typeof body.pull_crag !== 'boolean') ||
+          (body.recreate_outdated_images !== undefined && typeof body.recreate_outdated_images !== 'boolean') ||
+          (body.crag_tag !== undefined && body.crag_tag !== null && typeof body.crag_tag !== 'string')
+        ) {
+          return json(res, 400, {
+            ok: false,
+            error: { code: 'reconcile_invalid_request', message: 'reconcile 请求参数格式无效' },
+          })
+        }
+        const identity = panelIdentity(req)
+        const mayBindSubscription =
+          req.apiKeyKind === 'master' ||
+          (!req.apiKeyKind && identity.role === 'admin' && !!identity.user && sameOriginPost(req, cfg.base_url))
+        const report = await reconcileFleet(cfg.paths.project, {
+          dryRun: body.dry_run === true,
+          components: body.components,
+          ids: body.ids ?? null,
+          cragTag: body.crag_tag || '',
+          pullCrag: body.pull_crag === true,
+          recreateOutdatedImages: body.recreate_outdated_images === true,
+          concurrency: body.concurrency,
+          routing: ctx.routingConfig,
+          watchdog: ctx.kernelWatchdog,
+          poolScheduler: ctx.poolScheduler,
+          ops: ctx.kernelInstallOps,
+          cragSubscription: mayBindSubscription ? ctx.cragSubscription : undefined,
+          releaseStoppedBinding: ctx.cragSubscription?.releaseStoppedBinding?.bind(ctx.cragSubscription),
+          fetchImpl: ctx.fetchImpl,
+        })
+        if (report.status && !report.ok && report.code) {
+          return json(res, report.status, {
+            ok: false,
+            error: { code: report.code, message: report.error || '调和执行失败' },
+          })
+        }
+        return json(res, 200, panel.ok(report))
+      }
       if (req.method === 'GET' && p === '/api/panel/kernels') {
         const vms = keyScopeVms(req).filter((vm) => !isCodexVm(vm))
         const licenses = Object.create(null)
@@ -4327,11 +4374,18 @@ export function createPanelHandler(ctx) {
       }
       if (req.method === 'POST' && p === '/api/panel/kernels/install/cancel') {
         const body = await readBody(req, 8 * 1024).catch(() => ({}))
+        const batch = body?.batch === true
+        if (body?.all === true) {
+          const cancelled = cancelAllKernelInstalls({
+            allow: (vmId) => !userMissesVmId(req, cfg.paths.project, vmId),
+          })
+          return json(res, 200, panel.ok({ ok: true, cancelled }))
+        }
         const id = typeof body?.id === 'string' ? body.id : ''
         if (!id) return json(res, 400, { ok: false, error: { code: 'vm_id_required', message: '请选择虚拟机' } })
         if (userMissesVmId(req, cfg.paths.project, id))
           return json(res, 403, { ok: false, error: { code: 'forbidden', message: '无权管理所选虚拟机' } })
-        const result = cancelKernelInstall(id)
+        const result = cancelKernelInstall(id, { batch })
         if (!result.ok) return json(res, 404, { ok: false, error: { code: result.code, message: result.error } })
         return json(res, 200, panel.ok(result))
       }

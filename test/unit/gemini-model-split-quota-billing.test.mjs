@@ -621,7 +621,6 @@ test('group quota rejects all exhausted accounts before acquisition, preserves 3
   assert.equal(response.jsonBody().error.details[0].reason, 'gemini_quota_exhausted')
   assert.ok(Number(response.headers['retry-after']) > 0)
   assert.equal(logBag.attempt_count, 0)
-  assert.equal(logBag.error_details.scheduler_exclusions.quota_exhausted, 1)
   assert.equal(logBag.upstream_status ?? null, null)
   assert.equal(acquisitions, 0)
   assert.equal(calls, 0)

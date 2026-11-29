@@ -1447,6 +1447,12 @@ export function createHandleProtocol(deps) {
             billing: null,
           }
     const officialTraffic = officialCcVerdict.official === true
+    const summarySession = agentSummarySession(inbound, {
+      officialTraffic,
+      failReasons: officialCcVerdict.failReasons,
+      headers: req.headers,
+      rawBodyBytes,
+    })
     if (
       !officialTraffic &&
       (officialCcVerdict.tier === 'spoofed_cc' ||
@@ -2412,7 +2418,6 @@ export function createHandleProtocol(deps) {
     const rewriteEnabled = cfg.rewrite.enabled || hdrRewrite
     const officialInbound = officialTraffic
     const requestContext = classifyClaudeRequestPurpose(inbound, { officialTraffic })
-    const summarySession = agentSummarySession(inbound, { officialTraffic })
     const tenantPrincipal = authenticatedTenant(req)
     // Match on what the caller saw, before conversion, persona or outbound session rebuild.
     const publicSession =
@@ -2552,6 +2557,7 @@ export function createHandleProtocol(deps) {
                 rewrite: rewriteEnabled,
                 model_map: false,
                 preserve_content_shape: officialPassthrough,
+                preserve_consecutive_user: requestContext?.purpose === 'auto_mode_classifier',
                 strict_passthrough: strictPassthroughAtIngress,
                 onSystemBlock:
                   inferenceBackend !== 'api' && !officialPassthrough
@@ -3397,7 +3403,7 @@ export function createHandleProtocol(deps) {
       return sendPublicJson(output, result?.headers)
     }
 
-    const canonicalBody = strictPassthroughAtIngress ? ctx.body : officialMessagesBody(ctx.body)
+    const canonicalBody = strictPassthroughAtIngress || requestContext ? ctx.body : officialMessagesBody(ctx.body)
     const streamKeepaliveMs = Number(
       getRouting()?.failover?.stream_keepalive_ms ?? cfg.limits.stream_keepalive_ms ?? 15_000,
     )

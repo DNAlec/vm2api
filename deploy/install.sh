@@ -56,6 +56,10 @@ AUTO_INSTALL_DEPS=1
 PG_PORT_EXPLICIT=0
 REDIS_PORT_EXPLICIT=0
 APT_UPDATED=0
+RECONCILE_DRY_RUN=0
+RECONCILE_PULL_CRAG=0
+RECONCILE_RECREATE_OUTDATED=0
+RECONCILE_COMPONENTS=""
 
 info() { echo -e "${BLUE}[信息]${NC} $*"; }
 ok() { echo -e "${GREEN}[成功]${NC} $*"; }
@@ -81,6 +85,7 @@ usage() {
   install              安装到 ${INSTALL_DIR}（amd64 自动获取 CRAG 和 Gemini）
   upgrade | update     升级控制面和 CRAG，准备缺失的 Gemini（保留 .env / vms / data）
   crag-update          独立更新 CRAG V2 包及全部既有 CRAG 副本，不切换槽位内核
+  fleet-reconcile      声明式核对与热更新集群 CRAG / 遥测（默认不重建容器）
   prepare-native       仅准备 Docker CRAG 的宿主 AppArmor userns 权限
   prepare-crag-host    仅准备 CRAG 订阅宿主 ID，不重启服务
   prepare-gemini       启用宿主 Gemini 服务并安装签名载荷（amd64 默认自动获取）
@@ -113,6 +118,10 @@ usage() {
   --no-start           只拉代码，不启动控制面或准备 Gemini
   --no-sync-wrap       跳过 CRAG 获取及槽内 kernel 检查、调度与同步
   --from-source        clone 仓库并在本机构建镜像（默认拉预构建镜像）
+  --dry-run            仅预览 fleet-reconcile 计划，不做任何修改
+  --pull-crag          fleet-reconcile 前先拉取 CRAG 发行包（可配 --crag-version）
+  --recreate-outdated  fleet-reconcile 允许停机重建镜像过期或需冷重启的槽位
+  --components LIST    fleet-reconcile 组件子集（如 crag,telemetry）
   -h, --help           帮助
 EOF
 }
@@ -820,7 +829,12 @@ fetch_release_files() {
   mkdir -p "${INSTALL_DIR}/deploy" "${INSTALL_DIR}/scripts"
   info "下载部署文件 ${tag} → ${INSTALL_DIR}"
   fetch_file "$tag" docker-compose.yml "${INSTALL_DIR}/docker-compose.yml"
-  fetch_file "$tag" docker-compose.local.yml "${INSTALL_DIR}/docker-compose.local.yml" 1
+  if [ -f "${INSTALL_DIR}/docker-compose.local.yml" ]; then
+    fetch_file "$tag" docker-compose.local.yml "${INSTALL_DIR}/docker-compose.local.yml.upstream" 1
+    info "保留现有 docker-compose.local.yml（上游参考已保存到 docker-compose.local.yml.upstream）"
+  else
+    fetch_file "$tag" docker-compose.local.yml "${INSTALL_DIR}/docker-compose.local.yml" 1
+  fi
   fetch_file "$tag" .env.example "${INSTALL_DIR}/.env.example"
   fetch_file "$tag" VERSION "${INSTALL_DIR}/VERSION"
   fetch_file "$tag" CHANGELOG.md "${INSTALL_DIR}/CHANGELOG.md" 1
@@ -2215,6 +2229,34 @@ refresh_slot_services() {
   fi
 }
 
+refresh_kvm_runner_images() {
+  [ "$HOST_ARCH" = amd64 ] || return 0
+  command -v docker >/dev/null 2>&1 || return 0
+  local images="" img
+  images="$(docker ps -a --filter 'label=kin.vm.runtime=kvm' --format '{{.Names}}' 2>/dev/null || true)" || true
+  [ -n "$images" ] || return 0
+  local -a pulled=()
+  local cname already
+  for cname in $images; do
+    img="$(docker inspect --format '{{.Config.Image}}' "$cname" 2>/dev/null || true)" || true
+    [ -n "$img" ] || continue
+    case "$img" in
+      sha256:*) continue ;;
+    esac
+    already=0
+    for seen in "${pulled[@]:-}"; do
+      if [ "$seen" = "$img" ]; then
+        already=1
+        break
+      fi
+    done
+    [ "$already" = 1 ] && continue
+    pulled+=("$img")
+    info "拉取 KVM 槽基础镜像 ${img}（不主动重启运行中槽位）"
+    docker pull "$img" || warn "拉取 ${img} 失败，保留本机缓存镜像"
+  done
+}
+
 cmd_update_crag() {
   need_root
   if [ "$NO_START" = 1 ]; then
@@ -2233,8 +2275,28 @@ update_default_crag() {
     warn "CRAG 当前仅支持 amd64，已跳过 ${HOST_ARCH} 的 CRAG 自动获取"
     return 0
   fi
+  refresh_kvm_runner_images
   info "获取 CRAG ${CRAG_TARGET_VERSION:-最新正式版}（保留槽位内核选择）"
   cmd_update_crag
+}
+
+cmd_fleet_reconcile() {
+  need_root
+  resolve_host_arch
+  if [ "$RECONCILE_DRY_RUN" != 1 ]; then
+    refresh_kvm_runner_images
+  fi
+  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" != true ]; then
+    err "控制面容器 ${SERVICE_NAME} 未运行，请先启动控制面后执行 fleet-reconcile"
+    return 1
+  fi
+  local -a args=(/opt/vm2api/scripts/fleet-services.mjs /opt/vm2api --reconcile)
+  [ "$RECONCILE_DRY_RUN" = 1 ] && args+=(--dry-run)
+  [ "$RECONCILE_PULL_CRAG" = 1 ] && args+=(--pull-crag)
+  [ "$RECONCILE_RECREATE_OUTDATED" = 1 ] && args+=(--recreate-outdated)
+  [ -n "$CRAG_TARGET_VERSION" ] && args+=("--crag-tag=${CRAG_TARGET_VERSION}")
+  [ -n "$RECONCILE_COMPONENTS" ] && args+=("--components=${RECONCILE_COMPONENTS}")
+  docker exec "$SERVICE_NAME" node "${args[@]}"
 }
 
 print_banner() {
@@ -2506,7 +2568,7 @@ COMMAND="install"
 EXTRA_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    install|upgrade|update|crag-update|prepare-native|prepare-crag-host|prepare-gemini|prepare-deps|check|changelog|status|db-migrate|db-status|db-rollback|uninstall)
+    install|upgrade|update|crag-update|fleet-reconcile|prepare-native|prepare-crag-host|prepare-gemini|prepare-deps|check|changelog|status|db-migrate|db-status|db-rollback|uninstall)
       COMMAND="$1"
       shift
       if [ "$COMMAND" = "db-migrate" ]; then
@@ -2625,6 +2687,23 @@ while [ $# -gt 0 ]; do
       FROM_SOURCE=1
       shift
       ;;
+    --dry-run)
+      RECONCILE_DRY_RUN=1
+      shift
+      ;;
+    --pull-crag)
+      RECONCILE_PULL_CRAG=1
+      shift
+      ;;
+    --recreate-outdated)
+      RECONCILE_RECREATE_OUTDATED=1
+      shift
+      ;;
+    --components)
+      [ $# -ge 2 ] || { err "--components 需要逗号分隔的组件列表（如 crag,telemetry）"; exit 1; }
+      RECONCILE_COMPONENTS="$2"
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -2641,6 +2720,7 @@ case "$COMMAND" in
   install) cmd_install ;;
   upgrade|update) cmd_upgrade ;;
   crag-update) cmd_update_crag ;;
+  fleet-reconcile) cmd_fleet_reconcile ;;
   prepare-native) need_root; prepare_docker_crag_apparmor ;;
   prepare-crag-host)
     need_root
