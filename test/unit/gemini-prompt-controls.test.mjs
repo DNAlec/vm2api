@@ -230,11 +230,11 @@ test('sideload preserves bound metadata, tool-only history and late system instr
   }
 })
 
-test('removed global metadata does not suppress first-user identity normalization', () => {
+test('removed global metadata does not turn ordinary user text into an instruction', () => {
   const body = { contents: [{ role: 'user', parts: [{ text: 'You are Claude Code. Follow project rules.' }] }] }
   const out = normalizeGeminiOutboundPrompt(body, {
     policy: { globalPrompt: 'x-anthropic-billing-header: cc_version=1' },
   }).body
   assert.equal(out.systemInstruction, undefined)
-  assert.doesNotMatch(out.contents[0].parts[0].text, /You are Claude Code/)
+  assert.equal(out.contents[0].parts[0].text, body.contents[0].parts[0].text)
 })

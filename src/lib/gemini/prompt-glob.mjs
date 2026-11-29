@@ -16,7 +16,7 @@ export function globTokens(pattern) {
 }
 
 export function decodeGlobReplacement(text) {
-  return text.replace(/\\([nrt\\])/g, (_all, char) => ({ n: '\n', r: '\r', t: '\t', '\\': '\\' })[char])
+  return text.replace(/\\([nrt*\\])/g, (_all, char) => ({ n: '\n', r: '\r', t: '\t', '*': '*', '\\': '\\' })[char])
 }
 
 function matchesInSegment(text, tokens, budget) {

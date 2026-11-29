@@ -39,6 +39,20 @@ export function cragGeminiPromptProblem(
     )
   )
     return '系统提示词侧载模式无效'
+  if (
+    compat?.craggemini_prompt_injection_scope != null &&
+    !['explicit', 'leading'].includes(
+      String(compat.craggemini_prompt_injection_scope)
+    )
+  )
+    return '注入区识别范围无效'
+  if (
+    compat?.craggemini_prompt_rewrite_order != null &&
+    !['before_identity', 'after_identity'].includes(
+      String(compat.craggemini_prompt_rewrite_order)
+    )
+  )
+    return '自定义规则执行顺序无效'
   const rules = compat?.craggemini_prompt_rewrite_rules
   if (rules == null) return null
   if (!Array.isArray(rules) || rules.length > 32)
@@ -60,6 +74,7 @@ export function cragGeminiPromptProblem(
       !['all', 'prompt', 'tools'].includes(rule.scope ?? 'all') ||
       !['literal', 'glob'].includes(rule.matching ?? 'literal') ||
       (rule.matching === 'glob' && /^\**$/.test(rule.pattern)) ||
+      (rule.inlineCode != null && typeof rule.inlineCode !== 'boolean') ||
       (rule.enabled != null && typeof rule.enabled !== 'boolean')
     )
       return `提示词清理规则 ${index + 1} 无效，请检查匹配文本、长度和作用范围`
@@ -94,5 +109,6 @@ export type PromptRewriteRule = {
   replacement: string
   scope?: 'all' | 'prompt' | 'tools'
   enabled?: boolean
+  inlineCode?: boolean
   matching?: 'literal' | 'glob'
 }

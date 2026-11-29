@@ -38,6 +38,8 @@ export function validatePromptRewriteRules(raw) {
       problems.push(`${label} 通配符不能匹配空文本`)
     }
     if (!SCOPES.has(rule.scope ?? 'all')) problems.push(`${label} scope 必须是 all / prompt / tools`)
+    if (rule.inlineCode != null && typeof rule.inlineCode !== 'boolean')
+      problems.push(`${label} inlineCode 必须是布尔值`)
     if (rule.enabled != null && typeof rule.enabled !== 'boolean') problems.push(`${label} enabled 必须是布尔值`)
   }
   return problems
@@ -54,6 +56,7 @@ export function normalizePromptRewriteRules(raw) {
       pattern: rule.pattern,
       replacement: rule.replacement,
       scope: rule.scope ?? 'all',
+      ...(rule.inlineCode != null ? { inlineCode: rule.inlineCode } : {}),
       ...(rule.matching ? { matching: rule.matching } : {}),
     }))
 }

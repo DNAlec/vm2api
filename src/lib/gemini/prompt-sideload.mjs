@@ -1,3 +1,4 @@
+import { isPromptTextPart, protectedPromptSpans } from './prompt-regions.mjs'
 import { createHash } from 'node:crypto'
 
 // Optional wire-layout compatibility. This is explicitly caller context in a
@@ -32,7 +33,7 @@ export function sideloadCallerPrompt(body, { protocol, mode = 'off', enabled = t
     if (value == null) return
     const text = plainText(value, gemini)
     if (text === null) valid = false
-    else if (text.trim()) collected.push({ role, text })
+    else if (text.trim()) collected.push({ role, text: text.replaceAll('\r\n', '\n') })
   }
   let messages,
     field,
@@ -100,9 +101,21 @@ export function sideloadCallerPrompt(body, { protocol, mode = 'off', enabled = t
     return skip('bound_user_content')
   const hash = createHash('sha256').update(JSON.stringify(collected)).digest('hex').slice(0, 24)
   const context = `${PREFIX}${hash}">\n${collected.map(({ role, text }) => `[Caller ${role} context]\n${text}`).join('\n\n')}\n</caller-system-context>`
-  const existing = typeof contentParts[0]?.text === 'string' ? contentParts[0].text : ''
-  const duplicate = existing === context || existing.startsWith(`${context}\n\n`)
-  if (existing.startsWith(PREFIX) && !duplicate) return skip('existing_context_differs')
+  const existing = contentParts
+    .filter((part) => isPromptTextPart(part, protocol === 'gemini'))
+    .map((part) => part.text.replaceAll('\r\n', '\n'))
+    .join('\n\n')
+  const spans = protectedPromptSpans(existing)
+  let spanIndex = 0
+  const carriers = [
+    ...existing.matchAll(/<caller-system-context id="[^"\n]*">[\s\S]*?<\/caller-system-context>/g),
+  ].filter((match) => {
+    while (spanIndex < spans.length && spans[spanIndex][1] <= match.index) spanIndex++
+    return spanIndex >= spans.length || spans[spanIndex][0] > match.index
+  })
+  const duplicate = carriers.some((match) => match[0] === context)
+  if (existing.split(PREFIX).length - 1 !== carriers.length || carriers.some((match) => match[0] !== context))
+    return skip('existing_context_differs')
   const textPart =
     protocol === 'gemini'
       ? { text: context }

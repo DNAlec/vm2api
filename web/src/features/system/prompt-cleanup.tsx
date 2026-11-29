@@ -62,6 +62,41 @@ export function PromptCleanup({
       <p className='text-xs leading-5 text-muted-foreground'>
         关闭后保留客户端身份，仅执行自定义规则与必要的传输清理。
       </p>
+      <Label htmlFor='google-prompt-injection-scope'>注入区识别范围</Label>
+      <select
+        id='google-prompt-injection-scope'
+        className='w-full rounded border bg-background p-2 text-sm'
+        value={String(compat.craggemini_prompt_injection_scope || 'explicit')}
+        onChange={(e) =>
+          onChange({
+            ...compat,
+            craggemini_prompt_injection_scope: e.target.value,
+          })
+        }
+      >
+        <option value='explicit'>仅明确指令标签（默认）</option>
+        <option value='leading'>兼容开场注入前缀</option>
+      </select>
+      <p className='text-xs leading-5 text-muted-foreground'>
+        默认保留普通用户正文。兼容模式会将首个助手回复之前、最后一段用户文本之前的文本视为注入指令；仅在客户端用多段文本分隔预置指令和问题时启用，避免改写用户提供的文档。
+      </p>
+      <Label htmlFor='google-prompt-rewrite-order'>自定义规则执行顺序</Label>
+      <select
+        id='google-prompt-rewrite-order'
+        className='w-full rounded border bg-background p-2 text-sm'
+        value={String(
+          compat.craggemini_prompt_rewrite_order || 'after_identity'
+        )}
+        onChange={(e) =>
+          onChange({
+            ...compat,
+            craggemini_prompt_rewrite_order: e.target.value,
+          })
+        }
+      >
+        <option value='after_identity'>内置身份归一化之后（默认）</option>
+        <option value='before_identity'>内置身份归一化之前（AM 兼容）</option>
+      </select>
       <Label htmlFor='google-prompt-sideload'>系统提示词侧载</Label>
       <select
         id='google-prompt-sideload'
@@ -92,9 +127,9 @@ export function PromptCleanup({
         />
       </div>
       <p className='text-xs leading-5 text-muted-foreground'>
-        先执行内置清理，再按顺序执行自定义规则。通配符模式忽略大小写，*
+        按所选顺序执行内置身份归一化与自定义规则。通配符模式忽略大小写，*
         匹配同行文本；\* 匹配星号，\n / \r / \t
-        表示换行、回车和制表符。保留代码示例和工具参数。关闭清理时规则也不生效。
+        表示换行、回车和制表符。保留围栏代码块和工具参数；行内代码按规则开关处理。关闭清理时规则也不生效。
       </p>
       <Button
         type='button'
@@ -103,14 +138,21 @@ export function PromptCleanup({
         disabled={
           !missingPresets.length || rules.length + missingPresets.length > 32
         }
-        onClick={() => updateRules([...rules, ...missingPresets])}
+        onClick={() =>
+          onChange({
+            ...compat,
+            craggemini_prompt_rewrite_order: 'before_identity',
+            craggemini_prompt_rewrite_rules: [...rules, ...missingPresets],
+          })
+        }
       >
         加入 AM 兼容预置（{missingPresets.length} 条）
       </Button>
       <p className='text-xs leading-5 text-muted-foreground'>
-        加入 12 条常见客户端规则，保留已有同名规则。含 *
-        的删除规则可能删除整行，请按需启用；需要保留至少 {missingPresets.length}{' '}
-        个空位。
+        加入 12
+        条常见客户端规则，保留已有同名规则，并切换为归一化之前执行。新预置启用行内代码匹配，注入区范围保持当前设置。含
+        * 的删除规则可能删除整行，请按需启用；需要保留至少{' '}
+        {missingPresets.length} 个空位。
       </p>
       {rules.map((rule, index) => (
         <div key={rule.id || index} className='space-y-2 rounded border p-3'>
@@ -143,6 +185,15 @@ export function PromptCleanup({
             <option value='literal'>字面匹配（区分大小写）</option>
             <option value='glob'>通配符（忽略大小写）</option>
           </select>
+          <div className='flex items-center justify-between gap-2'>
+            <Label htmlFor={`prompt-rule-inline-${index}`}>匹配行内代码</Label>
+            <Switch
+              id={`prompt-rule-inline-${index}`}
+              aria-label={`规则 ${index + 1} 匹配行内代码`}
+              checked={rule.inlineCode === true}
+              onCheckedChange={(inlineCode) => update(index, { inlineCode })}
+            />
+          </div>
           <Input
             aria-label={`规则 ${index + 1} 匹配文本`}
             placeholder='匹配文本'

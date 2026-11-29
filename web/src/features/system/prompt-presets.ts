@@ -64,6 +64,7 @@ export const AM_PROMPT_PRESETS: readonly PromptRewriteRule[] = definitions.map(
     scope,
     matching: 'glob',
     enabled: true,
+    inlineCode: true,
   })
 )
 export function missingPromptPresets(rules: PromptRewriteRule[]) {

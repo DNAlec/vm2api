@@ -494,6 +494,12 @@ export function validatePersonaRoutingPatch(body = {}) {
     !['off', 'auto', 'always'].includes(compat.craggemini_prompt_sideload)
   )
     problems.push('craggemini_prompt_sideload 必须是 off / auto / always')
+  for (const [key, choices] of [
+    ['craggemini_prompt_injection_scope', ['explicit', 'leading']],
+    ['craggemini_prompt_rewrite_order', ['before_identity', 'after_identity']],
+  ]) {
+    if (compat[key] != null && !choices.includes(compat[key])) problems.push(`${key} 必须是 ${choices.join(' / ')}`)
+  }
   if (compat.craggemini_prompt_rewrite_rules != null) {
     problems.push(...validatePromptRewriteRules(compat.craggemini_prompt_rewrite_rules))
   }

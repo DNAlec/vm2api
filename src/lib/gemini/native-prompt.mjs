@@ -1,3 +1,4 @@
+import { leadingPromptParts, isPromptTextPart } from './prompt-regions.mjs'
 import { sideloadCallerPrompt } from './prompt-sideload.mjs'
 import {
   detectCliFamily,
@@ -25,6 +26,7 @@ export function normalizeCragGeminiNativePrompt(body, { protocol, policy = {}, h
   let userSample = ''
   const options = {
     normalizeIdentity: policy.normalizeIdentity !== false,
+    rewriteOrder: policy.rewriteOrder,
     mode,
     preset,
     appliedRules,
@@ -45,12 +47,11 @@ export function normalizeCragGeminiNativePrompt(body, { protocol, policy = {}, h
   // Explicit text block allowlist excludes tool_result, thinking, images and
   // provider extensions that happen to have a field named `text`.
   const content = (value, transform) => {
-    if (typeof value === 'string') return transform(value)
+    if (typeof value === 'string') return transform(value, 0)
     if (!Array.isArray(value)) return value
-    return value.map((part) => {
-      if (!part || part.signature || !['text', 'input_text'].includes(part.type) || typeof part.text !== 'string')
-        return part
-      return { ...part, text: transform(part.text) }
+    return value.map((part, partIndex) => {
+      if (!isPromptTextPart(part)) return part
+      return { ...part, text: transform(part.text, partIndex) }
     })
   }
   const systemContent = (value) => {
@@ -68,33 +69,45 @@ export function normalizeCragGeminiNativePrompt(body, { protocol, policy = {}, h
     !['system', 'developer'].includes(item?.role) ||
     (Array.isArray(item.content) ? item.content.length > 0 : typeof item.content !== 'string' || !!item.content.trim())
   let out = { ...body, system_prompt_mode: preset }
-  const hasSystem =
-    Boolean(body.system || body.instructions || policy.globalPrompt) ||
-    (body.messages || (Array.isArray(body.input) ? body.input : [])).some(
-      (item) => item?.role === 'system' || item?.role === 'developer',
-    )
-  let seenUser = false
-  const userContent = (value) => {
-    const isFirstUserNoSystem = !seenUser && !hasSystem
-    seenUser = true
-    return content(value, (text) => {
+  const messages = body.messages || (Array.isArray(body.input) ? body.input : [])
+  const leading = policy.injectionScope === 'leading' ? leadingPromptParts(messages) : new Set()
+  const userContent = (value, index = 0) => {
+    const hasQuery =
+      Array.isArray(value) &&
+      value.some((part, i) => isPromptTextPart(part) && part.text.trim() && !leading.has(`${index}:${i}`))
+    const nextValue = content(value, (text, partIndex) => {
       if (!userSample) userSample = text.slice(0, 2048)
       const next = normalizeContentPartText(text, {
         ...options,
         scopesTouched,
-        isFirstUserNoSystem,
+        isInjection: leading.has(`${index}:${partIndex}`),
+        allowEmpty:
+          hasQuery &&
+          leading.has(`${index}:${partIndex}`) &&
+          Object.keys(value[partIndex]).every((key) => ['text', 'type'].includes(key)),
         escapeSlashes: false,
       })
       charsDelta += next.length - text.length
       return next
     })
+    return Array.isArray(nextValue)
+      ? nextValue.filter(
+          (part, index) =>
+            !(
+              part?.text !== value[index]?.text &&
+              isPromptTextPart(part) &&
+              !part.text.trim() &&
+              Object.keys(part).every((key) => ['text', 'type'].includes(key))
+            ),
+        )
+      : nextValue
   }
-  const message = (item) => {
+  const message = (item, index) => {
     if (!item || (item.type && item.type !== 'message')) return item
     if (item.role === 'system' || item.role === 'developer') {
       return { ...item, content: systemContent(item.content) }
     }
-    if (item.role === 'user') return { ...item, content: userContent(item.content) }
+    if (item.role === 'user') return { ...item, content: userContent(item.content, index) }
     return item
   }
   if (protocol === 'anthropic') {
@@ -164,6 +177,8 @@ export function normalizeCragGeminiNativePrompt(body, { protocol, policy = {}, h
     report: {
       profile: 'craggemini',
       normalize_identity: policy.normalizeIdentity !== false,
+      injection_scope: policy.injectionScope === 'leading' ? 'leading' : 'explicit',
+      rewrite_order: policy.rewriteOrder === 'before_identity' ? 'before_identity' : 'after_identity',
       sideload: sideload.report,
       mode,
       preset,

@@ -96,6 +96,13 @@ it('keeps identity and sideload controls independent and exposes opt-in presets'
   )!
   ;(presets.props.onClick as () => void)()
   const next = onChange.mock.calls[onChange.mock.calls.length - 1][0]
+  expect(next.craggemini_prompt_rewrite_order).toBe('before_identity')
+  expect(next.craggemini_prompt_injection_scope).toBeUndefined()
+  expect(
+    next.craggemini_prompt_rewrite_rules.every(
+      (rule: { inlineCode: boolean }) => rule.inlineCode
+    )
+  ).toBe(true)
   expect(next.craggemini_prompt_rewrite_rules).toHaveLength(12)
   expect(
     next.craggemini_prompt_rewrite_rules.every(
@@ -131,4 +138,53 @@ it('validates glob rules, preserves literal rules and refuses empty glob matches
   expect(
     cragGeminiPromptProblem({ craggemini_prompt_sideload: 'bad' })
   ).toBeTruthy()
+})
+
+it('updates boundary, ordering and inline controls while retaining saved rules', () => {
+  const onChange = vi.fn()
+  const compat = {
+    other: 'keep',
+    craggemini_prompt_rewrite_rules: [
+      { id: 'r', pattern: 'old', replacement: 'new' },
+    ],
+  }
+  const controls = elements(PromptCleanup({ compat, onChange }))
+  for (const [id, key, value] of [
+    [
+      'google-prompt-injection-scope',
+      'craggemini_prompt_injection_scope',
+      'leading',
+    ],
+    [
+      'google-prompt-rewrite-order',
+      'craggemini_prompt_rewrite_order',
+      'before_identity',
+    ],
+  ]) {
+    const control = controls.find((el) => el.props.id === id)!
+    ;(control.props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value },
+    })
+    expect(onChange).toHaveBeenLastCalledWith({ ...compat, [key]: value })
+  }
+  const inline = controls.find(
+    (el) => el.props['aria-label'] === '规则 1 匹配行内代码'
+  )!
+  ;(inline.props.onCheckedChange as (value: boolean) => void)(true)
+  expect(onChange).toHaveBeenLastCalledWith({
+    ...compat,
+    craggemini_prompt_rewrite_rules: [
+      { ...compat.craggemini_prompt_rewrite_rules[0], inlineCode: true },
+    ],
+  })
+  for (const invalid of [
+    { craggemini_prompt_injection_scope: 'all' },
+    { craggemini_prompt_rewrite_order: 'bad' },
+    {
+      craggemini_prompt_rewrite_rules: [
+        { ...compat.craggemini_prompt_rewrite_rules[0], inlineCode: 'true' },
+      ],
+    },
+  ])
+    expect(cragGeminiPromptProblem(invalid)).toBeTruthy()
 })
