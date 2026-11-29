@@ -51,3 +51,7 @@ expected_tag 分支只比较安装记录与缓存 payload/version，未确认缓
 - Rust：133 项通过；前端：206 个文件、1337 项通过，TypeScript/Vite 构建通过；安装脚本：9 项通过。
 - 三项 review 复现通过模拟 provider/缓存触发，不代表生产环境验收。原生 usage-link 终止帧顺序曾被检查，但尚未证明导致实际丢链，因此不列入确定缺陷。
 - 上述为合并阶段验证结果；修复后复审已完成。发布另由 Release 工作流验证，不代表生产部署或验收。
+
+## 商店测试环境复核
+
+初始 shop 失败已确认是测试环境：本机 `/tmp` 为 tmpfs，订单私钥存储拒绝非持久文件系统；默认 umask 002 又令部分临时子目录成为 775，触发订阅私有存储保护。使用 `/home/alec` 下 ext4 的 700 临时目录作为 TMPDIR，并仅在测试子 shell 设置 umask 077 后，`crag-shop.test.mjs` 17/17 全部通过（无失败、取消、跳过）。未修改业务源码或放宽存储保护。日志 `/tmp/vm2api-286-shop-ext4-private.log`。该环境问题不阻塞本次发布。
