@@ -1007,7 +1007,9 @@ for (const stream of [false, true]) {
       }
     }
   })
+}
 
+for (const stream of [false, true]) {
   test(`native Chat preserves legacy function_call and validates names (stream=${stream})`, async () => {
     const body = {
       model,

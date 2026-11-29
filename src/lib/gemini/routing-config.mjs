@@ -3,6 +3,13 @@
  * Modeled after Anthropic pool/sticky/failover and OpenAI codex-route conventions.
  */
 
+import {
+  DEFAULT_GEMINI_TOOL_DESCRIPTION_RULES,
+  mergeGeminiToolDescriptionRules,
+  normalizeGeminiToolDescriptionRules,
+  validateGeminiToolDescriptionRulesPatch,
+} from './tool-description-rules.mjs'
+
 export const GEMINI_STRATEGIES = Object.freeze(['balanced', 'fill', 'round_robin'])
 
 export const DEFAULT_GEMINI_ROUTING = Object.freeze({
@@ -22,7 +29,7 @@ export const DEFAULT_GEMINI_ROUTING = Object.freeze({
     max_concurrency_per_account: 20,
     max_sessions_per_account: 20,
     min_warm_slots: 1,
-    session_idle_ttl_secs: 600,
+    session_idle_ttl_secs: 1800,
     max_queue: 32,
     queue_timeout_ms: 10_000,
     timeout_ms: 300_000,
@@ -35,7 +42,7 @@ export const DEFAULT_GEMINI_ROUTING = Object.freeze({
   }),
   sticky: Object.freeze({
     enabled: true,
-    ttl_seconds: 3600,
+    ttl_seconds: 1800,
   }),
   failover: Object.freeze({
     max_account_switches: 3,
@@ -48,6 +55,7 @@ export const DEFAULT_GEMINI_ROUTING = Object.freeze({
     request_mb: 16,
     response_mb: 16,
   }),
+  tool_description_rules: DEFAULT_GEMINI_TOOL_DESCRIPTION_RULES,
 })
 
 const PROTOCOL_KEYS = Object.freeze(Object.keys(DEFAULT_GEMINI_ROUTING.protocols))
@@ -193,6 +201,10 @@ export function validateGeminiRoutingPatch(body = {}) {
     validateIntRange(shm, 'request_mb', 1, 64, 'gemini.shm', 'invalid_gemini_shm')
     validateIntRange(shm, 'response_mb', 1, 64, 'gemini.shm', 'invalid_gemini_shm')
   }
+
+  if (Object.hasOwn(gem, 'tool_description_rules') && gem.tool_description_rules !== undefined) {
+    validateGeminiToolDescriptionRulesPatch(gem.tool_description_rules, 'gemini.tool_description_rules')
+  }
 }
 
 export function mergeGeminiRouting(previous = {}, patch = {}) {
@@ -214,6 +226,7 @@ export function mergeGeminiRouting(previous = {}, patch = {}) {
     sticky: { ...prev.sticky, ...(asObject(src.sticky) || {}) },
     failover: { ...prev.failover, ...(asObject(src.failover) || {}) },
     shm: { ...prev.shm, ...(asObject(src.shm) || {}) },
+    tool_description_rules: mergeGeminiToolDescriptionRules(prev.tool_description_rules, src.tool_description_rules),
   })
 }
 
@@ -298,6 +311,7 @@ export function normalizeGeminiRouting(raw = {}) {
     sticky,
     failover,
     shm,
+    tool_description_rules: normalizeGeminiToolDescriptionRules(src.tool_description_rules),
   }
 }
 
