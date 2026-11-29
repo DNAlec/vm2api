@@ -37,14 +37,19 @@ the unmodified upstream base. The final Codex adaptation received an independent
 review and a real UDS long-stream reproduction: background ensure preserved both
 the stream and its owning process. No new P1/P2 findings remained in that review.
 
+Upstream automated review then identified a stale OAuth license snapshot in the
+import compensation path. Seat restoration now reads current host state instead
+of the pre-release snapshot. A regression verifies actual rebinding after release
+and confirms that an already-deleted environment is not recreated or rebound.
+
 ## Local release validation
 
 - Backend core: 224 passed on the final combined code.
-- Seventeen Gemini, panel, VM, quota and scheduler regression files: 265 passed.
+- Seventeen Gemini, panel, VM, quota and scheduler regression files: 266 passed.
 - Seven Codex/transport/handover files: 116 passed, one real-binary loopback test
   skipped because this checkout lacks its pinned `bin/` executables. UDS fake
   process lifecycle and continuous-response tests executed and passed.
-- Total distinct Node tests: 605 passed and one skipped.
+- Total distinct Node tests: 606 passed and one skipped.
 - Frontend core: 100 passed; four affected frontend files: 33 passed.
 - TypeScript and Vite production build passed.
 - Python host shard and license-alignment checks passed. Modified JavaScript

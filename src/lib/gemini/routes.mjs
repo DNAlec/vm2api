@@ -2077,7 +2077,9 @@ export function createGeminiPanelHandler({
               geminiScheduler?.clearRestriction?.(created.id)
             }
             if (releaseAttempted && cragSubscription?.ensureEnvironmentSeat) {
-              await cragSubscription.ensureEnvironmentSeat(id, { env: existingEnv }).catch(() => null)
+              // Re-read host state: the pre-release snapshot still has a valid
+              // license and would suppress binding, or the old env may be gone.
+              await cragSubscription.ensureEnvironmentSeat(id).catch(() => null)
             }
             geminiScheduler?.invalidateCatalogCache?.()
             throw err
