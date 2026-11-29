@@ -1059,7 +1059,7 @@ export async function handleCodexProtocol({
         proxyRequired: true,
         routing,
       })
-      const ready = await ensure(execFor(projectRoot, vm))
+      const ready = await ensure(execFor(projectRoot, vm), { requestLease: releaseLocalInFlight })
       if (!ready?.ok) {
         last = {
           ok: false,
