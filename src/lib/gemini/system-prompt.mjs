@@ -46,6 +46,10 @@ export function resolveCragGeminiPromptPolicy(routing = {}) {
     preset,
     globalPrompt: rawGlobal.slice(0, CRAGGEMINI_SYSTEM_PROMPT_MAX),
     normalization,
+    normalizeIdentity: compat.craggemini_normalize_identity !== false,
+    sideloadMode: ['auto', 'always'].includes(compat.craggemini_prompt_sideload)
+      ? compat.craggemini_prompt_sideload
+      : 'off',
     rewriteRules: normalizePromptRewriteRules(compat.craggemini_prompt_rewrite_rules),
     sanitizeTools: compat.craggemini_sanitize_tool_descriptions !== false,
   }

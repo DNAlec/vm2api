@@ -1445,72 +1445,83 @@ test('native rewrite budget failure is a local 400 without dispatch, retry or no
 })
 
 for (const protocol of ['anthropic', 'openai-responses', 'openai-chat', 'gemini']) {
-  test(`native ${protocol} sends configured rules and global prompt once`, async () => {
-    const label = 'old-client'
-    const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
-    const frames =
-      protocol === 'openai-chat'
-        ? [
-            frame({ choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: null }] }),
-            frame({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }),
-            'data: [DONE]\n\n',
-          ]
-        : protocol === 'openai-responses'
+  for (const sideload of ['off', 'always'])
+    test(`native ${protocol} sends configured rules and global prompt once (sideload=${sideload})`, async () => {
+      const label = 'old-client'
+      const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+      const frames =
+        protocol === 'openai-chat'
           ? [
-              event('response.output_text.delta', { delta: 'ok', output_index: 0, content_index: 0, item_id: 'msg_1' }),
-              event('response.completed', {
-                response: {
-                  id: 'resp_1',
-                  status: 'completed',
-                  output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
-                },
-              }),
+              frame({ choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: null }] }),
+              frame({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }),
+              'data: [DONE]\n\n',
             ]
-          : nativeFrames(protocol, { text: 'ok' })
-    const f = fixture({
-      native: true,
-      frames,
-      getRoutingConfig: () => ({
-        compatibility: {
-          craggemini_system_prompt: 'Global rule.',
-          craggemini_prompt_rewrite_rules: [
-            { id: 'rename', pattern: label, replacement: `${label}-new`, scope: 'prompt' },
+          : protocol === 'openai-responses'
+            ? [
+                event('response.output_text.delta', {
+                  delta: 'ok',
+                  output_index: 0,
+                  content_index: 0,
+                  item_id: 'msg_1',
+                }),
+                event('response.completed', {
+                  response: {
+                    id: 'resp_1',
+                    status: 'completed',
+                    output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
+                  },
+                }),
+              ]
+            : nativeFrames(protocol, { text: 'ok' })
+      const f = fixture({
+        native: true,
+        frames,
+        getRoutingConfig: () => ({
+          compatibility: {
+            craggemini_system_prompt: 'Global rule.',
+            craggemini_normalize_identity: false,
+            craggemini_prompt_sideload: sideload,
+            craggemini_prompt_rewrite_rules: [
+              { id: 'rename', pattern: '*OLD-client*', replacement: `${label}-new`, scope: 'prompt', matching: 'glob' },
+            ],
+          },
+        }),
+      })
+      let body, path
+      if (protocol === 'gemini') {
+        body = {
+          contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+          systemInstruction: { parts: [{ text: label }] },
+        }
+        path = `/v1beta/models/${model}:generateContent`
+      } else if (protocol === 'anthropic') {
+        body = { model, max_tokens: 100, system: label, messages: [{ role: 'user', content: 'hello' }] }
+        path = '/v1/messages'
+      } else if (protocol === 'openai-responses') {
+        body = { model, instructions: label, input: 'hello' }
+        path = '/v1/responses'
+      } else {
+        body = {
+          model,
+          messages: [
+            { role: 'developer', content: label },
+            { role: 'user', content: 'hello' },
           ],
-        },
-      }),
+        }
+        path = '/v1/chat/completions'
+      }
+      const original = structuredClone(body)
+      const response = await f.call(body, { path, headers: { 'user-agent': 'cursor' } })
+      assert.equal(response.status, 200, response.text)
+      const outbound = JSON.stringify(f.directCalls[0].bodyObj)
+      assert.match(outbound, /old-client-new/)
+      assert.doesNotMatch(outbound, /old-client-new-new/)
+      assert.equal(outbound.split('Global rule.').length - 1, 1)
+      assert.deepEqual(body, original)
+      assert.ok(f.logs[0].hop_meta.prompt_normalization.rules_applied.includes('custom:rename'))
+      assert.equal(f.logs[0].hop_meta.prompt_normalization.cli_family, 'cursor')
+      assert.equal(f.logs[0].hop_meta.prompt_normalization.sideload.applied, sideload === 'always')
+      assert.equal(f.logs[0].hop_meta.prompt_normalization.normalize_identity, false)
+      assert.equal(outbound.includes('caller-system-context'), sideload === 'always')
     })
-    let body, path
-    if (protocol === 'gemini') {
-      body = {
-        contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
-        systemInstruction: { parts: [{ text: label }] },
-      }
-      path = `/v1beta/models/${model}:generateContent`
-    } else if (protocol === 'anthropic') {
-      body = { model, max_tokens: 100, system: label, messages: [{ role: 'user', content: 'hello' }] }
-      path = '/v1/messages'
-    } else if (protocol === 'openai-responses') {
-      body = { model, instructions: label, input: 'hello' }
-      path = '/v1/responses'
-    } else {
-      body = {
-        model,
-        messages: [
-          { role: 'developer', content: label },
-          { role: 'user', content: 'hello' },
-        ],
-      }
-      path = '/v1/chat/completions'
-    }
-    const original = structuredClone(body)
-    const response = await f.call(body, { path, headers: { 'user-agent': 'cursor' } })
-    assert.equal(response.status, 200, response.text)
-    const outbound = JSON.stringify(f.directCalls[0].bodyObj)
-    assert.match(outbound, /old-client-new/)
-    assert.doesNotMatch(outbound, /old-client-new-new/)
-    assert.equal(outbound.split('Global rule.').length - 1, 1)
-    assert.deepEqual(body, original)
-    assert.ok(f.logs[0].hop_meta.prompt_normalization.rules_applied.includes('custom:rename'))
-    assert.equal(f.logs[0].hop_meta.prompt_normalization.cli_family, 'cursor')
-  })
 }

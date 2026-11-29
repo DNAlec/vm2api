@@ -487,6 +487,13 @@ export function validatePersonaRoutingPatch(body = {}) {
       problems.push(`craggemini_prompt_normalization 必须是 auto / strict / off，收到 ${raw}`)
     }
   }
+  if (compat.craggemini_normalize_identity != null && typeof compat.craggemini_normalize_identity !== 'boolean')
+    problems.push('craggemini_normalize_identity 必须是布尔值')
+  if (
+    compat.craggemini_prompt_sideload != null &&
+    !['off', 'auto', 'always'].includes(compat.craggemini_prompt_sideload)
+  )
+    problems.push('craggemini_prompt_sideload 必须是 off / auto / always')
   if (compat.craggemini_prompt_rewrite_rules != null) {
     problems.push(...validatePromptRewriteRules(compat.craggemini_prompt_rewrite_rules))
   }

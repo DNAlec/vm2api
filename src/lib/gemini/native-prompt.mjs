@@ -1,3 +1,4 @@
+import { sideloadCallerPrompt } from './prompt-sideload.mjs'
 import {
   detectCliFamily,
   normalizeContentPartText,
@@ -22,7 +23,14 @@ export function normalizeCragGeminiNativePrompt(body, { protocol, policy = {}, h
   let charsDelta = 0
   let systemSample = ''
   let userSample = ''
-  const options = { mode, preset, appliedRules, rewriteBudget, rewriteRules: policy.rewriteRules || [] }
+  const options = {
+    normalizeIdentity: policy.normalizeIdentity !== false,
+    mode,
+    preset,
+    appliedRules,
+    rewriteBudget,
+    rewriteRules: policy.rewriteRules || [],
+  }
   const systemText = (text, scope = 'system') => {
     if (scope === 'system') systemSample += text.slice(0, 2048 - systemSample.length)
     const next = normalizeSystemText(text, {
@@ -59,7 +67,7 @@ export function normalizeCragGeminiNativePrompt(body, { protocol, policy = {}, h
   const nonemptyMessage = (item) =>
     !['system', 'developer'].includes(item?.role) ||
     (Array.isArray(item.content) ? item.content.length > 0 : typeof item.content !== 'string' || !!item.content.trim())
-  const out = { ...body, system_prompt_mode: preset }
+  let out = { ...body, system_prompt_mode: preset }
   const hasSystem =
     Boolean(body.system || body.instructions || policy.globalPrompt) ||
     (body.messages || (Array.isArray(body.input) ? body.input : [])).some(
@@ -99,6 +107,10 @@ export function normalizeCragGeminiNativePrompt(body, { protocol, policy = {}, h
     out.input =
       typeof body.input === 'string' ? userContent(body.input) : body.input.map(message).filter(nonemptyMessage)
   }
+  const sideload = sideloadCallerPrompt(out, { protocol, mode: policy.sideloadMode, enabled: mode !== 'off' })
+  out = sideload.body
+  charsDelta += sideload.charsDelta
+  if (sideload.report.applied) scopesTouched.add('sideload')
   const globalPrompt = typeof policy.globalPrompt === 'string' ? policy.globalPrompt.trim() : ''
   const normalizedGlobal = globalPrompt ? systemText(globalPrompt) : ''
   if (globalPrompt) charsDelta += globalPrompt.length
@@ -151,6 +163,8 @@ export function normalizeCragGeminiNativePrompt(body, { protocol, policy = {}, h
     body: out,
     report: {
       profile: 'craggemini',
+      normalize_identity: policy.normalizeIdentity !== false,
+      sideload: sideload.report,
       mode,
       preset,
       cli_family: detectCliFamily({ headers, systemText: systemSample, firstUserText: userSample }),

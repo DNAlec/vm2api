@@ -1,4 +1,6 @@
-/** Literal, bounded operator rules. No regular expressions or cross-line wildcards. */
+import { decodeGlobReplacement, globMatches, globTokens } from './prompt-glob.mjs'
+
+/** Bounded literal and AM-style glob operator rules. */
 export const PROMPT_REWRITE_MAX_RULES = 32
 export const PROMPT_REWRITE_MAX_PATTERN = 512
 export const PROMPT_REWRITE_MAX_REPLACEMENT = 2048
@@ -26,6 +28,15 @@ export function validatePromptRewriteRules(raw) {
     if (typeof rule.replacement !== 'string' || rule.replacement.length > PROMPT_REWRITE_MAX_REPLACEMENT) {
       problems.push(`${label} 替换文本必须为最多 ${PROMPT_REWRITE_MAX_REPLACEMENT} 字符的字符串`)
     }
+    if (!['literal', 'glob'].includes(rule.matching ?? 'literal'))
+      problems.push(`${label} matching 必须是 literal / glob`)
+    if (
+      rule.matching === 'glob' &&
+      typeof rule.pattern === 'string' &&
+      globTokens(rule.pattern).every((token) => token === null)
+    ) {
+      problems.push(`${label} 通配符不能匹配空文本`)
+    }
     if (!SCOPES.has(rule.scope ?? 'all')) problems.push(`${label} scope 必须是 all / prompt / tools`)
     if (rule.enabled != null && typeof rule.enabled !== 'boolean') problems.push(`${label} enabled 必须是布尔值`)
   }
@@ -43,40 +54,62 @@ export function normalizePromptRewriteRules(raw) {
       pattern: rule.pattern,
       replacement: rule.replacement,
       scope: rule.scope ?? 'all',
+      ...(rule.matching ? { matching: rule.matching } : {}),
     }))
 }
 
 export function createPromptRewriteBudget() {
-  return { growth: 32768, matches: 10000 }
+  return { growth: 32768, matches: 10000, work: 64_000_000 }
+}
+
+function budgetError() {
+  return Object.assign(new Error('Prompt rewrite rules exceed the request replacement budget.'), {
+    code: 'gemini_inference_bad_input',
+    status: 400,
+    retryable: false,
+    failoverable: false,
+  })
 }
 
 export function rewritePromptSegment(text, rules, scope, appliedRules, budget) {
   let out = text
   for (const rule of rules || []) {
-    if (rule.scope !== 'all' && rule.scope !== scope) continue
-    if (rule.pattern === rule.replacement) continue
-    let start = 0
-    let index = out.indexOf(rule.pattern)
-    if (index < 0) continue
-    const chunks = []
-    while (index >= 0) {
-      budget.matches--
-      budget.growth -= Math.max(0, rule.replacement.length - rule.pattern.length)
-      if (budget.matches < 0 || budget.growth < 0) {
-        throw Object.assign(new Error('Prompt rewrite rules exceed the request replacement budget.'), {
-          code: 'gemini_inference_bad_input',
-          status: 400,
-          retryable: false,
-          failoverable: false,
-        })
+    if (rule.enabled === false || (rule.scope !== 'all' && rule.scope !== scope)) continue
+    const replacement = rule.matching === 'glob' ? decodeGlobReplacement(rule.replacement) : rule.replacement
+    if (rule.matching !== 'glob' && rule.pattern === replacement) continue
+    let matches
+    if (rule.matching === 'glob') {
+      try {
+        matches = globMatches(out, rule.pattern, budget)
+      } catch (error) {
+        if (error.message === 'prompt_glob_budget') throw budgetError()
+        throw error
       }
-      chunks.push(out.slice(start, index), rule.replacement)
-      start = index + rule.pattern.length
-      index = out.indexOf(rule.pattern, start)
+    } else {
+      matches = []
+      for (
+        let start = out.indexOf(rule.pattern);
+        start >= 0;
+        start = out.indexOf(rule.pattern, start + rule.pattern.length)
+      ) {
+        matches.push([start, start + rule.pattern.length])
+        if (matches.length > budget.matches) throw budgetError()
+      }
     }
-    chunks.push(out.slice(start))
-    out = chunks.join('')
-    appliedRules.add(`custom:${rule.id}`)
+    if (!matches.length) continue
+    const chunks = []
+    let last = 0
+    for (const [start, end] of matches) {
+      budget.matches--
+      budget.growth -= Math.max(0, replacement.length - (end - start))
+      if (budget.matches < 0 || budget.growth < 0) throw budgetError()
+      chunks.push(out.slice(last, start), replacement)
+      last = end
+    }
+    chunks.push(out.slice(last))
+    const next = chunks.join('')
+    if (next !== out) appliedRules.add(`custom:${rule.id}`)
+    out = next
   }
   return out
 }

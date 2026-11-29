@@ -8,6 +8,7 @@ import {
   cragGeminiPromptProblem,
   type PromptRewriteRule,
 } from './google-prompt'
+import { missingPromptPresets } from './prompt-presets'
 
 type Compat = Record<string, unknown>
 export function PromptCleanup({
@@ -29,6 +30,7 @@ export function PromptCleanup({
       rules.map((rule, i) => (i === index ? { ...rule, ...patch } : rule))
     )
   const problem = cragGeminiPromptProblem(compat)
+  const missingPresets = missingPromptPresets(rules)
   return (
     <div className='space-y-3 border-t pt-4'>
       <Label htmlFor='google-prompt-cleanup-mode'>提示词清理</Label>
@@ -48,6 +50,35 @@ export function PromptCleanup({
         <option value='off'>关闭</option>
       </select>
       <div className='flex items-center justify-between gap-2'>
+        <Label htmlFor='google-normalize-identity'>内置身份归一化</Label>
+        <Switch
+          id='google-normalize-identity'
+          checked={compat.craggemini_normalize_identity !== false}
+          onCheckedChange={(checked) =>
+            onChange({ ...compat, craggemini_normalize_identity: checked })
+          }
+        />
+      </div>
+      <p className='text-xs leading-5 text-muted-foreground'>
+        关闭后保留客户端身份，仅执行自定义规则与必要的传输清理。
+      </p>
+      <Label htmlFor='google-prompt-sideload'>系统提示词侧载</Label>
+      <select
+        id='google-prompt-sideload'
+        className='w-full rounded border bg-background p-2 text-sm'
+        value={String(compat.craggemini_prompt_sideload || 'off')}
+        onChange={(e) =>
+          onChange({ ...compat, craggemini_prompt_sideload: e.target.value })
+        }
+      >
+        <option value='off'>关闭（默认）</option>
+        <option value='auto'>自动（长提示词或框架指令）</option>
+        <option value='always'>始终（符合迁移条件时）</option>
+      </select>
+      <p className='text-xs leading-5 text-muted-foreground'>
+        将调用方系统指令作为上下文放入首条用户消息，其权限随用户消息处理；全局系统提示词保留原位。有缓存标记、签名或后置系统指令时保留原结构。关闭清理时侧载也不生效。
+      </p>
+      <div className='flex items-center justify-between gap-2'>
         <Label htmlFor='google-clean-tool-descriptions'>同时清理工具描述</Label>
         <Switch
           id='google-clean-tool-descriptions'
@@ -61,7 +92,25 @@ export function PromptCleanup({
         />
       </div>
       <p className='text-xs leading-5 text-muted-foreground'>
-        自定义规则按顺序替换字面文本，不支持正则。用于系统提示词、用户消息内的指令段和工具描述；保留代码示例、消息角色及工具参数。关闭清理时自定义规则也不生效。
+        先执行内置清理，再按顺序执行自定义规则。通配符模式忽略大小写，*
+        匹配同行文本；\* 匹配星号，\n / \r / \t
+        表示换行、回车和制表符。保留代码示例和工具参数。关闭清理时规则也不生效。
+      </p>
+      <Button
+        type='button'
+        variant='outline'
+        size='sm'
+        disabled={
+          !missingPresets.length || rules.length + missingPresets.length > 32
+        }
+        onClick={() => updateRules([...rules, ...missingPresets])}
+      >
+        加入 AM 兼容预置（{missingPresets.length} 条）
+      </Button>
+      <p className='text-xs leading-5 text-muted-foreground'>
+        加入 12 条常见客户端规则，保留已有同名规则。含 *
+        的删除规则可能删除整行，请按需启用；需要保留至少 {missingPresets.length}{' '}
+        个空位。
       </p>
       {rules.map((rule, index) => (
         <div key={rule.id || index} className='space-y-2 rounded border p-3'>
@@ -81,6 +130,19 @@ export function PromptCleanup({
               删除
             </Button>
           </div>
+          <select
+            aria-label={`规则 ${index + 1} 匹配方式`}
+            className='w-full rounded border bg-background p-2 text-sm'
+            value={rule.matching ?? 'literal'}
+            onChange={(e) =>
+              update(index, {
+                matching: e.target.value as PromptRewriteRule['matching'],
+              })
+            }
+          >
+            <option value='literal'>字面匹配（区分大小写）</option>
+            <option value='glob'>通配符（忽略大小写）</option>
+          </select>
           <Input
             aria-label={`规则 ${index + 1} 匹配文本`}
             placeholder='匹配文本'
@@ -125,6 +187,7 @@ export function PromptCleanup({
               pattern: '',
               replacement: '',
               scope: 'all',
+              matching: 'glob',
               enabled: true,
             },
           ])

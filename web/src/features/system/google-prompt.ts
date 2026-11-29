@@ -27,6 +27,18 @@ export function cragGeminiPromptProblem(
     CRAGGEMINI_SYSTEM_PROMPT_MAX
   )
     return `Google 全局系统提示词超过 ${CRAGGEMINI_SYSTEM_PROMPT_MAX} 字符`
+  if (
+    compat?.craggemini_normalize_identity != null &&
+    typeof compat.craggemini_normalize_identity !== 'boolean'
+  )
+    return '内置身份归一化必须是开关值'
+  if (
+    compat?.craggemini_prompt_sideload != null &&
+    !['off', 'auto', 'always'].includes(
+      String(compat.craggemini_prompt_sideload)
+    )
+  )
+    return '系统提示词侧载模式无效'
   const rules = compat?.craggemini_prompt_rewrite_rules
   if (rules == null) return null
   if (!Array.isArray(rules) || rules.length > 32)
@@ -46,6 +58,8 @@ export function cragGeminiPromptProblem(
       typeof rule.replacement !== 'string' ||
       rule.replacement.length > 2048 ||
       !['all', 'prompt', 'tools'].includes(rule.scope ?? 'all') ||
+      !['literal', 'glob'].includes(rule.matching ?? 'literal') ||
+      (rule.matching === 'glob' && /^\**$/.test(rule.pattern)) ||
       (rule.enabled != null && typeof rule.enabled !== 'boolean')
     )
       return `提示词清理规则 ${index + 1} 无效，请检查匹配文本、长度和作用范围`
@@ -80,4 +94,5 @@ export type PromptRewriteRule = {
   replacement: string
   scope?: 'all' | 'prompt' | 'tools'
   enabled?: boolean
+  matching?: 'literal' | 'glob'
 }

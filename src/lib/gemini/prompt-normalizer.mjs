@@ -11,6 +11,7 @@
  * - Copy-on-write: never mutates caller request objects or arrays in place.
  */
 
+import { sideloadCallerPrompt } from './prompt-sideload.mjs'
 import { createPromptRewriteBudget, rewritePromptSegment } from './prompt-rewrite-rules.mjs'
 
 export const CRAGGEMINI_PROMPT_NORMALIZATION_MODES = Object.freeze(['auto', 'strict', 'off'])
@@ -552,6 +553,7 @@ export function normalizeSystemText(
     preset = 'official_full',
     deconflictHostTags = false,
     appliedRules = new Set(),
+    normalizeIdentity = true,
     rewriteRules = [],
     rewriteScope = 'prompt',
     rewriteBudget = createPromptRewriteBudget(),
@@ -568,8 +570,8 @@ export function normalizeSystemText(
   }
 
   if (mode !== 'off') {
-    current = applySemanticRules(current, { mode, appliedRules })
-    if (deconflictHostTags && preset === 'official_full') {
+    if (normalizeIdentity) current = applySemanticRules(current, { mode, appliedRules })
+    if (normalizeIdentity && deconflictHostTags && preset === 'official_full') {
       current = deconflictHostReservedTags(current, appliedRules)
     }
     current = rewriteProtectedText(current, { rewriteRules, rewriteScope, appliedRules, rewriteBudget })
@@ -591,7 +593,7 @@ function normalizeSystemInstructionField(systemInstruction, opts) {
     let changed = false
     const nextParts = []
     for (const part of systemInstruction.parts) {
-      if (part && typeof part.text === 'string') {
+      if (part && typeof part.text === 'string' && !part.thought && !part.thoughtSignature && !part.thought_signature) {
         const nextText = normalizeSystemText(part.text, opts)
         if (nextText !== part.text) changed = true
         if (nextText.trim()) {
@@ -646,7 +648,16 @@ function mapSystemEnvelopes(text, transform) {
 
 export function normalizeContentPartText(
   text,
-  { isFirstUserNoSystem, mode, appliedRules, scopesTouched, escapeSlashes = true, rewriteRules = [], rewriteBudget },
+  {
+    isFirstUserNoSystem,
+    mode,
+    appliedRules,
+    scopesTouched,
+    escapeSlashes = true,
+    rewriteRules = [],
+    rewriteBudget,
+    normalizeIdentity = true,
+  },
 ) {
   if (typeof text !== 'string' || !text || mode === 'off') return text
   let current = text
@@ -658,7 +669,12 @@ export function normalizeContentPartText(
   if (SYSTEM_ENVELOPE_RE.test(current)) {
     SYSTEM_ENVELOPE_RE.lastIndex = 0
     const next = mapSystemEnvelopes(current, (inner) => {
-      const cleanedInner = normalizeSystemText(inner, { mode, deconflictHostTags: false, appliedRules })
+      const cleanedInner = normalizeSystemText(inner, {
+        mode,
+        deconflictHostTags: false,
+        appliedRules,
+        normalizeIdentity,
+      })
       if (cleanedInner !== inner) touchedEnvelope = true
       return cleanedInner
     })
@@ -668,7 +684,12 @@ export function normalizeContentPartText(
   // 2. Normalize leading `[System Instructions]` header section if present.
   if (current.startsWith('[System Instructions]')) {
     const next = current.replace(SYSTEM_INSTRUCTIONS_HEADER_RE, (full, header, body) => {
-      const cleanedBody = normalizeSystemText(body, { mode, deconflictHostTags: false, appliedRules })
+      const cleanedBody = normalizeSystemText(body, {
+        mode,
+        deconflictHostTags: false,
+        appliedRules,
+        normalizeIdentity,
+      })
       if (cleanedBody === body) return full
       touchedEnvelope = true
       return `${header}${cleanedBody}`
@@ -679,7 +700,7 @@ export function normalizeContentPartText(
   // 3. Relocated-system fallback: if the request has no top-level systemInstruction and the
   //    first user turn begins directly with a third-party CLI identity banner, normalize it.
   if (isFirstUserNoSystem && LEADING_CLI_IDENTITY_RE.test(current)) {
-    const next = normalizeSystemText(current, { mode, deconflictHostTags: false, appliedRules })
+    const next = normalizeSystemText(current, { mode, deconflictHostTags: false, appliedRules, normalizeIdentity })
     if (next !== current) {
       touchedEnvelope = true
       current = next
@@ -689,7 +710,7 @@ export function normalizeContentPartText(
   // 3b. Neutralize Codex user-turn identity lines that trigger upstream reasonless 429s
   //     even when a top-level systemInstruction is already present.
   USER_TURN_REJECTED_IDENTITY_RE.lastIndex = 0
-  if (USER_TURN_REJECTED_IDENTITY_RE.test(current)) {
+  if (normalizeIdentity && USER_TURN_REJECTED_IDENTITY_RE.test(current)) {
     const next = mapOutsideFencedCode(current, (segment) => {
       USER_TURN_REJECTED_IDENTITY_RE.lastIndex = 0
       return segment.replace(USER_TURN_REJECTED_IDENTITY_RE, 'You are a coding assistant')
@@ -703,7 +724,7 @@ export function normalizeContentPartText(
 
   // 4. Strict-mode safety net: scan ordinary user text (outside code blocks) for high-confidence
   //    dual-use offensive enumeration parentheticals.
-  if (mode === 'strict') {
+  if (normalizeIdentity && mode === 'strict') {
     const strictNext = applySemanticRules(current, {
       mode,
       categories: new Set(['dual_use_security']),
@@ -742,7 +763,16 @@ export function normalizeContentPartText(
 
 function normalizeContentsField(
   contents,
-  { hasSystemInstruction, mode, appliedRules, scopesTouched, escapeSlashes = true, rewriteRules, rewriteBudget },
+  {
+    hasSystemInstruction,
+    mode,
+    appliedRules,
+    scopesTouched,
+    escapeSlashes = true,
+    rewriteRules,
+    rewriteBudget,
+    normalizeIdentity,
+  },
 ) {
   if (!Array.isArray(contents) || !contents.length || mode === 'off') {
     return { value: contents, changed: false }
@@ -773,6 +803,7 @@ function normalizeContentsField(
         escapeSlashes,
         rewriteRules,
         rewriteBudget,
+        normalizeIdentity,
       })
       if (nextText !== part.text) {
         turnChanged = true
@@ -787,7 +818,10 @@ function normalizeContentsField(
   return { value: anyChanged ? nextContents : contents, changed: anyChanged }
 }
 
-function normalizeToolsField(tools, { mode, appliedRules, scopesTouched, rewriteRules, rewriteBudget }) {
+function normalizeToolsField(
+  tools,
+  { mode, appliedRules, scopesTouched, rewriteRules, rewriteBudget, normalizeIdentity },
+) {
   if (!Array.isArray(tools) || !tools.length || mode === 'off') {
     return { value: tools, changed: false }
   }
@@ -807,6 +841,7 @@ function normalizeToolsField(tools, { mode, appliedRules, scopesTouched, rewrite
         appliedRules,
         rewriteRules,
         rewriteBudget,
+        normalizeIdentity,
         rewriteScope: 'tools',
       })
       if (nextDesc !== decl.description) {
@@ -916,12 +951,13 @@ export function normalizeGeminiOutboundPrompt(
       ? 'zero'
       : 'official_full'
   const mode = normalizePromptNormalizationMode(policy?.normalization)
+  const normalizeIdentity = policy.normalizeIdentity !== false
   const rewriteRules = policy.rewriteRules || []
   const rewriteBudget = createPromptRewriteBudget()
   const globalPrompt =
     typeof policy?.globalPrompt === 'string' ? stripIllegalControlChars(policy.globalPrompt).trim() : ''
 
-  const out = { ...body }
+  let out = { ...body }
   const systemOpts = {
     mode,
     preset,
@@ -929,18 +965,11 @@ export function normalizeGeminiOutboundPrompt(
     appliedRules,
     rewriteRules,
     rewriteBudget,
+    normalizeIdentity,
   }
 
   let systemChanged = false
-  if (globalPrompt) {
-    const existing = out.systemInstruction
-    const parts = typeof existing === 'string' ? [{ text: existing }] : existing?.parts || []
-    const merged = { ...(typeof existing === 'object' ? existing : {}), parts: [{ text: globalPrompt }, ...parts] }
-    const si = normalizeSystemInstructionField(merged, systemOpts)
-    if (si.value === undefined) delete out.systemInstruction
-    else out.systemInstruction = si.value
-    systemChanged = true
-  } else if (out.systemInstruction != null) {
+  if (out.systemInstruction != null) {
     const si = normalizeSystemInstructionField(out.systemInstruction, systemOpts)
     if (si.changed) {
       if (si.value === undefined) delete out.systemInstruction
@@ -950,7 +979,8 @@ export function normalizeGeminiOutboundPrompt(
   }
   if (systemChanged) scopesTouched.add('system')
 
-  const hasSystemInstruction = out.systemInstruction != null
+  const normalizedGlobal = globalPrompt ? normalizeSystemText(globalPrompt, systemOpts) : ''
+  const hasSystemInstruction = out.systemInstruction != null || !!normalizedGlobal.trim()
   const nextContents = normalizeContentsField(out.contents, {
     hasSystemInstruction,
     mode,
@@ -959,6 +989,7 @@ export function normalizeGeminiOutboundPrompt(
     escapeSlashes,
     rewriteRules,
     rewriteBudget,
+    normalizeIdentity,
   })
   if (nextContents.changed) out.contents = nextContents.value
 
@@ -968,8 +999,24 @@ export function normalizeGeminiOutboundPrompt(
     scopesTouched,
     rewriteRules,
     rewriteBudget,
+    normalizeIdentity,
   })
   if (nextTools.changed) out.tools = nextTools.value
+
+  const sideload = sideloadCallerPrompt(out, { protocol: 'gemini', mode: policy.sideloadMode, enabled: mode !== 'off' })
+  out = sideload.body
+  if (sideload.report.applied) scopesTouched.add('sideload')
+  if (globalPrompt) {
+    if (normalizedGlobal.trim()) {
+      const existing = out.systemInstruction
+      const parts = typeof existing === 'string' ? [{ text: existing }] : existing?.parts || []
+      out.systemInstruction = {
+        ...(typeof existing === 'object' ? existing : {}),
+        parts: [{ text: normalizedGlobal }, ...parts],
+      }
+      scopesTouched.add('system')
+    }
+  }
 
   out.system_prompt_mode = preset
   const charsAfter = measureTextBytes(out)
@@ -979,6 +1026,8 @@ export function normalizeGeminiOutboundPrompt(
     report: {
       profile: 'craggemini',
       mode,
+      normalize_identity: normalizeIdentity,
+      sideload: sideload.report,
       preset,
       cli_family: cliFamily,
       changed: scopesTouched.size > 0,
