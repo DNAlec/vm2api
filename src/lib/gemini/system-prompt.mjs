@@ -22,6 +22,7 @@ import {
   normalizePromptNormalizationMode,
   normalizeSystemText,
 } from './prompt-normalizer.mjs'
+import { normalizePromptRewriteRules } from './prompt-rewrite-rules.mjs'
 
 export const CRAGGEMINI_PERSONA_PRESETS = ['official_full', 'zero']
 export const CRAGGEMINI_SYSTEM_PROMPT_MAX = 32_768
@@ -45,6 +46,8 @@ export function resolveCragGeminiPromptPolicy(routing = {}) {
     preset,
     globalPrompt: rawGlobal.slice(0, CRAGGEMINI_SYSTEM_PROMPT_MAX),
     normalization,
+    rewriteRules: normalizePromptRewriteRules(compat.craggemini_prompt_rewrite_rules),
+    sanitizeTools: compat.craggemini_sanitize_tool_descriptions !== false,
   }
 }
 
