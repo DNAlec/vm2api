@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
 import test from 'node:test'
 import { mapCragWorkerError } from '../../src/lib/gemini/direct-client.mjs'
@@ -213,6 +215,93 @@ test('gemini_session_conflict does not increment unit circuit failures', async (
   assert.equal(calls.probe.length, 1)
   assert.equal(calls.probe[0], accountId)
   assert.equal(turn.attempt_count, 2)
+})
+
+test('an explicit non-retryable session conflict is not replayed on the same account', async () => {
+  const inferCalls = []
+  const scheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV], async (_op, payload) => {
+      inferCalls.push(payload)
+      return jsonInferError(409, {
+        code: 'tool_continuation_aborted',
+        message: 'do not replay this turn',
+        retryable: false,
+        failoverable: false,
+      })
+    }),
+  })
+  await assert.rejects(
+    () => scheduler.complete({ model: 'gemini-4-neon', text: 'continue', stickyKey: 'no-conflict-replay' }),
+    (err) => err.code === 'gemini_session_conflict' && err.retryable === false,
+  )
+  assert.equal(inferCalls.length, 1, 'retryable:false must also disable the special conflict recovery')
+})
+
+test('converted SSE preserves nested retry controls and their precedence', async () => {
+  for (const controls of [
+    { error: { details: { retryable: false, failoverable: false } } },
+    { details: { retryable: false, failoverable: false } },
+    { retryable: false, failoverable: false, error: { retryable: true, failoverable: true } },
+    { error: { retryable: false, failoverable: false, details: { retryable: true, failoverable: true } } },
+  ]) {
+    const seen = []
+    const scheduler = createGeminiScheduler({
+      ...hostStub([OAUTH_ENV, { ...OAUTH_ENV, id: 'env-flags-b' }], async (_op, payload) => {
+        seen.push(payload.id)
+        if (seen.length > 1) return sseOk('unexpected replay')
+        const body = {
+          ...controls,
+          status: 502,
+          error: { code: 'acp_process_failed', message: 'failed', ...controls.error },
+        }
+        const response = Readable.from([`event: error\ndata: ${JSON.stringify(body)}\n\n`])
+        response.statusCode = 200
+        response.headers = { 'content-type': 'text/event-stream' }
+        return response
+      }),
+    })
+    await assert.rejects(
+      () => scheduler.complete({ model: 'gemini-4-neon', text: 'continue', stickyKey: 'nested-no-replay' }),
+      (err) => err.code === 'gemini_inference_invalid_output' && err.retryable === false && err.failoverable === false,
+    )
+    assert.deepEqual(seen, [OAUTH_ENV.id])
+  }
+})
+
+test('real host resident/shard error envelopes stop replay and invalidate damaged conversations', async () => {
+  const fixtures = JSON.parse(
+    execFileSync(
+      'python3',
+      ['-B', fileURLToPath(new URL('../fixtures/gemini-host-error-envelope.py', import.meta.url))],
+      { encoding: 'utf8' },
+    ),
+  )
+  for (const { mode, status, body } of fixtures) {
+    assert.equal(status, 502, mode)
+    assert.equal(body.worker_code, 'partial_output_nonretryable', mode)
+    assert.equal(body.retryable, false, mode)
+    assert.equal(body.failoverable, false, mode)
+    assert.equal(body.upstream_status, 409, mode)
+    const seen = []
+    const scheduler = createGeminiScheduler({
+      ...hostStub([OAUTH_ENV, { ...OAUTH_ENV, id: 'env-host-error-b' }], async (_op, payload) => {
+        seen.push(payload.body?.conversation_id)
+        return seen.length === 2 ? jsonInferError(status, body) : sseOk('ok')
+      }),
+    })
+    const params = { model: 'gemini-4-neon', text: 'continue', stickyKey: `host-${mode}` }
+    await scheduler.complete(params)
+    await assert.rejects(
+      () => scheduler.complete(params),
+      (err) =>
+        err.code === 'gemini_inference_invalid_output' &&
+        err.workerCode === 'partial_output_nonretryable' &&
+        err.attemptCount === 1,
+    )
+    assert.equal(seen.length, 2, mode)
+    await scheduler.complete(params)
+    assert.notEqual(seen[2], seen[0], `${mode}: caller retry must not reuse the damaged binding`)
+  }
 })
 
 test('gemini_session_conflict retries on same account with fresh conversation_id, without account switch', async () => {
@@ -434,4 +523,140 @@ test('gemini_session_conflict is only retried once (no infinite retry)', async (
   }
   assert.equal(inferCalls.length, 2)
   assert.equal(inferCalls[0], inferCalls[1])
+})
+
+test('Step 2: partial_output_nonretryable maps to non-retryable 502 without _r1 auto-retry while invalidating damaged session binding', async () => {
+  const mapped = mapCragWorkerError(409, {
+    code: 'partial_output_nonretryable',
+    error: 'partial tool side effect emitted before abort',
+  })
+  assert.equal(mapped.status, 502)
+  assert.equal(mapped.code, 'gemini_inference_invalid_output')
+  assert.equal(mapped.workerCode, 'partial_output_nonretryable')
+  assert.equal(mapped.retryable, false)
+  assert.equal(mapped.failoverable, false)
+
+  const seenConvs = []
+  let callNo = 0
+  const { pool, calls } = makeCircuitPool()
+  const scheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV, { ...OAUTH_ENV, id: 'env-oauth-2' }], async (_op, payload) => {
+      seenConvs.push({ id: payload.id, convId: payload.conversation_id || payload.body?.conversation_id })
+      callNo += 1
+      if (callNo === 1) return sseOk('turn 1 ok')
+      if (callNo === 2) {
+        return jsonInferError(409, {
+          code: 'partial_output_nonretryable',
+          error: 'partial output already emitted',
+        })
+      }
+      return sseOk('turn 3 fresh conv')
+    }),
+    poolScheduler: pool,
+  })
+  const apiKey = { id: 'key-partial', group_type: 'gemini' }
+  const body = { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }
+  const sticky = 'key:partial:sticky'
+
+  await scheduler.stream({ model: 'gemini-4-neon', geminiBody: body, stickyKey: sticky, apiKeyRecord: apiKey })
+  assert.equal(seenConvs.length, 1)
+  const firstConv = seenConvs[0].convId
+  assert.ok(firstConv)
+
+  await assert.rejects(
+    () => scheduler.stream({ model: 'gemini-4-neon', geminiBody: body, stickyKey: sticky, apiKeyRecord: apiKey }),
+    (err) => err?.status === 502 && err?.code === 'gemini_inference_invalid_output' && err?.attemptCount === 1,
+  )
+  // Must NOT auto-retry with _r1 or switch to env-oauth-2, and must NOT increment unitCircuit
+  assert.equal(seenConvs.length, 2)
+  assert.equal(calls.failure.length, 0)
+
+  // Subsequent caller retry gets a fresh conversation_id (damaged binding was invalidated)
+  await scheduler.stream({ model: 'gemini-4-neon', geminiBody: body, stickyKey: sticky, apiKeyRecord: apiKey })
+  assert.equal(seenConvs.length, 3)
+  assert.notEqual(seenConvs[2].convId, firstConv)
+})
+
+test('Step 2: 1800s rolling conversation memory TTL refresh + true LRU eviction without Map.clear()', async () => {
+  let nowMs = 1_700_000_000_000
+  let conflictNext = false
+  const scheduler = createGeminiScheduler({
+    now: () => nowMs,
+    ...hostStub([OAUTH_ENV], async () => {
+      if (conflictNext) {
+        conflictNext = false
+        return jsonInferError(409, { code: 'session_conflict', error: 'concurrent turn' })
+      }
+      return sseOk('ok')
+    }),
+  })
+  const apiKey = { id: 'key-lru', group_type: 'gemini' }
+  const body = { contents: [{ role: 'user', parts: [{ text: 'ping' }] }] }
+
+  const sendTurn = (stickyKey) =>
+    scheduler.stream({
+      model: 'gemini-4-neon',
+      geminiBody: body,
+      conversationId: stickyKey,
+      stickyKey,
+      apiKeyRecord: apiKey,
+    })
+
+  const rotateToR1 = async (stickyKey) => {
+    conflictNext = true
+    const res = await sendTurn(stickyKey)
+    assert.match(res.conversation_id, /^cs_[a-f0-9]{24}_r1$/, `${stickyKey} must rotate to _r1`)
+    return {
+      r1Conv: res.conversation_id,
+      baseConv: res.conversation_id.replace(/_r1$/, ''),
+    }
+  }
+
+  // 1. Rolling 1800s TTL: hit at +1200s extends life past +2400s (retains _r1); idle >1800s expires back to base cs_<24hex>
+  const expiryCheck = await rotateToR1('sticky-expiry-check')
+
+  nowMs += 1200 * 1000 // +20m (< 30m): hits & refreshes expiresAt to +30m from now
+  assert.equal((await sendTurn('sticky-expiry-check')).conversation_id, expiryCheck.r1Conv)
+
+  nowMs += 1200 * 1000 // +40m from start, +20m from last hit: MUST still remember _r1 thanks to rolling refresh!
+  assert.equal((await sendTurn('sticky-expiry-check')).conversation_id, expiryCheck.r1Conv)
+
+  nowMs += 1801 * 1000 // +30m 1s idle (> 1800s): outboundConversationMemory entry expires -> falls back to base cs_<24hex>
+  assert.equal((await sendTurn('sticky-expiry-check')).conversation_id, expiryCheck.baseConv)
+
+  // Clear sticky-expiry-check by advancing past 1800s so LRU test starts from clean 0 active entries
+  nowMs += 1801 * 1000
+
+  // 2. Fill outboundConversationMemory to CONV_MEMORY_MAX (4096) with rotated _r1 sentinels:
+  //    [sticky-rolling(_r1), sticky-fill-0(_r1), sticky-fill-1(_r1), sticky-fill-2 .. sticky-fill-4094(_r1)]
+  const rRolling = await rotateToR1('sticky-rolling')
+  const rFill0 = await rotateToR1('sticky-fill-0')
+  const rFill1 = await rotateToR1('sticky-fill-1')
+  for (let i = 2; i < 4094; i += 1) {
+    await sendTurn(`sticky-fill-${i}`)
+  }
+  const rFill4094 = await rotateToR1('sticky-fill-4094')
+
+  // Touch sticky-rolling and sticky-fill-0 so they move to MRU tail and sticky-fill-1 becomes the exact LRU head victim
+  assert.equal((await sendTurn('sticky-rolling')).conversation_id, rRolling.r1Conv)
+  assert.equal((await sendTurn('sticky-fill-0')).conversation_id, rFill0.r1Conv)
+
+  // Insert 4097th distinct sticky key -> sweeps expired (none) and evicts ONLY sticky-fill-1 (NOT Map.clear()!)
+  await sendTurn('sticky-overflow-new')
+
+  // Surviving entries MUST still carry _r1 (if Map.clear() ran, all 3 would drop _r1 and FAIL!)
+  assert.equal((await sendTurn('sticky-rolling')).conversation_id, rRolling.r1Conv, 'MRU sticky-rolling must keep _r1')
+  assert.equal((await sendTurn('sticky-fill-0')).conversation_id, rFill0.r1Conv, 'MRU sticky-fill-0 must keep _r1')
+  assert.equal(
+    (await sendTurn('sticky-fill-4094')).conversation_id,
+    rFill4094.r1Conv,
+    'recent sticky-fill-4094 must keep _r1',
+  )
+
+  // Meanwhile, the exact LRU oldest untouched entry sticky-fill-1 MUST have been evicted back to bare cs_<24hex>
+  assert.equal(
+    (await sendTurn('sticky-fill-1')).conversation_id,
+    rFill1.baseConv,
+    'LRU victim sticky-fill-1 must be evicted and fall back to base cs_<24hex>',
+  )
 })

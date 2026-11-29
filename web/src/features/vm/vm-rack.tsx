@@ -7,6 +7,7 @@ import { cn } from '@/lib/utils'
 import type { FleetGroup } from '@/lib/vm-status'
 import { useNow } from '@/hooks/use-now'
 import { StatusMark } from '@/components/status-mark'
+import type { VmBatchSelection } from '@/features/vm/vm-batch-model'
 import { VmBlade, type RackSize } from '@/features/vm/vm-rack-blade'
 import {
   buildRacks,
@@ -98,16 +99,20 @@ function RackHeader({
       <dl className='m-0 flex gap-5 md:col-span-2 xl:col-span-1'>
         {t.seatsMax > 0 ? (
           <div className='grid min-w-16 gap-0.5'>
-            <dt className='text-[11.5px] text-muted-foreground'>执行位</dt>
+            <dt className='text-[11.5px] text-muted-foreground'>
+              {rack.vms.every((vm) => vm.gemini) ? '在途请求' : '执行位/在途'}
+            </dt>
             <dd className='m-0 text-[15px] font-[620] tracking-[-0.015em] tabular-nums'>
-              {t.seatsUsed}/{t.seatsMax}
+              {t.seatsUnknown ? '—' : t.seatsUsed}/{t.seatsMax}
             </dd>
-            <dd className='m-0 mt-0.5 h-1 overflow-hidden rounded-full bg-[color:var(--track)]'>
-              <i
-                className='block h-full rounded-full bg-[color:var(--status-ok-solid)]'
-                style={{ width: `${(t.seatsUsed / t.seatsMax) * 100}%` }}
-              />
-            </dd>
+            {t.seatsUnknown ? null : (
+              <dd className='m-0 mt-0.5 h-1 overflow-hidden rounded-full bg-[color:var(--track)]'>
+                <i
+                  className='block h-full rounded-full bg-[color:var(--status-ok-solid)]'
+                  style={{ width: `${(t.seatsUsed / t.seatsMax) * 100}%` }}
+                />
+              </dd>
+            )}
           </div>
         ) : null}
         {t.ledger.map((r) => (
@@ -137,12 +142,14 @@ export function VmRack({
   filter,
   size,
   onCreate,
+  selection,
 }: {
   vms: Vm[]
   accounts?: UsageAccountRow[]
   filter: VmZoneFilter
   size: RackSize
   onCreate?: () => void
+  selection?: VmBatchSelection
 }) {
   // 倒计时精度到分钟即可；整个机架共用一个时钟，不在每块刀片各起计时器。
   const now = useNow(60_000)
@@ -156,57 +163,92 @@ export function VmRack({
           className='rounded-xl border bg-card'
         >
           <RackHeader rack={rack} accounts={accounts} />
-          {rack.zones.map(({ zone, vms: zoneVms }) => (
-            <div
-              key={zone.key}
-              className='border-[color:var(--hairline)] [&+&]:border-t'
-            >
-              <div className='flex items-center gap-2 px-4 pt-2.5 text-[12.5px]'>
-                <StatusMark
-                  tone={{
-                    cls: zone.tone,
-                    key: zone.key,
-                    label: zone.label,
-                    text: zone.label,
-                  }}
-                  className='font-semibold'
-                />
-                <span className='font-mono text-xs font-semibold text-muted-foreground tabular-nums'>
-                  {zoneVms.length}
-                </span>
-                <span className='hidden text-[11.5px] text-[color:var(--text-tertiary)] md:inline'>
-                  {zone.hint}
-                </span>
-                <span
-                  aria-hidden='true'
-                  className='ms-1 h-px flex-1'
-                  style={{
-                    background: `linear-gradient(to right, color-mix(in oklch, ${zone.color} 45%, transparent), transparent 70%)`,
-                  }}
-                />
-              </div>
+          {rack.zones.map(({ zone, vms: zoneVms }) => {
+            const zoneIds = zoneVms.map((vm) => vm.id)
+            const zoneAllSelected =
+              Boolean(selection) &&
+              zoneIds.length > 0 &&
+              zoneIds.every((id) => selection!.selectedIds.has(id))
+            return (
               <div
-                className='grid gap-2 p-2 sm:px-3 sm:pt-2.5 sm:pb-3'
-                style={{
-                  gridTemplateColumns: `repeat(auto-fill, minmax(min(100%, ${BLADE_MIN[size]}), 1fr))`,
-                }}
+                key={zone.key}
+                className='border-[color:var(--hairline)] [&+&]:border-t'
               >
-                {zoneVms.map((vm) =>
-                  size === 's' ? (
-                    <VmUnit key={vm.id} vm={vm} accounts={accounts} now={now} />
-                  ) : (
-                    <VmBlade
-                      key={vm.id}
-                      vm={vm}
-                      accounts={accounts}
-                      size={size}
-                      now={now}
-                    />
-                  )
-                )}
+                <div className='flex items-center gap-2 px-4 pt-2.5 text-[12.5px]'>
+                  <StatusMark
+                    tone={{
+                      cls: zone.tone,
+                      key: zone.key,
+                      label: zone.label,
+                      text: zone.label,
+                    }}
+                    className='font-semibold'
+                  />
+                  <span className='font-mono text-xs font-semibold text-muted-foreground tabular-nums'>
+                    {zoneVms.length}
+                  </span>
+                  <span className='hidden text-[11.5px] text-[color:var(--text-tertiary)] md:inline'>
+                    {zone.hint}
+                  </span>
+                  <span
+                    aria-hidden='true'
+                    className='ms-1 h-px flex-1'
+                    style={{
+                      background: `linear-gradient(to right, color-mix(in oklch, ${zone.color} 45%, transparent), transparent 70%)`,
+                    }}
+                  />
+                  {selection?.onToggleMany ? (
+                    <button
+                      type='button'
+                      className='shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10'
+                      onClick={() =>
+                        selection.onToggleMany?.(zoneIds, !zoneAllSelected)
+                      }
+                    >
+                      {zoneAllSelected ? '取消本区' : '全选本区'}
+                    </button>
+                  ) : null}
+                </div>
+                <div
+                  className='grid gap-2 p-2 sm:px-3 sm:pt-2.5 sm:pb-3'
+                  style={{
+                    gridTemplateColumns: `repeat(auto-fill, minmax(min(100%, ${BLADE_MIN[size]}), 1fr))`,
+                  }}
+                >
+                  {zoneVms.map((vm) =>
+                    size === 's' ? (
+                      <VmUnit
+                        key={vm.id}
+                        vm={vm}
+                        accounts={accounts}
+                        now={now}
+                        selected={selection?.selectedIds.has(vm.id)}
+                        onToggleSelect={
+                          selection
+                            ? (shift) => selection.onToggle(vm.id, shift)
+                            : undefined
+                        }
+                      />
+                    ) : (
+                      <VmBlade
+                        key={vm.id}
+                        vm={vm}
+                        accounts={accounts}
+                        size={size}
+                        now={now}
+                        selected={selection?.selectedIds.has(vm.id)}
+                        onToggleSelect={
+                          selection
+                            ? (shift) => selection.onToggle(vm.id, shift)
+                            : undefined
+                        }
+                      />
+                    )
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            )
+          })}
           {onCreate ? (
             <div className='flex justify-end px-4 pb-3'>
               <button

@@ -50,6 +50,7 @@ import { canOfficialUsage, credentialModeOfVm, isSetupTokenMode } from '../oauth
 import { attachUsageFetchMeta, getUsageCache, getUsageFetchMeta } from '../oauth/usage-cache.mjs'
 import { makeError, ErrorType, ErrorCode } from '../core/errors.mjs'
 import { filterVmsForPanel } from './resource-owner.mjs'
+import { attachSupplierFields } from '../afo/supplier-tags.mjs'
 import { nodePlatform } from '../cluster/placement.mjs'
 import { computeWeeklySplit, publicWeeklySplit, weeklySplitConfig } from '../pool/weekly-split.mjs'
 import { proxyBlockedReason } from '../vm/proxy-policy.mjs'
@@ -115,6 +116,7 @@ import { MESSAGES_BREAKPOINT_MODES } from '../protocol/cache-ttl.mjs'
 import { normalizeCodexRouting, normalizeInferenceWebsocket } from '../protocol/codex-route.mjs'
 import { effectiveOpenAIPolicy, normalizeOpenAIQuotaPolicy } from '../pool/openai-quota-policy.mjs'
 import { openAIRuntimeSignals } from '../pool/openai-account-runtime.mjs'
+import { getCodexKernelInFlight } from '../transport/codex-kernel-client.mjs'
 import { normalizeVmConfig, memoryMiB } from '../vm/machine-spec.mjs'
 import { runtimeKind } from '../vm/runtime-kind.mjs'
 import {
@@ -770,6 +772,7 @@ export async function buildDashboard({
   poolScheduler = null,
   proxyPool = null,
   clusterNodes = [],
+  supplierTagStore = null,
   bypass = false,
 }) {
   // Expired runtime windows are cleared asynchronously by `pool-scheduler.maintain()`;
@@ -794,6 +797,7 @@ export async function buildDashboard({
   // One snapshot + one batched async runtime lookup for the whole response:
   // consumes scheduler L1 snapshot or async pgPool listAllSnapshotsAsync (#1043).
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
+  const supplierById = supplierTagStore?.mapFor?.('vm') || null
   const vms = listed.map((v) =>
     enrichVm(v, accountQuota, active, {
       routingConfig,
@@ -806,6 +810,7 @@ export async function buildDashboard({
       role: 'admin',
       accountSnap: snap,
       runtimeById,
+      supplierTag: supplierById?.get(v.id) || null,
     }),
   )
   const accounts = liveAccounts(snap.accounts, listed)
@@ -907,6 +912,7 @@ export async function buildVmList({
   role = 'admin',
   requestLog = null,
   clusterNodes = [],
+  supplierTagStore = null,
   bypass = false,
 } = {}) {
   const active = getActiveVmId(cfg.paths.project)
@@ -919,6 +925,7 @@ export async function buildVmList({
     readAccountSnapshotAsync(accountQuota, { fresh: bypass }),
   ])
   const runtimeById = await prefetchRuntimeMapAsync(accountQuota, listed, snap, { bypass })
+  const supplierById = supplierTagStore?.mapFor?.('vm') || null
   const vms = listed.map((v) =>
     enrichVm(v, accountQuota, active, {
       routingConfig,
@@ -931,6 +938,7 @@ export async function buildVmList({
       role,
       accountSnap: snap,
       runtimeById,
+      supplierTag: supplierById?.get(v.id) || null,
     }),
   )
   const accounts = snap?.accounts || []
@@ -968,6 +976,7 @@ export async function buildVmDetail({
   kernelHealth = null,
   slotProcessStatus = readSlotProcessStatus,
   clusterNodes = [],
+  supplierTagStore = null,
   role = 'admin',
   bypass = false,
 }) {
@@ -1003,6 +1012,7 @@ export async function buildVmDetail({
     role,
     accountSnap: snap,
     runtimeById,
+    supplierTag: supplierTagStore?.get?.('vm', id) || null,
   })
   const acc = findAccount(accountQuota, summary, snap)
   const billing = await (async () => {
@@ -2136,9 +2146,13 @@ function enrichVm(v, accountQuota, active, extras = {}) {
   )
   const fablePool = fablePoolFields(acc, runtime, extras.pool || {}, extras.routingConfig || {}, v)
   const isCodex = isCodexVm(v)
-  // Rust kin-scheduler's own node_cooldown (e.g. content-filter refusals) never reaches
-  // `runtime`, yet it keeps the slot out of dispatch: read it as a cooldown here too.
-  const nodePenalty = isCodex ? null : extras.nodePenalties?.get(String(v.id)) || null
+  // Rust kin-scheduler's own node_cooldown (e.g. content-filter refusals or Codex 503/429)
+  // never reaches `runtime`, yet keeps the slot out of dispatch: read it as a cooldown here too.
+  const rawNodePenalty = extras.nodePenalties?.get(String(v.id)) || null
+  const nodePenalty =
+    rawNodePenalty && (!rawNodePenalty.node_type || rawNodePenalty.node_type === (isCodex ? 'codex_vm' : 'claude_vm'))
+      ? rawNodePenalty
+      : null
   const scheduleLevel = isCodex
     ? codexScheduleLevel(v)
     : resolveCredentialScheduleLevel({ manualLevel: v.schedule_level_manual, unified: acc?.unified || {} })
@@ -2329,6 +2343,7 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     node_platform: v.node_id ? nodePlatform(v.node_id) : null,
     owner_user_id: v.owner_user_id || null,
     origin: v.origin || null,
+    ...attachSupplierFields({}, extras.supplierTag ?? v.supplier ?? null),
     ...(canRevealClusterNodes(extras.role || 'admin') && v.node_id
       ? { node_name: nodeNameOf(extras.clusterNodes, v.node_id) }
       : {}),
@@ -2502,7 +2517,9 @@ function enrichVm(v, accountQuota, active, extras = {}) {
     seat_sessions: isCodex ? null : Array.isArray(seatRow?.sessions) ? seatRow.sessions : [],
     queue_depth: isCodex ? null : Number(seatRow?.queue_depth) || 0,
     conc_waiting: isCodex ? null : Number(seatRow?.conc_waiting) || 0,
-    inflight: isCodex ? openAIRuntimeSignals(v.id).inFlight : Number(seatRow?.inflight ?? acc?.inflight ?? 0),
+    inflight: isCodex
+      ? Math.max(getCodexKernelInFlight(v.id), openAIRuntimeSignals(v.id).inFlight)
+      : Number(seatRow?.inflight ?? acc?.inflight ?? 0),
     requests: acc?.requests ?? v.stats?.requests ?? 0,
     tokens_in: acc?.tokens_in ?? 0,
     tokens_out: acc?.tokens_out ?? 0,

@@ -31,7 +31,11 @@ import {
   CODEX_DEFAULT_PARK_MS,
 } from './codex-usage.mjs'
 import { disjointOpenaiUsage, mergeUsage, preferUsage } from './openai-usage.mjs'
-import { streamCodexKernel } from '../transport/codex-kernel-client.mjs'
+import {
+  acquireCodexKernelInFlight,
+  invalidateCodexKernelHealthCache,
+  streamCodexKernel,
+} from '../transport/codex-kernel-client.mjs'
 import { ensureRedaction, maskJson, restoreJsonValue } from '../redaction/runtime.mjs'
 import {
   codexKernelRequestOptions,
@@ -580,6 +584,7 @@ export async function handleCodexProtocol({
   routing = {},
   projectRoot,
   ops = {},
+  stickyRouter = null,
   body = null,
   captureOutbound = false,
   requestStartedAt = Date.now(),
@@ -835,6 +840,20 @@ export async function handleCodexProtocol({
   })
   if (!logBag.session_id) logBag.session_id = sessionIdForLog(callerSession)
   const firstUserIdentity = firstUserIdentityFromCodex(converted.body)
+  const stickyBody = body || converted.body || inbound || {}
+  const stickyKeys =
+    typeof stickyRouter?.collectPoolKeys === 'function'
+      ? stickyRouter.collectPoolKeys(req, stickyBody, { platform: 'openai' }) || []
+      : []
+  if (stickyKeys.length > 0 && typeof stickyRouter?.prewarmKeys === 'function') {
+    await stickyRouter.prewarmKeys(stickyKeys)
+  }
+  const stickyKey =
+    (typeof stickyRouter?.extractPoolKey === 'function'
+      ? stickyRouter.extractPoolKey(req, stickyBody, { platform: 'openai' })
+      : null) ||
+    stickyKeys[0] ||
+    null
   const hop = ops.streamCodexKernel || streamCodexKernel
   const writeCfg = ops.writeCodexKernelConfig || writeCodexKernelConfig
   const ensure = ops.ensureCodexKernel || ensureCodexKernel
@@ -900,8 +919,10 @@ export async function handleCodexProtocol({
 
   let activeLeaseId = null
   let activeVmId = null
+  let activeStoodIn = false
   let activeCommitted = false
   let commitPromise = null
+  let releaseLocalInFlight = null
   let last = null
   let hops = 0
   let attempts = 0
@@ -909,7 +930,14 @@ export async function handleCodexProtocol({
   let counted = false
   let compatibleTools = null
 
+  const releaseLocalInFlightNow = () => {
+    const fn = releaseLocalInFlight
+    releaseLocalInFlight = null
+    fn?.()
+  }
+
   const releaseActiveLeaseNow = async (payload) => {
+    releaseLocalInFlightNow()
     const lid = activeLeaseId
     activeLeaseId = null
     if (!lid) return
@@ -943,9 +971,11 @@ export async function handleCodexProtocol({
 
     activeLeaseId = acquired.lease_id
     activeVmId = String(acquired.selected_node?.node_id || '')
+    activeStoodIn = acquired.stood_in === true
     if (acquired.resolved_pool_id) logBag.resolved_pool_id = acquired.resolved_pool_id
 
     const switchCodexNode = async (failureReport) => {
+      releaseLocalInFlightNow()
       excludedNodeKeys.add(formatNodeKey('codex_vm', activeVmId))
       switches += 1
       if (switches > failoverBudget.maxSwitches || attempts >= failoverBudget.maxAttempts || preCheck.pin) {
@@ -976,6 +1006,7 @@ export async function handleCodexProtocol({
         )
         activeLeaseId = switched.lease_id
         activeVmId = String(switched.selected_node?.node_id || '')
+        activeStoodIn = switched.stood_in === true
         activeCommitted = false
         commitPromise = null
         if (switched.resolved_pool_id) logBag.resolved_pool_id = switched.resolved_pool_id
@@ -994,6 +1025,7 @@ export async function handleCodexProtocol({
     }
 
     for (;;) {
+      releaseLocalInFlightNow()
       const vm = getVm(projectRoot, activeVmId)
       if (!vm || !isCodexVm(vm)) {
         const sw = await switchCodexNode({
@@ -1020,13 +1052,14 @@ export async function handleCodexProtocol({
         stats.by_route[protocol] = (stats.by_route[protocol] || 0) + 1
       }
 
+      releaseLocalInFlight = acquireCodexKernelInFlight(vm.id)
       const localExit = isLocalEgressProxy(vm.proxy)
       const written = writeCfg(projectRoot, vm, {
         proxyUrl: localExit && !vmNodeId(vm) ? '' : hostProxyUrlForVm(vm),
         proxyRequired: true,
         routing,
       })
-      const ready = await ensure(execFor(projectRoot, vm))
+      const ready = await ensure(execFor(projectRoot, vm), { requestLease: releaseLocalInFlight })
       if (!ready?.ok) {
         last = {
           ok: false,
@@ -1072,21 +1105,52 @@ export async function handleCodexProtocol({
       let streamedImageUsage = null
       let conversionError = null
       const attemptStartedAt = Date.now()
+      const stickyBound =
+        stickyKey && typeof stickyRouter?.resolve === 'function' ? stickyRouter.resolve(stickyKey) : null
+      const borrowedSlot = activeStoodIn && Boolean(stickyBound?.vmId && stickyBound.vmId !== vm.id)
       const sessionOptions = {
-        boundSessionId: '',
-        boundVmId: '',
+        boundSessionId: borrowedSlot ? '' : stickyBound?.sessionId || '',
+        boundVmId: borrowedSlot ? '' : stickyBound?.vmId || '',
         vmId: vm.id,
         accountId: vm.id,
         firstUserIdentity,
         clientIp: clientIp(req),
         userAgent: req.headers?.['user-agent'] || '',
-        epoch: `${attemptStartedAt}:${vm.id}:${hops}`,
+        epoch:
+          borrowedSlot && stickyBound?.sessionId
+            ? JSON.stringify([
+                'codex-borrow',
+                stickyKey,
+                stickyBound.vmId,
+                stickyBound.sessionId,
+                stickyBound.generation || 0,
+                vm.id,
+              ])
+            : `${attemptStartedAt}:${vm.id}:${hops}`,
       }
       const outboundSessionId =
         sessionMode === 'passthrough'
           ? inboundSession.session_id ||
             resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: 'passthrough', officialClient: true })
           : resolveOutboundSessionId(callerSession, { ...sessionOptions, mode: sessionMode })
+      // Outbound session_id ledger only (Rust kin-scheduler owns inbound routing & SessionGate).
+      // Stand-in hops never overwrite the pinned home's outbound session.
+      if (outboundSessionId && stickyKeys.length > 0 && !activeStoodIn && typeof stickyRouter?.bind === 'function') {
+        const replaceSession = Boolean(stickyBound?.vmId && stickyBound.vmId !== vm.id)
+        for (const key of stickyKeys) {
+          const prev = stickyRouter.resolve?.(key) || null
+          stickyRouter.bind(
+            key,
+            { accountId: vm.id, vmId: vm.id, sessionId: outboundSessionId },
+            {
+              countHit: false,
+              ...(prev ? { ifGeneration: prev.generation || 0 } : {}),
+              replaceSession,
+              allowMove: true,
+            },
+          )
+        }
+      }
       const session = {
         session_id: outboundSessionId,
         previous_response_id: inboundSession.previous_response_id,
@@ -1104,8 +1168,8 @@ export async function handleCodexProtocol({
       let hopEmitted = false
       let clientFirstWriteMs = null
       const hopExec = ready?.health
-        ? { ...execFor(projectRoot, vm), workerStatus: ready.health }
-        : execFor(projectRoot, vm)
+        ? { ...execFor(projectRoot, vm), workerStatus: ready.health, _codexInFlightTracked: true }
+        : { ...execFor(projectRoot, vm), _codexInFlightTracked: true }
       const wsReplay =
         req?._responsesWsReplay && typeof req._responsesWsReplay === 'object' ? req._responsesWsReplay : undefined
       const recordTimingAttempt = (attemptResult) => {
@@ -1280,6 +1344,9 @@ export async function handleCodexProtocol({
         result.terminalState = 'incomplete'
         result.body = { error: conversionError }
       }
+      if (result?.transportError === true || Number(result?.status) === 0) {
+        invalidateCodexKernelHealthCache(vm.id)
+      }
       ingestCodexHop(projectRoot, vm.id, result, Date.now(), normalizeCodexRouting(routing.codex).quota)
       if (result?.hopRequestId) {
         logBag.hop_meta = { ...logBag.hop_meta, hop_request_id: result.hopRequestId }
@@ -1449,6 +1516,7 @@ export async function handleCodexProtocol({
       break
     }
   } finally {
+    releaseLocalInFlightNow()
     if (activeLeaseId) {
       await releaseActiveLeaseNow({
         outcome: gone.signal.aborted ? 'aborted' : activeCommitted ? 'ok' : 'error',
