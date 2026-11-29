@@ -4,8 +4,9 @@
 
 - 合并最新正式版上游 `v1.4.286`（`dfd9cf47`），涵盖 Gemini `0.5.7` 五模式透传、403 账号切换、面板快照容错、Claude 额度准入、64 MiB 调度器 bootstrap，以及 KVM HOME/重建与 fleet reconcile 更新。`v1.4.287` 本次检查时尚未正式发布。
 - 此前提交的 9 个 PR 均已被上游接收；Gemini scheduler/converter、Node scheduler-runtime 和额度 helper 采用上游原样实现。已由上游收录的重复工具/额度测试去重，保留 fork 独有的正常日志诊断和 usage-link 协商覆盖，以及 fork 发布配置。
-- 三位子代理独立 review，发现 3 项已复现的上游 P2：Responses 原生工具 namespace 约束可被同名工具绕过；Chat 原生旧式 function_call 响应被误报空输出；fleet reconcile 指定版本与缓存不一致时可能误报已更新。尚未修复，见 `docs/reviews/upstream-1.4.286.md`。
-- 验证：Gemini/定制诊断 210 项与核心集 224 项通过；其他上游相关测试 306 通过、1 失败、11 取消、2 跳过，失败与取消在干净上游完全复现。Rust 133 项、前端 1337 项、安装脚本 9 项通过，前端构建通过。没有生产验收，本轮不打标签或发布。
+- 修复三位子代理审查发现的上游问题：Responses 按完整 namespace/name 校验工具声明及选择约束；Chat 原生透传支持旧式 function_call 的参数聚合与原格式返回；fleet reconcile 缓存标签与指定目标不一致时阻止执行，并报告真实缓存版本。
+- 两位独立子代理复审修复，未发现新阻塞问题。修复专项 254 项、核心集 224 项通过；新增核心回归在修复前确认失败。详见 `docs/reviews/upstream-1.4.286.md`。
+- 验证：Gemini/定制诊断 210 项与核心集 224 项通过；其他上游相关测试 306 通过、1 失败、11 取消、2 跳过，失败与取消在干净上游完全复现。Rust 133 项、前端 1337 项、安装脚本 9 项通过，前端构建通过。没有生产验收，发布产物由 release 工作流单独验证。
 
 ## 1.4.286 — 2026-11-29 · 普通 KVM 槽的用户与 HOME 固定回 `kincli`，不再被记录的随机用户名带偏
 

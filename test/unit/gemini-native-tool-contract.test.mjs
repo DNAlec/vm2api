@@ -48,7 +48,10 @@ function fixture({
     directClient: native
       ? {
           resolveTarget: async () => ({
-            protocolCapabilities: { internal_wire_protocols: ['raw', 'anthropic', 'gemini'], provider_result_v2: true },
+            protocolCapabilities: {
+              internal_wire_protocols: ['raw', 'anthropic', 'gemini', 'openai-responses', 'openai-chat'],
+              provider_result_v2: true,
+            },
           }),
           openDirectStream: async (_target, opts) => {
             directCalls.push(opts)
@@ -901,3 +904,161 @@ test('unknown upstream reasons stay diagnostic; a committed error stays an SSE e
   assert.equal(events[0].reason, 'UNRECOGNIZED_REASON')
   assert.equal(f.calls, 1, 'no retry after protocol data is committed')
 })
+
+const responsesEvent = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+for (const stream of [false, true]) {
+  test(`native Responses enforces complete namespace identity (stream=${stream})`, async () => {
+    for (const kind of ['function', 'custom']) {
+      const tool = (name) => ({
+        type: kind,
+        name,
+        ...(kind === 'function' ? { parameters: { type: 'object' } } : { format: { type: 'text' } }),
+      })
+      const tools = ['safe', 'unsafe'].map((name) => ({ type: 'namespace', name, tools: [tool('run')] }))
+      // Flat dotted names must not alias a namespace; legacy "functions" denotes the global namespace.
+      tools.push(tool('safe.run'), tool('global'))
+      for (const allowedList of [false, true]) {
+        const choice = { type: kind, namespace: 'safe', name: 'run' }
+        for (const [name, namespace, valid] of [
+          ['run', 'safe', true],
+          ['run', 'unsafe', false],
+          ['run', undefined, false],
+          ['safe.run', undefined, false],
+        ]) {
+          const item = {
+            type: kind === 'function' ? 'function_call' : 'custom_tool_call',
+            id: 'fc_1',
+            call_id: 'call_1',
+            name,
+            ...(namespace ? { namespace } : {}),
+            ...(kind === 'function' ? { arguments: '{}' } : { input: 'echo test' }),
+          }
+          const releases = []
+          const frames = [
+            responsesEvent('response.output_item.added', { item, output_index: 0 }),
+            responsesEvent('response.completed', {
+              response: {
+                id: 'resp_1',
+                status: 'completed',
+                output: [item],
+                usage: { input_tokens: 10, output_tokens: 5 },
+              },
+            }),
+          ]
+          const f = fixture({
+            native: true,
+            frames,
+            runtime: createMockSchedulerRuntime({ onRelease: ({ payload }) => releases.push(payload) }),
+          })
+          const res = await f.call({
+            model,
+            input: 'check',
+            stream,
+            tools,
+            tool_choice: allowedList ? { type: 'allowed_tools', mode: 'required', tools: [choice] } : choice,
+          })
+          assert.equal(f.directCalls[0].wireProtocol, 'openai-responses')
+          assert.equal(res.status, valid ? 200 : 502, res.text)
+          if (valid) {
+            if (stream) assert.equal(res.text, frames.join(''))
+            else assert.deepEqual(JSON.parse(res.text).output, [item])
+          } else {
+            assert.match(res.text, /upstream_empty_stream/)
+            assert.doesNotMatch(res.text, /response.completed|"call_id":"call_1"/)
+            assert.equal(releases[0].error_class, 'request_protocol')
+            assert.equal(releases[0].http_status, 200)
+          }
+        }
+      }
+      for (const namespace of [undefined, 'functions']) {
+        const item = {
+          type: kind === 'function' ? 'function_call' : 'custom_tool_call',
+          name: 'global',
+          ...(namespace ? { namespace } : {}),
+          id: 'fc_global',
+          call_id: 'call_global',
+          arguments: '{}',
+          input: 'text',
+        }
+        const f = fixture({
+          native: true,
+          frames: [
+            responsesEvent('response.completed', {
+              response: { id: 'resp_global', status: 'completed', output: [item] },
+            }),
+          ],
+        })
+        const res = await f.call({
+          model,
+          input: 'check',
+          stream,
+          tools,
+          tool_choice: { type: kind, namespace: 'functions', name: 'global' },
+        })
+        assert.equal(res.status, 200, res.text)
+      }
+    }
+  })
+
+  test(`native Chat preserves legacy function_call and validates names (stream=${stream})`, async () => {
+    const body = {
+      model,
+      stream,
+      messages: [{ role: 'user', content: 'check' }],
+      functions: [
+        { name: 'lookup', parameters: { type: 'object' } },
+        { name: 'other', parameters: { type: 'object' } },
+      ],
+      function_call: { name: 'lookup' },
+    }
+    const frames = [
+      frame({
+        id: 'chat_1',
+        choices: [{ index: 0, delta: { function_call: { name: 'lookup', arguments: '{"q":' } }, finish_reason: null }],
+      }),
+      frame({
+        id: 'chat_1',
+        choices: [{ index: 0, delta: { function_call: { arguments: '"test"}' } }, finish_reason: null }],
+      }),
+      frame({
+        id: 'chat_1',
+        choices: [{ index: 0, delta: {}, finish_reason: 'function_call' }],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      }),
+      'data: [DONE]\n\n',
+    ]
+    const f = fixture({ native: true, frames })
+    const res = await f.call(body, { path: '/v1/chat/completions' })
+    assert.equal(f.directCalls[0].wireProtocol, 'openai-chat')
+    assert.equal(res.status, 200, res.text)
+    assert.equal(f.logs[0].usage.output_tokens, 5)
+    if (stream) assert.equal(res.text, frames.join(''))
+    else {
+      const result = JSON.parse(res.text)
+      assert.deepEqual(result.choices[0].message, {
+        role: 'assistant',
+        content: null,
+        function_call: { name: 'lookup', arguments: '{"q":"test"}' },
+      })
+      assert.equal(result.choices[0].finish_reason, 'function_call')
+    }
+    for (const [name, choice] of [
+      ['missing', 'auto'],
+      ['other', { name: 'lookup' }],
+      ['lookup', 'none'],
+    ]) {
+      const releases = []
+      const invalid = fixture({
+        native: true,
+        frames: [
+          frame({ choices: [{ delta: { function_call: { name, arguments: '{}' } }, finish_reason: 'function_call' }] }),
+        ],
+        runtime: createMockSchedulerRuntime({ onRelease: ({ payload }) => releases.push(payload) }),
+      })
+      const rejected = await invalid.call({ ...body, function_call: choice }, { path: '/v1/chat/completions' })
+      assert.equal(rejected.status, 502, rejected.text)
+      assert.equal(releases[0].error_class, 'request_protocol')
+      assert.doesNotMatch(rejected.text, /"function_call"/)
+    }
+  })
+}

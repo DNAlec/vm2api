@@ -821,6 +821,11 @@ function parseRawSseFrameMeta(frame) {
   return { eventName, dataText: dataLines.join('\n').trim() }
 }
 
+// Keep namespace and name separate: a dotted name is not a namespace alias.
+function responsesToolIdentity(name, namespace) {
+  return JSON.stringify([namespace && namespace !== 'functions' ? namespace : '', name])
+}
+
 // Native wire names are already final. Validate only this turn's declarations;
 // history and normalized IR aliases must not authorize additional native calls.
 function nativeToolContract(body, protocol) {
@@ -917,8 +922,7 @@ function nativeToolContract(body, protocol) {
                 : tool.name) || '',
             ).trim()
       if (!rawName) return
-      declared.add(rawName)
-      if (ns && ns !== 'functions') declared.add(`${ns}.${rawName}`)
+      declared.add(responsesToolIdentity(rawName, ns))
     }
     for (const tool of tools) addResponsesTool(tool)
     const tc = body?.tool_choice
@@ -946,8 +950,7 @@ function nativeToolContract(body, protocol) {
                 : ''
             const nm = item?.name || item?.function?.name || item?.custom?.name || ''
             if (nm) {
-              allowed.add(nm)
-              if (ns) allowed.add(`${ns}.${nm}`)
+              allowed.add(responsesToolIdentity(nm, ns))
             }
           }
         }
@@ -967,8 +970,7 @@ function nativeToolContract(body, protocol) {
       const ns = typeof tc.namespace === 'string' && tc.namespace && tc.namespace !== 'functions' ? tc.namespace : ''
       const nm = tc.name || tc.function?.name || tc.custom?.name || ''
       if (nm) {
-        const allowed = new Set([nm])
-        if (ns) allowed.add(`${ns}.${nm}`)
+        const allowed = new Set([responsesToolIdentity(nm, ns)])
         return { declared, allowed, disabled: false, required: declared.size > 0 }
       }
       if (tc.type === 'none' || tc.type === 'required') {
@@ -1113,6 +1115,7 @@ async function consumePassthroughStreamResponse(
   let chatId = `chatcmpl_${crypto.randomBytes(10).toString('hex')}`
   let chatCreated = null
   const chatToolCallsByIdx = new Map()
+  let chatLegacyFunction = null
 
   const toolFailure = (code, message, reason = null) => {
     const err = fail(502, code, message)
@@ -1432,7 +1435,13 @@ async function consumePassthroughStreamResponse(
         } else {
           return false
         }
-        if (toolName) validateToolCall(toolName)
+        if (toolName) {
+          validateToolCall(
+            type === 'function_call' || type === 'custom_tool_call'
+              ? responsesToolIdentity(toolName, item.namespace)
+              : toolName,
+          )
+        }
         const dedupeKey =
           (typeof item.call_id === 'string' && item.call_id) ||
           (typeof item.id === 'string' && item.id) ||
@@ -1457,6 +1466,7 @@ async function consumePassthroughStreamResponse(
             id: typeof item.call_id === 'string' ? item.call_id : typeof item.id === 'string' ? item.id : '',
             signedId: typeof item.call_id === 'string' ? item.call_id : typeof item.id === 'string' ? item.id : '',
             name: toolName,
+            ...(item.namespace ? { namespace: item.namespace } : {}),
             args: parsedArgs,
           })
         }
@@ -1681,6 +1691,48 @@ async function consumePassthroughStreamResponse(
           collectedText += delta.content
           if (delta.content.trim()) {
             sawVisibleText = true
+            chunkSubstantive = true
+            timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
+          }
+        }
+        if (delta.function_call && typeof delta.function_call === 'object') {
+          const fn = delta.function_call
+          if (typeof fn.name === 'string' && fn.name) {
+            validateToolCall(fn.name)
+            if (chatLegacyFunction && chatLegacyFunction.name !== fn.name) {
+              throw toolFailure(
+                'gemini_inference_invalid_output',
+                'Upstream changed the legacy function name.',
+                'disallowed_tool_call',
+              )
+            }
+            if (!chatLegacyFunction) {
+              chatLegacyFunction = {
+                kind: 'tool_call',
+                id: '',
+                signedId: '',
+                name: fn.name,
+                args: {},
+                _partialJson: '',
+              }
+              toolCalls.push(chatLegacyFunction)
+            }
+          }
+          if (typeof fn.arguments === 'string' && fn.arguments) {
+            if (!chatLegacyFunction) {
+              throw toolFailure(
+                'gemini_inference_invalid_output',
+                'Upstream returned legacy function arguments before its name.',
+                'undeclared_tool_call',
+              )
+            }
+            chatLegacyFunction._partialJson += fn.arguments
+            try {
+              const args = JSON.parse(chatLegacyFunction._partialJson)
+              if (args && typeof args === 'object') chatLegacyFunction.args = args
+            } catch {}
+          }
+          if (chatLegacyFunction) {
             chunkSubstantive = true
             timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
           }
@@ -2074,8 +2126,16 @@ async function consumePassthroughStreamResponse(
         })
       const message = {
         role: 'assistant',
-        content: collectedText || (sortedChatTools.length ? null : ''),
+        content: collectedText || (sortedChatTools.length || chatLegacyFunction ? null : ''),
         ...(collectedThinking ? { reasoning_content: collectedThinking } : {}),
+        ...(chatLegacyFunction
+          ? {
+              function_call: {
+                name: chatLegacyFunction.name,
+                arguments: chatLegacyFunction._partialJson || JSON.stringify(chatLegacyFunction.args),
+              },
+            }
+          : {}),
         ...(sortedChatTools.length
           ? {
               tool_calls: sortedChatTools.map((tc, i) => ({
@@ -2100,7 +2160,8 @@ async function consumePassthroughStreamResponse(
           {
             index: 0,
             message,
-            finish_reason: finishReason || (sortedChatTools.length ? 'tool_calls' : 'stop'),
+            finish_reason:
+              finishReason || (chatLegacyFunction ? 'function_call' : sortedChatTools.length ? 'tool_calls' : 'stop'),
           },
         ],
         usage: {
