@@ -246,3 +246,31 @@ test('scheduler diagnostic counts are bounded and contain only safe identifiers 
   assert.ok(Buffer.byteLength(JSON.stringify(bounded)) <= 1024)
   assert.ok(Object.keys(bounded.scheduler_exclusions || {}).length <= 8)
 })
+
+test('parsed parameter schema rejection stops retries without penalizing the account', async () => {
+  const released = []
+  const rt = createMockSchedulerRuntime()
+  const runtime = {
+    ...rt,
+    async releaseLease(id, payload) {
+      released.push(payload)
+      return rt.releaseLease(id, payload)
+    },
+  }
+  const app = fixture({
+    runtime,
+    frames: [
+      frame({
+        error: {
+          code: 'gemini_inference_failed',
+          message:
+            'invalid parameter schema: draft2020-12 metaschema validation failed at /required: items at 1 and 3 are equal',
+        },
+      }),
+    ],
+  })
+  const res = await app.call(requestBody())
+  assert.equal(res.status, 400)
+  assert.equal(app.calls, 1)
+  assert.equal(released.at(-1)?.error_class, 'request_protocol')
+})

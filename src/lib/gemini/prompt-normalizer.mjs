@@ -1023,8 +1023,12 @@ function orderedDistinctStringsLocal(items) {
 /** Parameter names CRAGGemini / agy may inject when materializing MCP tools (#1915). */
 const AGY_BRIDGE_INJECTED_PARAMS = new Set(['toolSummary'])
 
-function agyBridgeClientAlias(param) {
-  return `_client_${param}`
+function agyBridgeClientAlias(param, schema) {
+  const base = `_client_${param}`
+  const props = isPlainObj(schema?.properties) ? schema.properties : {}
+  let alias = base
+  for (let suffix = 2; Object.hasOwn(props, alias); suffix += 1) alias = `${base}_${suffix}`
+  return alias
 }
 
 /** Whether the caller's tool schema declares a bridge-colliding param at the root level only (#1915). */
@@ -1047,7 +1051,7 @@ export function avoidAgyBridgeParamCollisions(schema) {
   const renames = new Map()
   for (const key of Object.keys(props)) {
     if (AGY_BRIDGE_INJECTED_PARAMS.has(key)) {
-      const alias = agyBridgeClientAlias(key)
+      const alias = agyBridgeClientAlias(key, schema)
       if (!Object.hasOwn(props, alias)) {
         renames.set(key, alias)
         props[alias] = props[key]
@@ -1070,8 +1074,17 @@ export function forwardAgyBridgeToolArgs(args, schema) {
   let out = null
   for (const name of AGY_BRIDGE_INJECTED_PARAMS) {
     if (!clientDeclaredAgyBridgeParam(schema, name)) continue
-    const alias = agyBridgeClientAlias(name)
-    if (Object.hasOwn(args, name) && !Object.hasOwn(args, alias)) {
+    const alias = agyBridgeClientAlias(name, schema)
+    if (Object.hasOwn(args, name) && Object.hasOwn(args, alias)) {
+      // This undeclared extra field occupies the wire name chosen from the
+      // schema. Neither value can be discarded or unambiguously restored.
+      const error = new Error(`Tool arguments collide with bridge alias '${alias}'.`)
+      error.status = 400
+      error.code = 'gemini_invalid_request'
+      error.localError = true
+      throw error
+    }
+    if (Object.hasOwn(args, name)) {
       const o = out ?? { ...args }
       out = o
       o[alias] = args[name]
@@ -1093,11 +1106,11 @@ export function restoreAgyBridgeToolArgs(args, schema = null) {
     return out
   }
   for (const name of AGY_BRIDGE_INJECTED_PARAMS) {
-    const alias = agyBridgeClientAlias(name)
+    const alias = agyBridgeClientAlias(name, schema)
     const hasAlias = Object.hasOwn(args, alias)
     const hasOrig = Object.hasOwn(args, name)
     const clientDeclared = clientDeclaredAgyBridgeParam(schema, name)
-    if (hasAlias) {
+    if (hasAlias && clientDeclared) {
       const o = touch()
       o[name] = args[alias]
       delete o[alias]
@@ -1390,30 +1403,24 @@ function normalizeClientToolsForAntigravity(body, { mode, appliedRules, scopesTo
     const nextTools = out.tools.map((entry) => {
       if (!isPlainObj(entry)) return entry
       // Gemini functionDeclarations
-      if (Array.isArray(entry.functionDeclarations)) {
+      const declarationsKey = Array.isArray(entry.functionDeclarations)
+        ? 'functionDeclarations'
+        : 'function_declarations'
+      if (Array.isArray(entry[declarationsKey])) {
         let entryChanged = false
-        const nextDecls = entry.functionDeclarations.map((decl) => {
+        const nextDecls = entry[declarationsKey].map((decl) => {
           if (!isPlainObj(decl)) return decl
           let declChanged = false
           let nextDecl = decl
           const name = typeof decl.name === 'string' ? decl.name : ''
-          const rawSchema = isPlainObj(decl.parameters)
-            ? decl.parameters
-            : isPlainObj(decl.parametersJsonSchema)
-              ? decl.parametersJsonSchema
-              : null
+          const schemaKeys = ['parameters', 'parametersJsonSchema', 'parameters_json_schema']
+          const rawSchema = schemaKeys.map((key) => decl[key]).find(isPlainObj) || null
           if (name && rawSchema) toolSchemasByName.set(name, rawSchema)
-          if (isPlainObj(decl.parameters)) {
-            const safe = avoidAgyBridgeParamCollisions(decl.parameters)
-            if (safe !== decl.parameters) {
-              nextDecl = { ...nextDecl, parameters: safe }
-              declChanged = true
-            }
-          }
-          if (isPlainObj(decl.parametersJsonSchema)) {
-            const safe = avoidAgyBridgeParamCollisions(decl.parametersJsonSchema)
-            if (safe !== decl.parametersJsonSchema) {
-              nextDecl = { ...nextDecl, parametersJsonSchema: safe }
+          for (const key of schemaKeys) {
+            if (!isPlainObj(decl[key])) continue
+            const safe = avoidAgyBridgeParamCollisions(decl[key])
+            if (safe !== decl[key]) {
+              nextDecl = { ...nextDecl, [key]: safe }
               declChanged = true
             }
           }
@@ -1429,7 +1436,7 @@ function normalizeClientToolsForAntigravity(body, { mode, appliedRules, scopesTo
         })
         if (entryChanged) {
           toolsChanged = true
-          return { ...entry, functionDeclarations: nextDecls }
+          return { ...entry, [declarationsKey]: nextDecls }
         }
         return entry
       }
@@ -1528,13 +1535,16 @@ function rewriteSerializedToolArgs(rawArgs, schema) {
   if (!schema || !clientDeclaredAgyBridgeParam(schema, 'toolSummary')) return rawArgs
   if (isPlainObj(rawArgs)) return forwardAgyBridgeToolArgs(rawArgs, schema)
   if (typeof rawArgs === 'string' && rawArgs.trim()) {
+    let parsed
     try {
-      const parsed = JSON.parse(rawArgs)
-      if (isPlainObj(parsed)) {
-        const next = forwardAgyBridgeToolArgs(parsed, schema)
-        if (next !== parsed) return JSON.stringify(next)
-      }
-    } catch {}
+      parsed = JSON.parse(rawArgs)
+    } catch {
+      return rawArgs
+    }
+    if (isPlainObj(parsed)) {
+      const next = forwardAgyBridgeToolArgs(parsed, schema)
+      if (next !== parsed) return JSON.stringify(next)
+    }
   }
   return rawArgs
 }
@@ -2399,12 +2409,14 @@ export function canonicalizeInboundForAntigravity(
             turnChanged = true
             return { ...p, text: nextText }
           }
-        } else if (isPlainObj(p.functionCall) && typeof p.functionCall.name === 'string') {
-          const schema = toolSchemasByName.get(p.functionCall.name)
-          const nextArgs = rewriteSerializedToolArgs(p.functionCall.args, schema)
-          if (nextArgs !== p.functionCall.args) {
+        } else if (isPlainObj(p.functionCall) || isPlainObj(p.function_call)) {
+          const callKey = isPlainObj(p.functionCall) ? 'functionCall' : 'function_call'
+          const call = p[callKey]
+          const schema = toolSchemasByName.get(call.name)
+          const nextArgs = rewriteSerializedToolArgs(call.args, schema)
+          if (nextArgs !== call.args) {
             turnChanged = true
-            return { ...p, functionCall: { ...p.functionCall, args: nextArgs } }
+            return { ...p, [callKey]: { ...call, args: nextArgs } }
           }
         }
         return p

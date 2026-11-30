@@ -1325,7 +1325,7 @@ test('CRAGGemini end-to-end 4-protocol parity, early-stop cancel, and tool-conti
       '/v1beta/models/gemini-4-neon:generateContent',
       {
         contents: [{ role: 'user', parts: [{ text: 'Return Tokyo temp as JSON' }] }],
-        generationConfig: { temperature: 0.4, maxOutputTokens: 128, responseMimeType: 'application/json' },
+        generationConfig: { maxOutputTokens: 128, responseMimeType: 'application/json' },
       },
       (body) => body.candidates[0].content.parts[0].text,
     ],
@@ -5762,4 +5762,45 @@ test('(Hotfix) Anthropic/Gemini 5-mode passthrough 403 ToS failover + nested Gem
   )
   assert.notEqual(r2.statusCode, 409, 'nested cancelled 409 must not be mislabeled as 409 gemini_session_conflict')
   assert.equal(directCalls.length, 1, 'cancelled 409 must not trigger spurious session_retry')
+})
+
+test('native Gemini wire preserves validated generation controls and rejects invalid values', () => {
+  const controls = { maxOutputTokens: 1234, temperature: 0.25, topP: 0.8, topK: 20, stopSequences: ['STOP_SYNTH'] }
+  assert.deepEqual(
+    prepareDirectNativeTurnBody(
+      'gemini-4-neon',
+      {
+        contents: [{ role: 'user', parts: [{ text: 'synthetic' }] }],
+        generation_config: {
+          max_output_tokens: 1234,
+          temperature: 0.25,
+          top_p: 0.8,
+          top_k: 20,
+          stop_sequences: ['STOP_SYNTH'],
+        },
+      },
+      { preserveGenerationConfig: true },
+    ).generationConfig,
+    controls,
+  )
+  for (const key of ['generationConfig', 'generation_config']) {
+    const body = { contents: [{ role: 'user', parts: [{ text: 'synthetic' }] }], [key]: controls }
+    const native = prepareDirectNativeTurnBody('gemini-4-neon', body, { preserveGenerationConfig: true })
+    assert.deepEqual(native.generationConfig, controls)
+    assert.deepEqual(body[key], controls)
+    for (const invalid of [
+      { temperature: -1 },
+      { temperature: '0.5' },
+      { topP: 2 },
+      { maxOutputTokens: 0 },
+      { maxOutputTokens: 1.5 },
+      { stopSequences: [42] },
+    ]) {
+      assert.throws(
+        () =>
+          prepareDirectNativeTurnBody('gemini-4-neon', { ...body, [key]: invalid }, { preserveGenerationConfig: true }),
+        { code: 'gemini_invalid_request' },
+      )
+    }
+  }
 })
