@@ -2578,9 +2578,8 @@ test('Gemini panel test-chat runs through full public single-call entry, obeys A
   assert.equal(directCalls[0].sessionEphemeral, true)
   const sentText = directCalls[0].body.contents[0].parts[0].text
   assert.doesNotMatch(sentText, /\x1b\[/)
-  // The fork's explicit-scope cleanup preserves ordinary user text, including
-  // literal USER_REQUEST tags; transport control characters are still removed.
-  assert.equal(sentText, '<USER_REQUEST>hello</USER_REQUEST>')
+  assert.doesNotMatch(sentText, /<USER_REQUEST>/)
+  assert.match(sentText, /<caller_request>hello<\/caller_request>/)
   assert.equal(Object.hasOwn(directCalls[0].body, 'system_prompt_mode'), false)
   // Target slot remains unschedulable (testing must not mutate schedulable)
   assert.equal(slotPrefs.resolved('gemini-off')?.schedulable, false)

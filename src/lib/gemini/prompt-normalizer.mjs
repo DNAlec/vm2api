@@ -1360,7 +1360,15 @@ function decodeInlineTextDataUri(rawUrl, fallbackMime = '') {
 
 function cleanTurnUserString(
   text,
-  { isFirstUserNoSystem, mode, preset = 'official_full', appliedRules, scopesTouched, escapeSlashes },
+  {
+    isFirstUserNoSystem,
+    mode,
+    hostTagMode = mode,
+    preset = 'official_full',
+    appliedRules,
+    scopesTouched,
+    escapeSlashes,
+  },
 ) {
   if (typeof text !== 'string' || !text) return text
   const hygened = stripIllegalControlChars(text)
@@ -1372,7 +1380,7 @@ function cleanTurnUserString(
     scopesTouched,
     escapeSlashes,
   })
-  if (mode !== 'off' && preset === 'official_full') {
+  if (hostTagMode !== 'off' && preset === 'official_full') {
     const deconflicted = deconflictHostReservedTags(norm, appliedRules)
     if (deconflicted !== norm) {
       scopesTouched.add('contents_envelope')
@@ -1602,6 +1610,7 @@ export function canonicalizeInboundForAntigravity(
       ? 'zero'
       : 'official_full'
   const mode = normalizePromptNormalizationMode(policy?.normalization)
+  const hostTagMode = normalizePromptNormalizationMode(policy?.hostTagNormalization ?? policy?.normalization)
   const globalPrompt =
     typeof policy?.globalPrompt === 'string' ? stripIllegalControlChars(policy.globalPrompt).trim() : ''
 
@@ -1860,7 +1869,14 @@ export function canonicalizeInboundForAntigravity(
       }
       if (typeof m.content === 'string') {
         const nextText = isUser
-          ? cleanTurnUserString(m.content, { isFirstUserNoSystem, mode, appliedRules, scopesTouched, escapeSlashes })
+          ? cleanTurnUserString(m.content, {
+              isFirstUserNoSystem,
+              mode,
+              hostTagMode,
+              appliedRules,
+              scopesTouched,
+              escapeSlashes,
+            })
           : stripIllegalControlChars(m.content)
         return nextText === m.content ? m : { ...m, content: nextText }
       }
@@ -1881,6 +1897,7 @@ export function canonicalizeInboundForAntigravity(
                   ? cleanTurnUserString(blk.source.data, {
                       isFirstUserNoSystem,
                       mode,
+                      hostTagMode,
                       appliedRules,
                       scopesTouched,
                       escapeSlashes,
@@ -1899,6 +1916,7 @@ export function canonicalizeInboundForAntigravity(
                       ? cleanTurnUserString(sub.text, {
                           isFirstUserNoSystem,
                           mode,
+                          hostTagMode,
                           appliedRules,
                           scopesTouched,
                           escapeSlashes,
@@ -1917,6 +1935,7 @@ export function canonicalizeInboundForAntigravity(
               ? cleanTurnUserString(blk.text, {
                   isFirstUserNoSystem,
                   mode,
+                  hostTagMode,
                   appliedRules,
                   scopesTouched,
                   escapeSlashes,
@@ -2055,7 +2074,14 @@ export function canonicalizeInboundForAntigravity(
       let nextMsg = m
       if (typeof m.content === 'string') {
         const nextText = isUser
-          ? cleanTurnUserString(m.content, { isFirstUserNoSystem, mode, appliedRules, scopesTouched, escapeSlashes })
+          ? cleanTurnUserString(m.content, {
+              isFirstUserNoSystem,
+              mode,
+              hostTagMode,
+              appliedRules,
+              scopesTouched,
+              escapeSlashes,
+            })
           : stripIllegalControlChars(m.content)
         if (nextText !== m.content) nextMsg = { ...nextMsg, content: nextText }
       } else if (Array.isArray(m.content)) {
@@ -2071,6 +2097,7 @@ export function canonicalizeInboundForAntigravity(
                   ? cleanTurnUserString(decoded, {
                       isFirstUserNoSystem,
                       mode,
+                      hostTagMode,
                       appliedRules,
                       scopesTouched,
                       escapeSlashes,
@@ -2084,6 +2111,7 @@ export function canonicalizeInboundForAntigravity(
               ? cleanTurnUserString(part.text, {
                   isFirstUserNoSystem,
                   mode,
+                  hostTagMode,
                   appliedRules,
                   scopesTouched,
                   escapeSlashes,
@@ -2164,6 +2192,7 @@ export function canonicalizeInboundForAntigravity(
       out.input = cleanTurnUserString(slicedInput, {
         isFirstUserNoSystem: !finalStaticSystemText,
         mode,
+        hostTagMode,
         appliedRules,
         scopesTouched,
         escapeSlashes,
@@ -2254,7 +2283,14 @@ export function canonicalizeInboundForAntigravity(
         let nextItem = it
         if (typeof it.content === 'string') {
           const nextText = isUser
-            ? cleanTurnUserString(it.content, { isFirstUserNoSystem, mode, appliedRules, scopesTouched, escapeSlashes })
+            ? cleanTurnUserString(it.content, {
+                isFirstUserNoSystem,
+                mode,
+                hostTagMode,
+                appliedRules,
+                scopesTouched,
+                escapeSlashes,
+              })
             : stripIllegalControlChars(it.content)
           if (nextText !== it.content) nextItem = { ...nextItem, content: nextText }
         } else if (Array.isArray(it.content)) {
@@ -2270,6 +2306,7 @@ export function canonicalizeInboundForAntigravity(
                     ? cleanTurnUserString(decoded, {
                         isFirstUserNoSystem,
                         mode,
+                        hostTagMode,
                         appliedRules,
                         scopesTouched,
                         escapeSlashes,
@@ -2283,6 +2320,7 @@ export function canonicalizeInboundForAntigravity(
                 ? cleanTurnUserString(part.text, {
                     isFirstUserNoSystem,
                     mode,
+                    hostTagMode,
                     appliedRules,
                     scopesTouched,
                     escapeSlashes,
@@ -2428,7 +2466,14 @@ export function canonicalizeInboundForAntigravity(
         if (!isPlainObj(p)) return p
         if (typeof p.text === 'string' && p.thought !== true) {
           const nextText = isUser
-            ? cleanTurnUserString(p.text, { isFirstUserNoSystem, mode, appliedRules, scopesTouched, escapeSlashes })
+            ? cleanTurnUserString(p.text, {
+                isFirstUserNoSystem,
+                mode,
+                hostTagMode,
+                appliedRules,
+                scopesTouched,
+                escapeSlashes,
+              })
             : stripIllegalControlChars(p.text)
           if (nextText !== p.text) {
             turnChanged = true

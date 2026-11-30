@@ -4723,7 +4723,12 @@ export function createGeminiScheduler({
                 canonicalized = canonicalizeInboundForAntigravity(inboundProtocol, rawInboundBody, {
                   // Structural V2 canonicalization precedes the configurable
                   // fork cleanup below. Apply identity/rules/global prompt once.
-                  policy: { ...promptPolicy, normalization: 'off', globalPrompt: '' },
+                  policy: {
+                    ...promptPolicy,
+                    normalization: 'off',
+                    hostTagNormalization: promptPolicy?.normalization || 'auto',
+                    globalPrompt: '',
+                  },
                   headers: inboundHeaders,
                   targetSupportsAcpAdmission: supportsAcpAdmission,
                   escapeSlashes: !supportsCleanAcpText,

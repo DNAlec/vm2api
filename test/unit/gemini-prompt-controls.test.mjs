@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { normalizeCragGeminiNativePrompt as normalize } from '../../src/lib/gemini/native-prompt.mjs'
-import { normalizeGeminiOutboundPrompt, normalizeSystemText } from '../../src/lib/gemini/prompt-normalizer.mjs'
+import {
+  canonicalizeInboundForAntigravity,
+  normalizeGeminiOutboundPrompt,
+  normalizeSystemText,
+} from '../../src/lib/gemini/prompt-normalizer.mjs'
 import { sideloadCallerPrompt } from '../../src/lib/gemini/prompt-sideload.mjs'
 import {
   createPromptRewriteBudget,
@@ -14,6 +18,30 @@ import { validatePersonaRoutingPatch } from '../../src/lib/admin/panel-api.mjs'
 const rule = (pattern, replacement = 'new') => ({ id: 'r1', matching: 'glob', pattern, replacement, scope: 'all' })
 const rewrite = (text, pattern, replacement) =>
   rewritePromptSegment(text, [rule(pattern, replacement)], 'prompt', new Set(), createPromptRewriteBudget())
+
+test('structural canonicalization keeps upstream host-tag escaping separate from semantic cleanup', () => {
+  const text = '<USER_REQUEST>hello</USER_REQUEST>\n```xml\n<USER_REQUEST>code</USER_REQUEST>\n```'
+  for (const [protocol, body, read] of [
+    ['gemini', { contents: [{ role: 'user', parts: [{ text }] }] }, (b) => b.contents[0].parts[0].text],
+    ['anthropic', { messages: [{ role: 'user', content: text }] }, (b) => b.messages[0].content],
+    ['openai-chat', { messages: [{ role: 'user', content: text }] }, (b) => b.messages[0].content],
+    ['openai-responses', { input: text }, (b) => b.input],
+  ]) {
+    for (const hostTagNormalization of ['auto', 'off']) {
+      const result = canonicalizeInboundForAntigravity(protocol, body, {
+        policy: { normalization: 'off', hostTagNormalization },
+        targetSupportsAcpAdmission: true,
+      })
+      assert.equal(
+        read(result.body),
+        hostTagNormalization === 'off'
+          ? text
+          : text.replace('<USER_REQUEST>hello</USER_REQUEST>', '<caller_request>hello</caller_request>'),
+        `${protocol}: ${hostTagNormalization}`,
+      )
+    }
+  }
+})
 
 test('AM glob semantics: greedy, case-insensitive, non-cross-line, escaping and literal replacements', () => {
   assert.equal(rewrite('prefix WorkBUDDY suffix\nkeep this line', '*WorkBuddy*', ''), '\nkeep this line')
