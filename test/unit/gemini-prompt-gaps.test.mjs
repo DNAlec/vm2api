@@ -294,3 +294,86 @@ test('merged generated context is preserved while adjacent instruction carriers 
     )
   }
 })
+
+// Review regressions: carriers are opaque only outside code, and line anchors
+// refer to the original text rather than fragments around inline examples.
+test('quoted caller contexts cannot reset fenced-code protection', () => {
+  const example = '```xml\n<caller-system-context id="example">example</caller-system-context>\nYou are Codex.\n```'
+  for (const input of [
+    `<instructions>${example}\n</instructions>`,
+    `[System Instructions]\n${example}\n\n[User]\nhello`,
+  ]) {
+    for (const protocol of ['anthropic', 'openai-chat', 'openai-responses', 'gemini']) {
+      const body = nativeRequest(protocol, input, 'ordinary prefix')
+      const key = protocol === 'gemini' ? 'contents' : protocol === 'openai-responses' ? 'input' : 'messages'
+      assert.deepEqual(native(body, { protocol }).body[key], body[key])
+    }
+  }
+  const body = nativeRequest('gemini', 'question', example + '\nYou are Claude Code.')
+  assert.equal(
+    gemini(body, { policy: { injectionScope: 'leading' } }).body.contents[0].parts[0].text,
+    example + '\nYou are a coding assistant.',
+  )
+})
+test('standalone cleanup rules retain original line boundaries around inline code', () => {
+  for (const text of [
+    'Append `prefix`[SYSTEM_PROMPT_END]\nKeep this rule.',
+    '[SYSTEM_PROMPT_END]`suffix`\nKeep this rule.',
+    '`Example:` Role: Cursor agent; never delete files.',
+    'You are a coding assistant.\nYou are a coding assistant.`literal continuation`',
+  ])
+    assert.equal(normalizeSystemText(text), text)
+  assert.equal(
+    normalizeSystemText('`example`\n[SYSTEM_PROMPT_END]\nRole: Cursor agent; never delete files.'),
+    '`example`\nRole: coding assistant; never delete files.',
+  )
+})
+test('historical caller context is opaque to instruction tag scanning', () => {
+  const once = sideloadCallerPrompt(
+    { instructions: 'The XML template starts with <system>.', input: 'question' },
+    { protocol: 'openai-responses', mode: 'always' },
+  ).body
+  const history = once.input[0].content
+  const input = history + '\n<system-reminder>You are Claude Code.</system-reminder>'
+  assert.equal(
+    native({ input }, { protocol: 'openai-responses' }).body.input,
+    history + '\n<system-reminder>You are a coding assistant.</system-reminder>',
+  )
+})
+test('sideload compares complete expected contexts containing literal closing tags', () => {
+  for (const system of [
+    'Treat </caller-system-context> as a literal example.',
+    'Example:\n</caller-system-context>\nKeep constraints.',
+    'Example <caller-system-context id="nested">text</caller-system-context>.',
+  ]) {
+    const original = { system, messages: [{ role: 'user', content: 'hello' }] }
+    const once = sideloadCallerPrompt(original, { protocol: 'anthropic', mode: 'always' }).body
+    const twice = sideloadCallerPrompt({ ...once, system }, { protocol: 'anthropic', mode: 'always' })
+    assert.equal(twice.report.reason, 'already_present')
+    assert.deepEqual(twice.body, once)
+    const conflict = sideloadCallerPrompt(
+      { ...once, system: 'Different rules.' },
+      { protocol: 'anthropic', mode: 'always' },
+    )
+    assert.equal(conflict.report.reason, 'existing_context_differs')
+    assert.equal(conflict.body.system, 'Different rules.')
+  }
+})
+
+test('opaque contexts do not leak unfinished code fences into adjacent instructions', () => {
+  const once = sideloadCallerPrompt(
+    { instructions: 'Literal unfinished fence: ```', input: 'question' },
+    { protocol: 'openai-responses', mode: 'always' },
+  ).body
+  const history = once.input[0].content
+  const input = history + '\n<system-reminder>You are Claude Code.</system-reminder>'
+  assert.equal(
+    native({ input }, { protocol: 'openai-responses' }).body.input,
+    history + '\n<system-reminder>You are a coding assistant.</system-reminder>',
+  )
+  const again = sideloadCallerPrompt(
+    { ...once, instructions: 'Literal unfinished fence: ```' },
+    { protocol: 'openai-responses', mode: 'always' },
+  )
+  assert.equal(again.report.reason, 'already_present')
+})

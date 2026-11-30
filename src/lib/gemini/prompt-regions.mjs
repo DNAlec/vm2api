@@ -1,19 +1,53 @@
 // Shared boundaries for native and converted requests. Ordinary user prose is
 // never inferred to be an instruction unless the operator enables leading mode.
-export function protectedPromptSpans(text, inline = true) {
+export function protectedPromptSpans(text, inline = true, { callerContext = false, expectedContext } = {}) {
   const spans = []
-  const re = inline ? /(`{3,}|~{3,}|`+)/g : /(`{3,}|~{3,})/g
+  // Scan code and caller contexts together: whichever opens first owns its
+  // entire contents. Tags in examples and fences inside a context are opaque.
+  const re = callerContext
+    ? /<caller-system-context id="[^"\n]*">|`{3,}|~{3,}|`+/g
+    : inline
+      ? /(`{3,}|~{3,}|`+)/g
+      : /(`{3,}|~{3,})/g
   for (let match; (match = re.exec(text)); ) {
     const delimiter = match[0]
     const start = match.index
+    if (delimiter.startsWith('<')) {
+      const closing = '</caller-system-context>'
+      const end = text.indexOf(closing, re.lastIndex)
+      const stop =
+        expectedContext && text.startsWith(expectedContext, start)
+          ? start + expectedContext.length
+          : end < 0
+            ? text.length
+            : end + closing.length
+      spans.push([start, stop, 'context'])
+      re.lastIndex = stop
+      continue
+    }
+    if (!inline && delimiter.length < 3) continue
     const end = text.indexOf(delimiter, re.lastIndex)
     // An unfinished fence protects the remainder too. Inline code cannot span lines.
     if (delimiter.length < 3 && (end < 0 || text.slice(re.lastIndex, end).includes('\n'))) continue
     const stop = end < 0 ? text.length : end + delimiter.length
-    spans.push([start, stop])
+    spans.push([start, stop, 'code'])
     re.lastIndex = stop
   }
   return spans
+}
+
+// Match on the complete source so ^/$ keep their real line boundaries, then
+// reject matches overlapping code. The region index lets stateful rewrites
+// reset across protected spans without losing those boundaries.
+export function replacePromptProse(text, pattern, replacement) {
+  const spans = protectedPromptSpans(text)
+  let region = 0
+  return text.replace(pattern, (...args) => {
+    const offset = args[args.length - 2]
+    while (region < spans.length && spans[region][1] <= offset) region++
+    if (region < spans.length && spans[region][0] < offset + args[0].length) return args[0]
+    return replacement(args.slice(0, -2), region)
+  })
 }
 
 export function mapPromptProse(text, transform, inline = true) {
@@ -27,7 +61,7 @@ export function mapPromptProse(text, transform, inline = true) {
 }
 
 export function mapInstructionRegions(text, transform) {
-  const spans = protectedPromptSpans(text)
+  const spans = protectedPromptSpans(text, true, { callerContext: true })
   const tags = /<(\/?)([a-z][a-z0-9_-]*(?:\s+instructions)?)(\s[^>]*|)>/gi
   const stack = []
   const regions = []

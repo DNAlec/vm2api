@@ -105,17 +105,22 @@ export function sideloadCallerPrompt(body, { protocol, mode = 'off', enabled = t
     .filter((part) => isPromptTextPart(part, protocol === 'gemini'))
     .map((part) => part.text.replaceAll('\r\n', '\n'))
     .join('\n\n')
-  const spans = protectedPromptSpans(existing)
-  let spanIndex = 0
-  const carriers = [
-    ...existing.matchAll(/<caller-system-context id="[^"\n]*">[\s\S]*?<\/caller-system-context>/g),
-  ].filter((match) => {
-    while (spanIndex < spans.length && spans[spanIndex][1] <= match.index) spanIndex++
-    return spanIndex >= spans.length || spans[spanIndex][0] > match.index
-  })
-  const duplicate = carriers.some((match) => match[0] === context)
-  if (existing.split(PREFIX).length - 1 !== carriers.length || carriers.some((match) => match[0] !== context))
-    return skip('existing_context_differs')
+  // Match the whole expected context before looking for a closing tag: its
+  // plain-text body can itself contain delimiter examples or nested carriers.
+  const carriers = protectedPromptSpans(existing, true, { callerContext: true, expectedContext: context }).filter(
+    ([, , kind]) => kind === 'context',
+  )
+  let remaining = ''
+  let last = 0
+  for (const [start, end] of carriers) {
+    if (existing.slice(start, end) !== context) return skip('existing_context_differs')
+    remaining += existing.slice(last, start)
+    last = end
+  }
+  remaining += existing.slice(last)
+  // Quoted or malformed carriers are not evidence that a system was moved.
+  if (remaining.includes(PREFIX)) return skip('existing_context_differs')
+  const duplicate = carriers.length > 0
   const textPart =
     protocol === 'gemini'
       ? { text: context }

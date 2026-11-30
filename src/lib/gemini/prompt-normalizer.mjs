@@ -11,7 +11,14 @@
  * - Copy-on-write: never mutates caller request objects or arrays in place.
  */
 
-import { mapInstructionRegions, mapPromptProse, leadingPromptParts, isPromptTextPart } from './prompt-regions.mjs'
+import {
+  mapInstructionRegions,
+  mapPromptProse,
+  leadingPromptParts,
+  isPromptTextPart,
+  replacePromptProse,
+  protectedPromptSpans,
+} from './prompt-regions.mjs'
 import { sideloadCallerPrompt } from './prompt-sideload.mjs'
 import { createPromptRewriteBudget, rewritePromptSegment } from './prompt-rewrite-rules.mjs'
 
@@ -516,19 +523,20 @@ function rewriteProtectedText(text, { rewriteRules, rewriteScope = 'prompt', app
 }
 
 function cleanInstructionMarkers(text, appliedRules) {
-  const next = mapPromptProse(text, (segment) =>
-    segment.replace(/^[ \t]*(?:---[ \t]*)?\[SYSTEM_PROMPT_END\](?:[ \t]*---)?[ \t]*(?:\r?\n|$)/gm, ''),
+  const next = replacePromptProse(
+    text,
+    /^[ \t]*(?:---[ \t]*)?\[SYSTEM_PROMPT_END\](?:[ \t]*---)?[ \t]*(?:\r?\n|$)/gm,
+    () => '',
   )
   if (next !== text) appliedRules.add('system_prompt_end_marker')
   return next
 }
 
 function normalizeStructuredIdentity(text, appliedRules) {
-  const next = mapPromptProse(text, (segment) =>
-    segment.replace(
-      /(^[ \t]*(?:[-*][ \t]+)?(?:Identity|Role):[ \t]*)(?:JeikCode|Cursor|Claude Code|OpenCode|Codex)(?:[ \t]+(?:AI|coding))*[ \t]+(?:agent|assistant)\b(?:,[ \t]*provided by (?:Jeik|Cursor|Anthropic|OpenAI)|[ \t]+integrated into (?:the[ \t]+)?(?:Cursor|OpenCode|Codex)[ \t]+editor)?\.?/gim,
-      (full, prefix) => `${prefix}coding assistant${full.endsWith('.') ? '.' : ''}`,
-    ),
+  const next = replacePromptProse(
+    text,
+    /(^[ \t]*(?:[-*][ \t]+)?(?:Identity|Role):[ \t]*)(?:JeikCode|Cursor|Claude Code|OpenCode|Codex)(?:[ \t]+(?:AI|coding))*[ \t]+(?:agent|assistant)\b(?:,[ \t]*provided by (?:Jeik|Cursor|Anthropic|OpenAI)|[ \t]+integrated into (?:the[ \t]+)?(?:Cursor|OpenCode|Codex)[ \t]+editor)?\.?/gim,
+    ([full, prefix]) => `${prefix}coding assistant${full.endsWith('.') ? '.' : ''}`,
   )
   if (next !== text) appliedRules.add('structured_cli_identity')
   return next
@@ -537,13 +545,11 @@ function normalizeStructuredIdentity(text, appliedRules) {
 function dedupeIdentity(text, appliedRules) {
   // Only standalone canonical identity lines within one prose region; never
   // remove paragraphs, adjacent instructions, or metadata-bearing blocks.
-  const next = mapPromptProse(text, (segment) => {
-    let seen = false
-    return segment.replace(/^You are a coding assistant\.[ \t]*(?:\r?\n|$)/gm, (line) => {
-      if (seen) return ''
-      seen = true
-      return line
-    })
+  let seenRegion = -1
+  const next = replacePromptProse(text, /^You are a coding assistant\.[ \t]*(?:\r?\n|$)/gm, ([line], region) => {
+    if (seenRegion === region) return ''
+    seenRegion = region
+    return line
   })
   if (next !== text) appliedRules.add('duplicate_cli_identity')
   return next
@@ -672,15 +678,13 @@ export function normalizeContentPartText(
       })
       return next !== text && escapeSlashes ? sanitizeNativeTuiText(next) : next
     }
-    // Preserve normalized historical carriers, even when the client merges
-    // them with new instructions into one text block.
+    // Keep full code spans intact while skipping actual historical contexts.
     let last = 0
     let result = ''
-    for (const match of value.matchAll(
-      /<caller-system-context id="[^"\n]*">[\s\S]*?(?:<\/caller-system-context>|$)/g,
-    )) {
-      result += segment(value.slice(last, match.index)) + match[0]
-      last = match.index + match[0].length
+    for (const [start, end, kind] of protectedPromptSpans(value, true, { callerContext: true })) {
+      if (kind !== 'context') continue
+      result += segment(value.slice(last, start)) + value.slice(start, end)
+      last = end
     }
     return result + segment(value.slice(last))
   }
