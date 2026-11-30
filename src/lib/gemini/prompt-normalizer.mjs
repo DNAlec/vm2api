@@ -1673,25 +1673,53 @@ export function canonicalizeInboundForAntigravity(
               : null
         if (!defKey && !(typeof blk.name === 'string' && blk.name)) return blk
         const defs = defKey === 'tools' ? blk.tools : [defKey ? blk[defKey] : blk]
-        const normalized = normalizeClientToolsForAntigravity({ tools: defs }, { mode, appliedRules, scopesTouched })
-        for (const [name, schema] of normalized.toolSchemasByName) {
-          toolSchemasByName.set(name, schema)
-        }
-        if (normalized.body.tools === defs) return blk
-        if (!defKey) return normalized.body.tools[0]
-        return { ...blk, [defKey]: defKey === 'tools' ? normalized.body.tools : normalized.body.tools[0] }
+        const nextDefs = defs.map((def) => {
+          const normalized = normalizeClientToolsForAntigravity({ tools: [def] }, { mode, appliedRules, scopesTouched })
+          const name = def?.type === 'function' && isPlainObj(def.function) ? def.function.name : def?.name
+          if (typeof name === 'string' && name) {
+            // A replacement without a schema resets the old definition too.
+            toolSchemasByName.set(name, normalized.toolSchemasByName.get(name) || {})
+          }
+          return normalized.body.tools[0]
+        })
+        if (nextDefs.every((def, i) => def === defs[i])) return blk
+        if (!defKey) return nextDefs[0]
+        return { ...blk, [defKey]: defKey === 'tools' ? nextDefs : nextDefs[0] }
       }
-      if (blk.type === 'tool_removal' || blk.type === 'tool_reference' || blk.type === 'clear_at') {
+      if (blk.type === 'tool_removal') {
+        for (const name of [
+          blk.name,
+          blk.tool_name,
+          ...(Array.isArray(blk.names) ? blk.names : []),
+          ...(Array.isArray(blk.tool_names) ? blk.tool_names : []),
+          ...(Array.isArray(blk.tools) ? blk.tools.map((t) => (typeof t === 'string' ? t : t?.name)) : []),
+        ]) {
+          if (typeof name === 'string' && name) toolSchemasByName.delete(name)
+        }
+        return blk
+      }
+      if (blk.type === 'tool_reference' || blk.type === 'clear_at') {
         return blk
       }
       return null
     }
-    // Normalize additions once, before leading/mid-turn system folding. Both
-    // passes may inspect the same directive; neither may replace original
-    // schemas with wire schemas used for tool argument restoration.
+    // Apply mutations and rewrite history in order, before system folding.
+    // Later definitions must not change earlier calls. The final map is kept
+    // separately from rewritten history for this turn's response restoration.
     const rawMsgs = (Array.isArray(out.messages) ? out.messages : []).map((m) => {
       if (!isPlainObj(m) || !Array.isArray(m.content)) return m
-      return { ...m, content: m.content.map((blk) => normalizeInlineDirectiveBlock(blk) || blk) }
+      return {
+        ...m,
+        content: m.content.map((blk) => {
+          const directive = normalizeInlineDirectiveBlock(blk)
+          if (directive) return directive
+          if (blk?.type === 'tool_use' && typeof blk.name === 'string' && isPlainObj(blk.input)) {
+            const input = rewriteSerializedToolArgs(blk.input, toolSchemasByName.get(blk.name))
+            if (input !== blk.input) return { ...blk, input }
+          }
+          return blk
+        }),
+      }
     })
     const splitAnthropicSystemTurn = (m) => {
       const directives = []
@@ -1922,14 +1950,6 @@ export function canonicalizeInboundForAntigravity(
                 nextContent.push({ ...blk, content: nextSub })
                 continue
               }
-            }
-          } else if (blk.type === 'tool_use' && typeof blk.name === 'string' && isPlainObj(blk.input)) {
-            const schema = toolSchemasByName.get(blk.name)
-            const nextInput = rewriteSerializedToolArgs(blk.input, schema)
-            if (nextInput !== blk.input) {
-              contentChanged = true
-              nextContent.push({ ...blk, input: nextInput })
-              continue
             }
           }
           nextContent.push(blk)

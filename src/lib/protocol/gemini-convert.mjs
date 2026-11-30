@@ -2938,6 +2938,9 @@ function parseAnthropicInbound(body, { headers }) {
             id,
             name: block.name,
             args: parseJsonObjectArgs(block.input),
+            // Preserve the definition at this point in the conversation; the
+            // final tool list is only authoritative for new response calls.
+            toolSchema: tools.find((tool) => tool.name === block.name)?.schema ?? null,
             signature: signature || pendingThinkingSig || turnThinkingSig,
           })
           pendingThinkingSig = ''
@@ -3874,7 +3877,9 @@ export function buildGeminiRequest(
         if (p.id) callNames.set(p.id, safeName)
         let callArgs = isPlainObject(p.args) ? cleanUndefinedStrings(p.args) : {}
         if (ag) {
-          const toolSchema = schemaByToolName.get(p.name) || schemaByToolName.get(safeName)
+          const toolSchema = Object.hasOwn(p, 'toolSchema')
+            ? p.toolSchema
+            : schemaByToolName.get(p.name) || schemaByToolName.get(safeName)
           callArgs = forwardAgyBridgeToolArgs(callArgs, toolSchema)
         }
         const fnCall = { name: safeName, args: callArgs }

@@ -5586,11 +5586,32 @@ test('(P1-1) Anthropic passthrough preserves role:system inline tools, advisor/w
             format: { type: 'json_schema', schema: { type: 'object', properties: { ok: { type: 'boolean' } } } },
           },
           tools: [
+            {
+              name: 'DynamicTool',
+              input_schema: {
+                type: 'object',
+                properties: { toolSummary: { type: 'string' }, _client_toolSummary: { type: 'string' } },
+                required: ['toolSummary', '_client_toolSummary'],
+              },
+            },
             { type: 'advisor_20260301', name: 'advisor' },
             { type: 'web_search_20250305', name: 'web_search' },
             { name: 'RemovedTool', input_schema: { type: 'object', properties: {} } },
           ],
           messages: [
+            { role: 'user', content: 'Run the old tool.' },
+            {
+              role: 'assistant',
+              content: [
+                {
+                  type: 'tool_use',
+                  id: 'old1',
+                  name: 'DynamicTool',
+                  input: { toolSummary: 'old summary', _client_toolSummary: 'customer field' },
+                },
+              ],
+            },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'old1', content: 'done' }] },
             {
               role: 'system',
               content: [
@@ -5629,11 +5650,18 @@ test('(P1-1) Anthropic passthrough preserves role:system inline tools, advisor/w
     assert.equal(res.statusCode, 200)
     assert.equal(sent.at(-1).wireProtocol, 'anthropic')
     // Native Anthropic passthrough forwards messages[] and output_config intact to CRAGGemini
-    assert.equal(sent.at(-1).bodyObj.messages[0].role, 'system')
-    assert.equal(sent.at(-1).bodyObj.messages[0].content[0].type, 'tool_addition')
+    const forwardedBlocks = sent.at(-1).bodyObj.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+    assert.deepEqual(forwardedBlocks.find((block) => block.type === 'tool_use').input, {
+      _client_toolSummary_2: 'old summary',
+      _client_toolSummary: 'customer field',
+    })
+    assert.ok(
+      sent.at(-1).bodyObj.tools.find((tool) => tool.name === 'DynamicTool').input_schema.properties
+        ._client_toolSummary_2,
+    )
     assert.equal(sent.at(-1).bodyObj.output_config.format.type, 'json_schema')
     assert.equal(sent.at(-1).bodyObj.output_config.effort, 'high')
-    const forwardedSchema = sent.at(-1).bodyObj.messages[0].content[0].tool_definition.input_schema
+    const forwardedSchema = forwardedBlocks.find((block) => block.type === 'tool_addition').tool_definition.input_schema
     assert.ok(forwardedSchema.properties._client_toolSummary)
     assert.equal(forwardedSchema.properties.toolSummary, undefined)
     if (stream) {

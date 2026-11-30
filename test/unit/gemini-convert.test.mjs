@@ -2590,6 +2590,76 @@ test('inline Anthropic tools retain original schemas across system folding, hist
   }
 })
 
+test('Anthropic tool updates and removals do not retroactively change historical argument aliases', async () => {
+  const { canonicalizeInboundForAntigravity } = await import('../../src/lib/gemini/prompt-normalizer.mjs')
+  const oldSchema = {
+    type: 'object',
+    properties: { toolSummary: { type: 'string' }, _client_toolSummary: { type: 'string' } },
+    required: ['toolSummary', '_client_toolSummary'],
+  }
+  const oldArgs = { toolSummary: 'old summary', _client_toolSummary: 'old field' }
+  const oldWireArgs = { _client_toolSummary_2: 'old summary', _client_toolSummary: 'old field' }
+  const newSchema = { type: 'object', properties: { toolSummary: { type: 'string' } }, required: ['toolSummary'] }
+  for (const scenario of ['replace', 'remove', 'readd-default', 'bulk-default', 'future-declaration']) {
+    const futureOnly = scenario === 'future-declaration'
+    const mutations =
+      scenario === 'remove' || scenario === 'readd-default' ? [{ type: 'tool_removal', tool_name: 'run' }] : []
+    if (scenario === 'bulk-default') {
+      mutations.push({ type: 'tool_addition', tools: [{ name: 'run', input_schema: newSchema }, { name: 'run' }] })
+    } else if (scenario !== 'remove')
+      mutations.push({
+        type: 'tool_addition',
+        tool_definition: { name: 'run', ...(scenario !== 'readd-default' ? { input_schema: newSchema } : {}) },
+      })
+    const body = {
+      model: 'gemini-4-neon',
+      max_tokens: 128,
+      tools: futureOnly ? [] : [{ name: 'run', input_schema: oldSchema }],
+      messages: [
+        { role: 'user', content: 'old request' },
+        { role: 'assistant', content: [{ type: 'tool_use', id: 'old1', name: 'run', input: oldArgs }] },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'old1', content: 'done' }] },
+        { role: 'system', content: mutations },
+        {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'new1', name: 'run', input: { toolSummary: 'new summary' } }],
+        },
+        { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'new1', content: 'done' }] },
+      ],
+    }
+    const original = structuredClone(body)
+    const canonical = canonicalizeInboundForAntigravity('anthropic', body)
+    const calls = canonical.body.messages
+      .flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+      .filter((b) => b.type === 'tool_use')
+    assert.deepEqual(calls[0].input, futureOnly ? oldArgs : oldWireArgs, scenario)
+    const hasNewSchema = scenario === 'replace' || futureOnly
+    assert.deepEqual(
+      calls[1].input,
+      hasNewSchema ? { _client_toolSummary: 'new summary' } : { toolSummary: 'new summary' },
+      scenario,
+    )
+    const ir = parseInboundToGemini('anthropic', body)
+    const fallback = buildGeminiRequest(ir, { target: 'antigravity' })
+    const fallbackCalls = fallback.contents.flatMap((m) => m.parts).filter((p) => p.functionCall)
+    assert.deepEqual(
+      fallbackCalls.map((p) => p.functionCall.args),
+      calls.map((c) => c.input),
+      scenario,
+    )
+    assert.equal(canonical.toolSchemasByName.has('run'), scenario !== 'remove')
+    assert.deepEqual(
+      restoreAgyBridgeToolArgs(
+        { _client_toolSummary: 'reply', toolSummary: 'bridge' },
+        canonical.toolSchemasByName.get('run'),
+      ),
+      hasNewSchema ? { toolSummary: 'reply' } : { _client_toolSummary: 'reply' },
+      scenario,
+    )
+    assert.deepEqual(body, original)
+  }
+})
+
 test('lowered schemas reject bridge aliases that cannot round-trip through the original schema', () => {
   for (const schema of [
     {
