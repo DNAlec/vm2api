@@ -1,5 +1,86 @@
 # Changelog
 
+## 1.4.304-nekocloud.1 — 2026-11-30
+
+- 同步上游 v1.4.300–v1.4.304：CRAG 4.0.1、Gemini 0.5.8 载荷钉选，Claude 原生多会话入口与隔离配置、custom-KVM 原生资产目录，以及删除用户时清理 2FA。重复的维护导入测试修复采用上游实现，保留 fork 既有提示词清理、独立网络与诊断定制。
+- 修复 `/v1/agent/sessions` 响应中的会话 ID：NDJSON、SSE、非流式返回与响应头统一使用公开 ID，续接不会二次散列；保留认证主体隔离，不修改工具参数或助手正文。
+- 流开始后仍保留整次请求超时，超时取消内核请求并释放并发。缺少最终 result 的 EOF、提前 DONE 和未完整结束的 SSE 不再被误记为成功；收到最终 usage 后立即取消仍只计费一次。
+- 验证：合并后 CI 225/225；19 个定向测试文件 206 通过、1 个 root 专用用例跳过；维护导入 Python 测试 2/2；修改的修复文件通过 Biome 检查。上游修复 PR：dofastted/vm2api#2278。
+- 本次未运行真实 CRAG 内核或生产账号的端到端验证，不宣称解决此前 Gemini 长上下文问题。上游载荷更新与宿主升级要求详见下方 1.4.303 条目；发布不自动变更生产节点。
+
+## 1.4.304 — 2026-11-30 · 删除用户时一并清除其两步验证（2FA）配置，同名重建的账号不再继承旧的密钥和恢复码
+
+- **删除面板用户时清除该用户的 2FA 记录（#2269）**：
+  - **问题**：`PanelUserStore.remove()` 软删除用户时只收回 `admin_assigned` 的 VM 并撤销会话，`settings` 表里的 `panel_2fa:<用户名小写>` 记录（TOTP 密钥与恢复码）和内存里的尝试计数都没动。之后用同名重建账号（大小写不同也算同名，键会转小写），旧的 2FA 配置会被新账号继承，**旧的恢复码仍然能通过第二因素验证**。全仓只有 `PanelUserStore.remove()` 这一条路径会给 `users.deleted_at` 置位，所以修这一处覆盖全部删除入口。
+  - **修复**：`disableTwoFactor(username, { db })` 新增可选的 `db` 参数（不传时仍用默认库，其他调用点不变）；`PanelUserStore.remove()` 在回收 VM、真正软删除成功**之后**调用它。`self_delete`、`last_admin` 的拒绝，以及回收 VM 失败，都发生在清理之前，所以这些情形下 2FA 保持不变。`docs/PANEL_API.md` 里 `DELETE /users/:id` 的说明同步加上“清除两步验证配置”。
+  - **测试**：并入既有的 `panel-users.test.mjs` 与 `panel-tenant-guards.test.mjs`，不新增测试文件。其中“回收失败时保持用户与 2FA”那个用例是我在验收时补的（提交 `7c5eecec8`）：该 PR 声称这一点，但把清理挪到回收之前时原有测试全部仍然通过，没有测试守住它。
+- **验证与已知边界**：
+  - 合并前：对照基线与修复版，用与生产一致的构造方式（先打开全局库，再构造不带 `db` 的 `PanelUserStore`）和真实的 TOTP 开通流程做真实使用检查。基线上删除 `Alice` 后用 `alice` 重建，2FA 仍启用，旧恢复码被接受；修复后被拒。`npm run test:ci` 225/225；引用被改模块的 5 个测试文件 70/70，补测试后 `panel-users` 15/15。手破：去掉清理调用，2 个用例变红；清理时不传 `db`，2 个用例变红；把清理挪到回收之前，新用例单独变红。把 `if (removed)` 改成无条件清理没有变红，我判断是等价变异（前面的拒绝已经抛错），没有为它另写用例。
+  - **没有处理的：本修复之前已被删除的用户，`settings` 里遗留的 `panel_2fa:*` 记录不会被清理，同名重建仍会继承**，需要另行做一次性清理。没有测并发删除；没有在 `ph24` 上验证。
+- 部署说明：只有控制面（Node）两个源文件、文档与测试变化，零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零 `deploy/payload.json` 变更、零密钥轮换；更新控制面镜像或重启控制面即可生效。
+
+## 1.4.303 — 2026-11-30 · 钉选 CRAGGemini 0.5.8；修复 custom-KVM 的 CRAG 原生资产目录并钉选 CRAG 4.0.1
+
+本版合并发布两个已在 `dev` 上的合并（#2263 与 #2264）：它们相隔 3 分钟合入，`main` 只接 `dev → main` 的普通合并，无法拆开发，所以合成一版。
+
+- **CRAG 在 `crag-debian13` KVM 客机里的原生资产目录改到可执行目录，并钉选 CRAG 4.0.1（#2264）**：
+  - **问题（按该 PR 的说明，我没有在 KVM 客机里复现）**：`crag-debian13 1.1.0` 客机里 Debian initramfs 预挂载的 `/run` 带 `noexec`，而控制面写给内核的 `asset_dir` 是 `/run/kin/crag-native-assets`；CRAG 4.0.0 要把可执行的 `crag_cc_shm.node` 提取到那里，按安全不变量会 fail-closed 退出。该 PR 的作者在 `ph24` 上只读审计了两个槽，确认 `/run/kin/work` 是独立的可执行 tmpfs（`noexec=False`，约 483.5 MiB 可用）。
+  - **修复**：`src/lib/transport/rust-kernel-supervisor.mjs` 对 custom-KVM 槽位把 `config.asset_dir` 设为 `/run/kin/work/.crag-native-assets`；Docker 槽位保持 `/run/kin/crag-native-assets` 不变。
+  - **钉选**：`deploy/payload.json` 的 `crag_release` 由 `payload-2026.11.30-crag-4.0.0` 改到 `payload-2026.11.30-crag-4.0.1`（关联内核 PR `dofastted/crag#48`，内核侧在 `asset_dir` 不可执行时自动回退到 `work_dir/.crag-native-assets`，零密钥轮换，仍是 `9dbb4bc2…` / `835451e2…`）；`kernel-catalog.mjs` 把 4.0.1 标为推荐、4.0.0 标为历史。
+  - **测试**：并入既有的 `rust-kernel-supervisor.test.mjs` 与 `kvm-docker-parity.test.mjs`，新增 custom-KVM 与 Docker 的 `asset_dir` 断言，不新增测试文件。
+- **`deploy/payload.json` 的 Gemini 默认载荷由 `payload-2026.11.29-gemini-0.5.7` 升到 `payload-2026.11.30-gemini-0.5.8`（#2263）**：只改 `geminiDefaultLinuxAmd64` 一个块，即 `tag` 与 5 个资产的 `size`、`sha256`（共 9 行），没有改任何源码。
+  - **载荷来源**：闭源仓 `antigravity-cli-proxy` `origin/master`（`4e1a239`）构建并签名，2026-11-30 10:03 发布为 prerelease，零密钥轮换（授权公钥 id 仍是 `f9572077…`，`crag-license-public.pem` 的大小与摘要不变）。
+  - **修复内容（来自该载荷的发布说明，我没有逐项验证运行时行为）**：#2200——Step-17 错误按 protobuf 字段逐项解析，502/429 的错误消息不再混入原始 wire 字节和尾部 UUID；#2094——冷历史回放保留超长工具结果的首尾，而不是只留约 2 KB 的头部。同一载荷还带来每账号 `rules_mode`（`official` / `zero`）、常驻单进程 ACP（每账号 250 MiB 基线加每会话 16 MiB，`max_live_acp_sessions_per_account` 默认 32）、V2 准入边界（单个文本块 190,000 字节）、封闭错误码字典与 `failoverable` 分类、15 秒伪 200 SSE 错误帧处理。
+  - **我核对过的兼容性**：0.5.7 到 0.5.8，内核的账号绑定、配置文件与策略补丁结构体只新增字段，没有删除或改名；manifest 能力清单新增 12 项、没有移除。宿主脚本本来就按能力位 `acp_process_per_session_v1` 与 `account_rules_v1` 门控新键，`max_live_acp_sessions_per_account`（宿主夹取到 1..64）落在内核校验的 1..=256 之内。这两个能力位在 0.5.7 上从未触发，0.5.8 会第一次真正走这些分支。
+  - **#2200 与 #2094 仍保持打开，等 `ph24` 上实机确认后再关。**
+- **验证与已知边界**：
+  - 合并前：新钉选与 0.5.8 release 的 5 个资产 `size`、`digest` 逐项一致，并在本机下载后重算 `sha256`；真实安装脚本 `scripts/fetch-default-gemini.py` 完整跑通——下载 5 个资产并按钉选核对，再取官方 `agy`、打 eligibility 补丁，输出 `Verified Gemini payload 0.5.8`；清单签名与授权校验通过。手破三种摘要错误（`sha256`、`size`、摘要退回 0.5.7）都被该脚本拒绝。`npm run test:ci` 225/225；`gemini-*` 全部测试加 `panel-kernels`、`kernel-catalog`、`install-payload`、`fleet-services` 共 454 例，453 通过、1 跳过、0 失败。
+  - 说明：`test/unit/fetch-default-gemini-pins.py` 与 `fetch-payload.mjs --check` 都不保护这个块的摘要（前者只验证 tag 与下载地址的推导，后者只查 `files`），所以我没有把它们当作摘要证据。
+  - **没有验证的**：`ph24` 灰度与线上验证；0.5.8 常驻单进程 ACP 的内存表现、190,000 字节准入上限对真实客户端请求的影响、15 秒伪 200 错误帧经本项目链路的端到端行为；已安装宿主如何切换到新载荷（`prepare-gemini` 的既有行为是不覆盖已有载荷，本版没有验证升级链路）；`install-gemini-payload.mjs --check` 整包验签（release 不含官方 `agy`，改用清单验签加成员逐项比对替代）。
+- **验证与已知边界**：
+  - **#2264，我在合入后的 `dev`（`18f48cc02`）上独立验证**：`payload.json` 全部 29 条与对应 release 资产的 `size`、`digest` 逐项一致；4.0.1 目录条目的整包大小、整包 `sha256`、`manifest.json` `sha256` 与 release 一致；本机下载整包后重算 `sha256`，`readelf -V crag-v2` 最高符号 `GLIBC_2.34`；`verifyCragV2Tree`（生产身份参数）通过，`software_version 4.0.1`、`kernel_generation 5`；用真实 4.0.1 整包走 `pullKernelRelease` 按标签安装成功。`npm run test:ci` 225/225；`rust-kernel-supervisor`、`kvm-docker-parity`、`kernel-catalog`、`panel-kernels`、`fleet-services`、`slot-capacity`、`kernel-install-sandbox` 共 102/102。手破：去掉 custom-KVM 的 `asset_dir` 赋值，parity 与 KVM 两个用例变红，还原后全绿。
+  - **#2263 的验证**见其上一条。
+  - **没有验证的**：`noexec` 失败本身和修复后的 KVM 客机启动（没有 KVM 客机可用）；`ph24` 灰度与线上验证（#2264 的作者计划在本版镜像就绪后做 `ph24` 金丝雀与 `vm-31..36` 热重载）；CRAG 4.0.x V5 沙箱在本项目 runner 容器与 KVM 客机里的放行情况；CRAGGemini 0.5.8 的运行时行为（见其上一条）。
+- 部署说明：本版有源码改动（`rust-kernel-supervisor.mjs`、`kernel-catalog.mjs`）与 `deploy/payload.json` 两处钉选（CRAG 4.0.1、CRAGGemini 0.5.8），零数据库迁移、零 Rust / Go / 前端改动、零依赖变更、零密钥轮换。默认的 `install.sh` `install` 与 `upgrade`（`SYNC_WRAP=1`）会调用 `update_default_crag`，把活跃的 CRAG 槽同步到钉选的 4.0.1；运行中的 KVM 槽要通过 `kin-slot-agent` `restart_crag` 热重载才会拿到新的 `asset_dir`。新镜像烘焙的默认 Gemini 载荷变为 0.5.8，发布本身不改动 `ph24` 或任何现役宿主，是否切换现役载荷由部署流程另行决定。
+
+## 1.4.302 — 2026-11-30 · 集成 CRAG 4.0.0 V5.1 `native_shm` 双平面、`/v1/agent/sessions` 原生会话网关与 Panel-SSOT 凭据同步
+
+- **CRAG 4.0.0 V5.1 控制面集成与载荷钉选（#2259，关联内核 PR `dofastted/crag#47` `33dc1711`）**：
+  - **载荷与目录钉选**：`deploy/payload.json` 升级 `crag_release` 至公开 prerelease `payload-2026.11.30-crag-4.0.0`（12 资产，归档 `crag-v2-licensed-amd64.tar.gz` `169859835` B，SHA-256 `9d9f63cdd545099cf7f605c21888cdf91f7606581cc6d1c6d0bc495c0169c66a`，`manifest.json` SHA-256 `4cd3395f31a65066b437221d40e12f2a725a721c6849565132e27bd9e7c070c2`，零密钥轮换，保留 `issuer_public_key_id: 9dbb4bc2…` 与 `payload_key_id: 835451e2…`）；`src/lib/admin/kernel-catalog.mjs` 的 `CRAG_PINNED_RELEASES` 置顶 `4.0.0（推荐）` 并保留 `3.1.31` 历史条目。
+  - **沙箱与槽位分级**：`src/lib/vm/crag-v2-seccomp.json` 保留既有 `unshare(0x10020000)` 规则并新增 `unshare(1342308352)`（`0x50020000 = CLONE_NEWUSER|CLONE_NEWNS|CLONE_NEWNET`）；`slot-engine.mjs` / `slot-capacity.mjs` / `vm-registry.mjs` / `vm-runtime.mjs` / `rust-kernel-supervisor.mjs` 维持既有 `co_located_256m` 为默认配置，同时支持显式 opt-in `native_multisession`（1g/2g/3g 分级与 `memory_high_mib` 软限，保留 `crag-v2-seccomp.json`）。
+  - **`POST /v1/agent/sessions` 原生会话路由与安全隔离**：新增 `src/lib/protocol/handle-agent-sessions.mjs` 并挂载至 `src/server.mjs`，普通 API key 默认 403 fail-closed，须经 `keyAllowsAgentSessions` 放行且命中已启用 `native_multisession` 的槽位；下发内核前将调用方 `session_id` 按认证主体 SHA-256 域分离绑定为 `ks_<48hex>` 并携带 `x-tenant-id`（杜绝共享槽位跨 key `--resume` 或 `/internal/v1/cancel` 越权），无条件校验 key/slot 级 `allowed_models`（缺省 `model` fail-closed）并剥离嵌套 `body` 信封，支持客户端断连取消透传与终态计费。
+  - **Panel-SSOT 凭据推送同步**：`slot-host.mjs` 与 `rust-kernel-client.mjs` 在只读凭据投影后非阻塞触发 `POST /internal/v1/credentials/sync`，配合 CRAG `4.0.0` `PrincipalController` 热重载最新凭据。
+  - **测试并入**：全部新增回归用例并入既有 7 个单元测试文件，0 新增测试文件。
+- **验证与已知边界**：
+  - 合并前（#2259 Head `f619c7b39`）：`npx biome check` 18 文件 0 错；`node --check` 通过；`npm run test:ci` 13/13（225/225）；9 个直接关联单测套件 110/110；`node scripts/fetch-payload.mjs --check` 实时拉取 `payload-2026.11.30-crag-4.0.0` 全量 29 文件通过且 `verifyCragV2Tree()` 返回 `ok: true`；GitHub Actions `ci`（run `46337625098`）、`Cursor Approval Agent`、`Cursor Security Agent`（在 `08c74e2f1` / `f619c7b39` 修复 HIGH 跨 key `session_id` 与 MEDIUM 缺省 `model` 告警后复审零新告警）全部通过。
+  - 手破验证 4 项：篡改 `crag-v2` SHA-256 使 `fetch-payload.mjs --check` 失败；移除 `0x50020000` seccomp 规则使 `kernel-install-sandbox` 失败；退回裸 `sessionId` 使 `rust-kernel-health` 失败；退回条件 `keyModelError` 使 `rust-kernel-health` 失败；四项还原后全绿。
+  - **没有验证的**：本地未运行全量 553 个 Node 单测与未改动子系统（`web/` / Go / Rust / Python）；本次发版镜像构建完成后再进入 `ph24` 零停机升级与实机 WSL `claude` 端到端验证。
+- 部署说明：控制面（Node）与 `deploy/payload.json` 变更（CRAG 升级至 `4.0.0`），零数据库迁移、零 Rust / Go / 前端改动、零密钥轮换；更新控制面镜像 `ghcr.io/dofastted/vm2api:v1.4.302-amd64` 并将宿主 `share/crag/kernels/v2/` 与 `store/crag/current` 对齐至 `4.0.0` 后，对运行中的 Anthropic KVM 槽位通过 `kin-slot-agent` `restart_crag` 热重载生效（默认维持 `co_located_256m`，`native_multisession` 按槽位显式启用）。
+
+## 1.4.301 — 2026-11-30 · 修复 `dev` 上一直静默变红的 Gemini 维护守护进程导入测试（仅测试，运行时零改动）
+
+- **测试夹具补上 `gemini_agy_patch.py`（#2256）**：`test/unit/gemini-maintenance-daemon-import.py` 的 2 个用例在 `dev` 上已经失败了好几天，却一直没人发现。
+  - **根因**：夹具只往临时目录复制 `gemini_host_apparmor.py`，而 `gemini-maintenance.py` 第 34 行自 `6158144d2`（11-27，CRAGGemini 0.5.2）起还会导入同目录的 `gemini_agy_patch`。两个用例都先撞上 `ModuleNotFoundError: gemini_agy_patch`；第二个用例（缺 apparmor 时必须在导入阶段失败）还因为报错里没有 `gemini_host_apparmor` 而误判。该测试由 `gemini-sandbox-apparmor.test.mjs` 间接启动，不在 `test:ci`，所以没有被 CI 拦住。
+  - **修复**：夹具始终复制 `gemini_agy_patch.py`，`include_apparmor` 只控制 apparmor 这一个同目录模块，共 +4 行，只改这一个测试文件。真实安装的 `RUNTIME_FILES` 本来就包含 `scripts/gemini_agy_patch.py`，所以这是夹具过时，不是产品缺陷。
+- **验证与已知边界**：
+  - 合并前：该测试基线 2 例失败，修复后 2/2 通过；`npm run test:ci` 224/224；相关包装测试（`gemini-sandbox-apparmor`、`gemini-maintenance`、`gemini-maintenance-egress`、`gemini-maintenance-install-contract`）13 例，12 通过、1 跳过、0 失败，先前红的 “Gemini maintenance runtime files, daemon -I import, and apparmor helper unit tests” 现在通过。
+  - 手破（在 `/tmp` 副本上）：让“缺 apparmor”场景也暂存 apparmor，第二个用例变红；去掉本次新增的暂存，2 例都变红，等同基线。
+  - **没有验证的**：没有逐个排查其他 `.py` 夹具有没有同样的复制清单缺口；这个测试仍不在 `test:ci`（配额 13/13），以后同类问题仍可能不被 CI 发现。
+- 部署说明：运行时行为与 v1.4.300 完全一致，镜像内容只多了测试文件的 4 行；零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无前端改动；无需任何升级动作。
+
+## 1.4.300 — 2026-11-30 · 数据库短暂故障恢复后，Codex 运行态会自动补写，不再一直留在内存里（外部贡献）
+
+- **Codex 运行态写入 PG 失败后会自动重试（#2253，外部贡献 `DNAlec`）**：此前 `CodexRuntimeStore.flush()` 写入失败时，只把这批 ID 放回待写集合就结束，之后没有任何地方再安排下一次写入。闲置账号的额度、停放、刷新健康状态因此只留在内存里，要等下一次 `put()` 才会再试；按作者说明，PG 模式已不再把这些字段写进 `vm.json`，所以 PG 恢复后这些变化仍不会落库，控制面重启就会丢。
+  - **自动重试**：在途写入结算后，如果待写集合还有 ID，就按原间隔重新安排一次写入（生产默认 1 秒）。重试用的是 `_scheduleFlush()`，它本来就带关闭判断，`stop()` 之后不会再排。错误日志仍然每 30 秒最多一条。
+  - **`close()` 等在途写入**：`flush()` 先等已经在进行的那次写入，再判断待写集合是否为空。此前批次一旦被移出集合，`close()` 会因为“集合为空”直接返回，不等这次写入结束。
+  - 测试：并入既有的 `test/unit/runtime-state.test.mjs`，新增 5 个用例（普通与关键写入的无新更新重试、连续失败不紧循环、在途失败后用最新状态重试、`stop()` 后不再重试、`close()` 等在途写入），不新增测试文件；作者说明其中 4 个在未修复基线上失败。
+- **验证与已知边界**：
+  - 作者：`npm run test:ci` 224/224；`runtime-state` 与调度器额度测试 24 例。
+  - 发布前我在合入后的 `dev` 上独立验证：`npm run test:ci` 224/224；`runtime-state` 18、`pg-repos-parity` 4、`pg-redis-cache-e2e` 2，共 24 例，在本地真实 PG 18 + Redis 8 下全部通过、0 跳过。手破：去掉重试调度，3 例变红；把在途检查挪回“集合判空”之后，1 例变红；还原后 18/18，文件 sha256 与手破前一致。
+  - 真实 PG 中断：在真实 PG 18 前放一个可开关的 TCP 转发，切断连接并拒绝新连接，中断期间不再调用 `put()`，然后恢复。基线（`origin/dev` 的 store）：恢复后 `dirty_count=1`，表里没有这一行；修复后：自动补写，读到 `used_5h_pct=91`。
+  - **没有验证的 / 已知边界**：没有退避，固定按原间隔（生产 1 秒）重试，一个会确定性失败的批次会一直重试，但频率低、日志已节流；没有在 `ph24` 上验证；多实例同时遇到 PG 中断的场景没测；只跑了核心集和直接引用该 store 的 3 个测试文件，没跑全量单测。
+- 部署说明：只改 1 个源文件 `src/lib/pool/codex-runtime-store.mjs`（控制面 Node），零数据库迁移、零 Rust / Go 变更、零依赖变更、零 `deploy/payload.json` 变更、无前端改动；更新镜像或重启控制面即可生效。
+
 ## 1.4.299-nekocloud.2 — 2026-11-30
 
 - Google OAuth 提示词清理统一覆盖 Anthropic Messages、OpenAI Chat、OpenAI Responses、Gemini 原生和转换请求；普通用户正文、翻译与引用不再因包含客户端身份文本被误改，保留工具调用/结果、参数 schema、签名推理与媒体内容。
