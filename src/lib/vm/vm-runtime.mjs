@@ -109,6 +109,7 @@ import { allocateCid, attachCidOwnerPid, claimExistingCid, releaseCid } from './
 import { ensureSlotAgentToken, readSlotAgentToken, syncCustomKvmSlotFiles } from './kvm-slot-agent-client.mjs'
 import {
   ensureKvmMachineRecord,
+  kvmContainerDiskDrift,
   kvmContainerEnvIncomplete,
   kvmMachineFields,
   readDockerContainerEnv,
@@ -1201,7 +1202,7 @@ export function shouldReplaceSlotContainer({
 }
 
 function kvmEnvPairs(vm, { uid, gid, memMb, accel, hostName, machineId, shares, smbios, routing }) {
-  const m = kvmMachineFields(vm)
+  const m = kvmMachineFields(vm, routing)
   // Current kin-kvm-entry requires these vars, then uses qemu-smbios.args for -smbios.
   // A missing fingerprint field stays "-", never the OptiPlex default. smc_version and
   // rom_hex have no device property, so they are not environment variables.
@@ -1788,7 +1789,7 @@ export function buildKvmRunArgs({
   ]
 }
 
-/** Profile-specific env vars for explicitly authorized `native_multisession` slots. */
+/** Profile-specific env vars for CRAG `native_multisession` slots (default for CRAG v2 unless opted out). */
 export function cragSlotProfileEnvArgs(vm, routing = {}, options = null) {
   if (isCodexVm(vm) || !isNativeMultisessionSlot(vm, routing, options)) return []
   const limits = slotCreationLimits(vm, routing, options)
@@ -2042,7 +2043,10 @@ async function startVmRuntimeAdmitted(
       imageId: localImageId,
       runtime: runtimeKind(vm),
     }) ||
-    (kvm && existing && kvmContainerEnvIncomplete(name, { run: sh }))
+    (kvm &&
+      existing &&
+      (kvmContainerEnvIncomplete(name, { run: sh }) ||
+        kvmContainerDiskDrift(vm, name, { routing: resolvedRouting, run: sh })))
   let stoppedCidCheck = null
   if (!replaceContainer && kvm && existing && !existing.running && isCustomKvmMode({ vm })) {
     try {

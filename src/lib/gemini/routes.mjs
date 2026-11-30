@@ -64,6 +64,7 @@ import {
   extractErrorLogFields,
   mapUpstreamError,
   resolveLoggedErrorCode,
+  rewriteClient503To429,
   rewritePoolErrorForClient,
 } from '../core/errors.mjs'
 import { resolveAuditSessionIdentity, riskPrincipal } from '../core/refusal-guard.mjs'
@@ -2517,6 +2518,7 @@ const PUBLIC_CLIENT_PASSTHROUGH_CODES = new Set([
   'api_key_concurrency_limit',
   'api_key_model_not_allowed',
   'user_concurrency_limit',
+  'conversation_not_found',
 ])
 
 const PUBLIC_CLIENT_NON_RETRYABLE_CODES = new Set([
@@ -2535,6 +2537,7 @@ const PUBLIC_CLIENT_NON_RETRYABLE_CODES = new Set([
   'api_key_disabled',
   'api_key_expired',
   'api_key_model_not_allowed',
+  'conversation_not_found',
 ])
 
 const PUBLIC_FIXED_MESSAGE_CODES = new Set([
@@ -2563,44 +2566,85 @@ const PUBLIC_ENGLISH_DEFAULTS = Object.freeze({
   gemini_account_suspended: [403, 'The selected upstream account is suspended for this service.'],
   gemini_account_verification_required: [403, 'The selected upstream account requires verification.'],
   gemini_auth_failed: [403, 'Upstream account authentication failed.'],
+  conversation_not_found: [404, 'Conversation session not found or expired; resend full input history.'],
 })
 
-function publicError(error) {
+function publicError(error, { panelDiagnostics = true } = {}) {
   if (error instanceof SchedulerUnavailableError || error?.code === 'scheduler_unavailable') {
-    return {
+    const rawMsg = error?.message || 'Rust scheduler sidecar is unavailable'
+    const raw = {
       status: 503,
-      retryAfter: 1,
+      retryAfterSec: 1,
       body: {
         error: {
           type: 'api_error',
           code: 'scheduler_unavailable',
-          message: error?.message || 'Rust scheduler sidecar is unavailable',
+          message: rawMsg,
         },
       },
+    }
+    const client = rewriteClient503To429(raw, { panelDiagnostics })
+    return {
+      status: client.status,
+      retryAfter: client.retryAfterSec ?? 1,
+      loggedCode: 'scheduler_unavailable',
+      logMessage: rawMsg,
+      logFields: {
+        upstream_type: 'api_error',
+        error_details: {
+          sub_category: 'scheduler_unavailable',
+          root_cause: rawMsg,
+          source: 'local_scheduler',
+        },
+      },
+      body: client.body,
     }
   }
   if (error instanceof SchedulerApiError) {
     const formatted = formatSchedulerError(error)
     const rewritten = rewritePoolErrorForClient(formatted, formatted.body)
     const retryAfter = rewritten.retryAfterSec ?? formatted.retryAfterSec ?? undefined
+    const client = rewriteClient503To429(
+      { status: rewritten.status, body: rewritten.body, retryAfterSec: retryAfter },
+      { panelDiagnostics },
+    )
     return {
-      status: rewritten.status,
-      retryAfter,
-      details: rewritten.body?.error?.details,
+      status: client.status,
+      retryAfter: client.retryAfterSec ?? retryAfter,
+      details: client.status === 429 && rewritten.status === 503 ? undefined : rewritten.body?.error?.details,
+      loggedCode: formatted.code || rewritten.body?.error?.code || 'scheduler_error',
+      logMessage: rewritten.body?.error?.message || error.message || 'Scheduler rejected request',
       body: {
         error: {
-          type: rewritten.body?.error?.type || 'api_error',
-          code: rewritten.body?.error?.code || formatted.code,
-          message: rewritten.body?.error?.message || error.message || 'Scheduler rejected request',
+          type: client.body?.error?.type || 'api_error',
+          code: client.body?.error?.code || formatted.code,
+          message: client.body?.error?.message || error.message || 'Scheduler rejected request',
         },
       },
     }
   }
   const code = typeof error?.code === 'string' ? error.code : FAILURE
   if (code === FAILURE || HOST_INFRASTRUCTURE_CODES.has(code)) {
-    return {
+    const rawMsg = 'Gemini host is not available.'
+    const raw = {
       status: 503,
-      body: { error: { type: 'api_error', code: FAILURE, message: 'Gemini host is not available.' } },
+      body: { error: { type: 'api_error', code: FAILURE, message: rawMsg } },
+    }
+    const client = rewriteClient503To429(raw, { panelDiagnostics })
+    return {
+      status: client.status,
+      ...(client.retryAfterSec ? { retryAfter: client.retryAfterSec } : {}),
+      loggedCode: code,
+      logMessage: rawMsg,
+      logFields: {
+        upstream_type: 'api_error',
+        error_details: {
+          sub_category: code,
+          root_cause: rawMsg,
+          source: 'gemini_host',
+        },
+      },
+      body: client.body,
     }
   }
   if (code === 'gemini_pool_overloaded' || code === 'gemini_no_account') {
@@ -2729,13 +2773,18 @@ function publicError(error) {
     Number.isFinite(Number(error?.retryAfter)) && Number(error.retryAfter) > 0
       ? Math.max(1, Math.ceil(Number(error.retryAfter)))
       : mapped.retryAfterSec
+  const client = rewriteClient503To429(
+    { status: mapped.status, body: mapped.body, retryAfterSec: retryAfter },
+    { panelDiagnostics },
+  )
   return {
-    status: mapped.status,
-    details: mergedDetails,
-    retryAfter,
+    status: client.status,
+    details: client.status === 429 && mapped.status === 503 ? undefined : mergedDetails,
+    retryAfter: client.retryAfterSec ?? retryAfter,
     logFields,
     loggedCode,
-    body: mapped.body,
+    logMessage: mapped.body?.error?.message || null,
+    body: client.body,
   }
 }
 
@@ -3394,9 +3443,12 @@ export function createGeminiPublicHandler({
         const msg = error?.message || 'Invalid Gemini request.'
         logBag.error_code = code
         logBag.error_message = msg
+        if (error?.details && typeof error.details === 'object') {
+          logBag.error_details = error.details
+        }
         logBag.final_state = 'failed'
         logBag.attempt_count = 0
-        return respondJson(status, protocolErrorBody(protocol, status, code, msg))
+        return respondJson(status, protocolErrorBody(protocol, status, code, msg, error?.details))
       }
     } else {
       requested = geminiTurnFromBody(body, protocol, modelFromPath)
@@ -3656,12 +3708,18 @@ export function createGeminiPublicHandler({
           logBag.skip_log = true
         }
       }
-      if (Array.isArray(turn?.attempts) && turn.attempts.length > 0) {
+      if (
+        (Array.isArray(turn?.attempts) && turn.attempts.length > 0) ||
+        turn?.acp_calibration ||
+        turn?.prompt_normalization
+      ) {
         logBag.hop_meta = {
           ...logBag.hop_meta,
           via: logBag.via,
           ...(turn.conversation_id ? { conversation_id: turn.conversation_id } : {}),
-          attempts: turn.attempts,
+          ...(Array.isArray(turn?.attempts) && turn.attempts.length > 0 ? { attempts: turn.attempts } : {}),
+          ...(turn?.prompt_normalization ? { prompt_normalization: turn.prompt_normalization } : {}),
+          ...(turn?.acp_calibration ? { acp_calibration: turn.acp_calibration } : {}),
         }
       }
       logBag.reasoning_effort = resolveGeminiReasoningEffort({
@@ -3883,9 +3941,11 @@ export function createGeminiPublicHandler({
           return
         }
         observeGeminiError(error)
-        const mapped = publicError(error)
+        const panelDiagnostics =
+          req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
+        const mapped = publicError(error, { panelDiagnostics })
         logBag.error_code = mapped.loggedCode || mapped.body.error.code
-        logBag.error_message = mapped.body.error.message
+        logBag.error_message = mapped.logMessage || mapped.body.error.message
         if (mapped.logFields?.upstream_type) logBag.upstream_type = mapped.logFields.upstream_type
         if (mapped.logFields?.error_details) {
           logBag.error_details = sanitizeErrorDetailsForLog(
@@ -4004,6 +4064,25 @@ export function createGeminiPublicHandler({
     const stickySeed = stickyHeader || previousResponseId || deriveFirstUserFingerprint() || ''
     const stickyKey =
       codexStyleKey || (stickySeed ? `${req.apiKeyRecord?.id || 'anon'}:${stickySeed.slice(0, 128)}` : null)
+    const hasExplicitSessionSeed = Boolean(
+      stickyHeader ||
+        previousResponseId ||
+        parsed?.conversationId ||
+        codexStyleKey ||
+        (typeof body?.prompt_cache_key === 'string' && body.prompt_cache_key.trim()),
+    )
+    const hasClientTools = Boolean(
+      parsed?.tools?.length > 0 ||
+        parsed?.webSearch ||
+        parsed?.googleTools?.length > 0 ||
+        continuationCallIds.length > 0,
+    )
+    const isSingleUserTurn =
+      Array.isArray(parsed?.messages) && parsed.messages.length === 1 && parsed.messages[0]?.role === 'user'
+    const isStatefulResponsesStore = protocol === 'openai-responses' && body?.store !== false
+    const sessionEphemeral =
+      !hasExplicitSessionSeed &&
+      (Boolean(inboundIdentity?.isEphemeralProbe) || (!hasClientTools && isSingleUserTurn && !isStatefulResponsesStore))
 
     try {
       const promptPolicy = resolveCragGeminiPromptPolicy(
@@ -4015,6 +4094,9 @@ export function createGeminiPublicHandler({
         requestedEffort,
         inboundProtocol: protocol,
         rawInboundBody: body,
+        parsedIr: parsed,
+        inboundHeaders: req.headers,
+        sessionEphemeral,
         promptPolicy,
         promptHeaders: req.headers,
         wantStream,
@@ -4023,14 +4105,15 @@ export function createGeminiPublicHandler({
         targetBodyFor: (target, meta) => {
           const targetModelName = meta?.upstreamModel || parsed.model
           const escapeSlashes = meta?.escapeSlashes !== false
-          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}`
+          const omitSystemPromptMode = Boolean(meta?.omitSystemPromptMode)
+          const cacheKey = `${target}\0${targetModelName}\0${escapeSlashes ? 1 : 0}\0${omitSystemPromptMode ? 1 : 0}`
           let built = builtTargetBodies.get(cacheKey)
           if (!built) {
             const irForTarget = {
               ...parsed,
               requestedModel: targetModel,
               ...(meta?.upstreamModel ? { model: meta.upstreamModel } : {}),
-              ...(target === 'antigravity' && meta?.conversationId ? { conversationId: meta.conversationId } : {}),
+              conversationId: target === 'antigravity' && meta?.conversationId ? meta.conversationId : null,
             }
             const reqBody = buildGeminiRequest(irForTarget, {
               target,
@@ -4044,6 +4127,7 @@ export function createGeminiPublicHandler({
               policy: promptPolicy,
               headers: req.headers,
               escapeSlashes,
+              omitSystemPromptMode,
             })
             built = {
               body: normalized.body,
@@ -4060,6 +4144,7 @@ export function createGeminiPublicHandler({
             built.body.conversation_id !== meta.conversationId
               ? { ...built.body, conversation_id: meta.conversationId }
               : built.body
+          meta?.onPromptNormalized?.(built.report)
           lastOutboundBody = finalBody
           logBag.outbound_summary = built.summary
           if (built.report) {
@@ -4078,6 +4163,7 @@ export function createGeminiPublicHandler({
         continuationCallIds,
         inboundConversationId: parsed.conversationId || null,
         previousResponseId,
+        fallbackResponseId: () => encoder?.responseId || null,
         passthroughHeaders,
         requiredCapabilities: parsed.requiredCapabilities,
         unsupportedFields: parsed.unsupportedFields,
@@ -4099,8 +4185,14 @@ export function createGeminiPublicHandler({
         onOutboundBody: (finalBody, meta = {}) => {
           lastOutboundBody = finalBody
           logBag.outbound_summary = summarizeBody(finalBody)
-          if (meta.promptNormalization) {
-            logBag.hop_meta = { ...logBag.hop_meta, prompt_normalization: meta.promptNormalization }
+          if (meta?.report || meta?.calibration || meta.promptNormalization) {
+            logBag.hop_meta = {
+              ...(logBag.hop_meta && typeof logBag.hop_meta === 'object' ? logBag.hop_meta : {}),
+              ...(meta.promptNormalization || meta.report
+                ? { prompt_normalization: meta.promptNormalization || meta.report }
+                : {}),
+              ...(meta.calibration ? { acp_calibration: meta.calibration } : {}),
+            }
           }
           if (activeLogCtx?.capture_outbound) {
             logBag.outbound_body = finalBody
@@ -4193,9 +4285,11 @@ export function createGeminiPublicHandler({
         return
       }
       observeGeminiError(error)
-      const mapped = publicError(error)
+      const panelDiagnostics =
+        req?.apiKeyKind === 'master' && Boolean(req?.headers?.['x-kin-pin-vm'] || req?.headers?.['x-kin-vm-id'])
+      const mapped = publicError(error, { panelDiagnostics })
       logBag.error_code = mapped.loggedCode || mapped.body.error.code
-      logBag.error_message = mapped.body.error.message
+      logBag.error_message = mapped.logMessage || mapped.body.error.message
       if (mapped.logFields?.upstream_type) logBag.upstream_type = mapped.logFields.upstream_type
       if (mapped.logFields?.error_details) {
         logBag.error_details = sanitizeErrorDetailsForLog(
