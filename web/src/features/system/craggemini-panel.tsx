@@ -15,6 +15,7 @@ import {
   cragGeminiPersonaFromCompat,
   type CragGeminiPersona,
 } from './google-prompt'
+import { PromptCleanup } from './prompt-cleanup'
 import { RawJsonDisclosure } from './raw-json-panel'
 import { SlidingTabs } from './sliding-tabs'
 
@@ -366,6 +367,8 @@ export function CragGeminiPanel({
                   </p>
                 ) : null}
               </div>
+
+              <PromptCleanup compat={compat} onChange={onChange} />
 
               <div className='space-y-2 border-t border-border/60 pt-4 text-xs leading-5 text-muted-foreground'>
                 <p>
