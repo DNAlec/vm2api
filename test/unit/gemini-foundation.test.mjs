@@ -5565,77 +5565,99 @@ test('(P1-1) Anthropic passthrough preserves role:system inline tools, advisor/w
     `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 1, content_block: { type: 'web_search_tool_result', tool_use_id: 'srv_1', content: [{ type: 'web_search_result', title: 'Doc', url: 'https://example.com' }] } })}\n\n`,
     `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 1 })}\n\n`,
     `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 2, content_block: { type: 'tool_use', id: 'tu_dyn_1', name: 'DynamicTool', input: {} } })}\n\n`,
-    `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '{"q":"ok"}' } })}\n\n`,
+    `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 2, delta: { type: 'input_json_delta', partial_json: '{"q":"ok","_client_toolSummary":"client summary","toolSummary":"bridge noise"}' } })}\n\n`,
     `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 2 })}\n\n`,
     `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 20 } })}\n\n`,
     `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
     `event: kin_provider_result\ndata: ${JSON.stringify({ conversation_id: 'cs_p1', visible_output: true, provider_complete: true, finish_reason: 'tool_use', usage: { input_tokens: 50, cache_read_input_tokens: 10, output_tokens: 20 } })}\n\n`,
   ]
 
-  const res = ccMakeRes()
-  await handler(
-    ccMakeReq({
-      url: '/v1/messages',
-      body: {
-        model: 'gemini-4-hydrogen-high',
-        max_tokens: 1024,
-        stream: false,
-        output_config: {
-          effort: 'high',
-          format: { type: 'json_schema', schema: { type: 'object', properties: { ok: { type: 'boolean' } } } },
-        },
-        tools: [
-          { type: 'advisor_20260301', name: 'advisor' },
-          { type: 'web_search_20250305', name: 'web_search' },
-          { name: 'RemovedTool', input_schema: { type: 'object', properties: {} } },
-        ],
-        messages: [
-          {
-            role: 'system',
-            content: [
-              {
-                type: 'tool_addition',
-                tool_definition: {
-                  name: 'DynamicTool',
-                  input_schema: { type: 'object', properties: { q: { type: 'string' } } },
+  for (const stream of [false, true]) {
+    const res = ccMakeRes()
+    await handler(
+      ccMakeReq({
+        url: '/v1/messages',
+        body: {
+          model: 'gemini-4-hydrogen-high',
+          max_tokens: 1024,
+          stream,
+          output_config: {
+            effort: 'high',
+            format: { type: 'json_schema', schema: { type: 'object', properties: { ok: { type: 'boolean' } } } },
+          },
+          tools: [
+            { type: 'advisor_20260301', name: 'advisor' },
+            { type: 'web_search_20250305', name: 'web_search' },
+            { name: 'RemovedTool', input_schema: { type: 'object', properties: {} } },
+          ],
+          messages: [
+            {
+              role: 'system',
+              content: [
+                {
+                  type: 'tool_addition',
+                  tool_definition: {
+                    name: 'DynamicTool',
+                    input_schema: {
+                      type: 'object',
+                      properties: { q: { type: 'string' }, toolSummary: { type: 'string' } },
+                      required: ['toolSummary'],
+                    },
+                  },
                 },
-              },
-              { type: 'tool_removal', tool_name: 'RemovedTool' },
-            ],
-          },
-          {
-            role: 'assistant',
-            content: [
-              { type: 'server_tool_use', id: 'srv_old', name: 'advisor', input: {} },
-              {
-                type: 'advisor_tool_result',
-                tool_use_id: 'srv_old',
-                content: { type: 'advisor_result', text: 'advice' },
-              },
-            ],
-          },
-          { role: 'user', content: 'Run dynamic tool.' },
-        ],
-      },
-    }),
-    res,
-  )
+                { type: 'tool_removal', tool_name: 'RemovedTool' },
+              ],
+            },
+            {
+              role: 'assistant',
+              content: [
+                { type: 'server_tool_use', id: 'srv_old', name: 'advisor', input: {} },
+                {
+                  type: 'advisor_tool_result',
+                  tool_use_id: 'srv_old',
+                  content: { type: 'advisor_result', text: 'advice' },
+                },
+              ],
+            },
+            { role: 'user', content: 'Run dynamic tool.' },
+          ],
+        },
+      }),
+      res,
+    )
 
-  assert.equal(res.statusCode, 200)
-  assert.equal(sent[0].wireProtocol, 'anthropic')
-  // Native Anthropic passthrough forwards messages[] and output_config intact to CRAGGemini
-  assert.equal(sent[0].bodyObj.messages[0].role, 'system')
-  assert.equal(sent[0].bodyObj.messages[0].content[0].type, 'tool_addition')
-  assert.equal(sent[0].bodyObj.output_config.format.type, 'json_schema')
-  assert.equal(sent[0].bodyObj.output_config.effort, 'high')
-  // Non-streaming response preserves server_tool_use, web_search_tool_result, and DynamicTool tool_use
-  const outJson = res.jsonBody()
-  assert.equal(outJson.content[0].type, 'server_tool_use')
-  assert.deepEqual(outJson.content[0].input, { query: 'p1' })
-  assert.equal(outJson.content[1].type, 'web_search_tool_result')
-  assert.equal(outJson.content[2].type, 'tool_use')
-  assert.equal(outJson.content[2].name, 'DynamicTool')
-  assert.deepEqual(outJson.content[2].input, { q: 'ok' })
+    assert.equal(res.statusCode, 200)
+    assert.equal(sent.at(-1).wireProtocol, 'anthropic')
+    // Native Anthropic passthrough forwards messages[] and output_config intact to CRAGGemini
+    assert.equal(sent.at(-1).bodyObj.messages[0].role, 'system')
+    assert.equal(sent.at(-1).bodyObj.messages[0].content[0].type, 'tool_addition')
+    assert.equal(sent.at(-1).bodyObj.output_config.format.type, 'json_schema')
+    assert.equal(sent.at(-1).bodyObj.output_config.effort, 'high')
+    const forwardedSchema = sent.at(-1).bodyObj.messages[0].content[0].tool_definition.input_schema
+    assert.ok(forwardedSchema.properties._client_toolSummary)
+    assert.equal(forwardedSchema.properties.toolSummary, undefined)
+    if (stream) {
+      const events = res
+        .bodyText()
+        .split('\n')
+        .filter((line) => line.startsWith('data: '))
+        .map((line) => JSON.parse(line.slice(6)))
+      const argsJson = events
+        .filter((ev) => ev.type === 'content_block_delta' && ev.index === 2)
+        .map((ev) => ev.delta.partial_json || '')
+        .join('')
+      assert.deepEqual(JSON.parse(argsJson), { q: 'ok', toolSummary: 'client summary' })
+      continue
+    }
+    // Non-streaming response preserves server_tool_use, web_search_tool_result, and DynamicTool tool_use
+    const outJson = res.jsonBody()
+    assert.equal(outJson.content[0].type, 'server_tool_use')
+    assert.deepEqual(outJson.content[0].input, { query: 'p1' })
+    assert.equal(outJson.content[1].type, 'web_search_tool_result')
+    assert.equal(outJson.content[2].type, 'tool_use')
+    assert.equal(outJson.content[2].name, 'DynamicTool')
+    assert.deepEqual(outJson.content[2].input, { q: 'ok', toolSummary: 'client summary' })
+  }
 })
 
 test('(Hotfix) Anthropic/Gemini 5-mode passthrough 403 ToS failover + nested Gemini 409 non-conflict unwrapping', async () => {

@@ -2526,6 +2526,70 @@ test('bridge aliases preserve client fields even when the default aliases are de
   })
 })
 
+test('inline Anthropic tools retain original schemas across system folding, history and restoration', async () => {
+  const { canonicalizeInboundForAntigravity } = await import('../../src/lib/gemini/prompt-normalizer.mjs')
+  const schema = {
+    type: 'object',
+    properties: {
+      toolSummary: { type: 'string' },
+      _client_toolSummary: { type: 'string' },
+      _client_toolSummary_2: false,
+    },
+    required: ['toolSummary', '_client_toolSummary'],
+  }
+  const args = { toolSummary: 'client summary', _client_toolSummary: 'client field' }
+  for (const schemaKey of ['input_schema', 'parameters']) {
+    for (const wrapper of ['tool_definition', 'tool', 'tools', 'inline']) {
+      for (const placement of ['leading-system', 'leading-developer', 'system', 'developer', 'user', 'assistant']) {
+        const definition = { name: 'DynamicTool', [schemaKey]: schema }
+        const addition = {
+          type: 'tool_addition',
+          ...(wrapper === 'inline' ? definition : { [wrapper]: wrapper === 'tools' ? [definition] : definition }),
+        }
+        const body = {
+          model: 'gemini-4-neon',
+          max_tokens: 128,
+          messages: [
+            ...(!placement.startsWith('leading-') ? [{ role: 'user', content: 'start' }] : []),
+            { role: placement.replace('leading-', ''), content: [addition] },
+            { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'DynamicTool', input: args }] },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: 'done' }] },
+          ],
+        }
+        const original = structuredClone(body)
+        const canonical = canonicalizeInboundForAntigravity('anthropic', body)
+        const blocks = canonical.body.messages.flatMap((m) => (Array.isArray(m.content) ? m.content : []))
+        const forwardedAddition = blocks.find((b) => b.type === 'tool_addition')
+        const forwardedDef =
+          wrapper === 'inline'
+            ? forwardedAddition
+            : wrapper === 'tools'
+              ? forwardedAddition.tools[0]
+              : forwardedAddition[wrapper]
+        assert.ok(forwardedDef[schemaKey].properties._client_toolSummary_3, placement)
+        assert.deepEqual(canonical.toolSchemasByName.get('DynamicTool'), schema, placement)
+        const history = blocks.find((b) => b.type === 'tool_use').input
+        assert.deepEqual(history, { _client_toolSummary: 'client field', _client_toolSummary_3: 'client summary' })
+        assert.deepEqual(
+          restoreAgyBridgeToolArgs(
+            { ...history, toolSummary: 'bridge noise' },
+            canonical.toolSchemasByName.get('DynamicTool'),
+          ),
+          args,
+        )
+        const ir = parseInboundToGemini('anthropic', body)
+        const fallback = buildGeminiRequest(ir, { target: 'antigravity' })
+        assert.ok(fallback.tools[0].functionDeclarations[0].parameters.properties._client_toolSummary_3)
+        assert.deepEqual(
+          fallback.contents.flatMap((m) => m.parts).find((p) => p.functionCall).functionCall.args,
+          history,
+        )
+        assert.deepEqual(body, original, 'normalization must not mutate the request or original schemas')
+      }
+    }
+  }
+})
+
 test('lowered schemas reject bridge aliases that cannot round-trip through the original schema', () => {
   for (const schema of [
     {

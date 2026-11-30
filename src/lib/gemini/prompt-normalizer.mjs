@@ -1661,49 +1661,45 @@ export function canonicalizeInboundForAntigravity(
       }
     }
 
-    const rawMsgs = Array.isArray(out.messages) ? out.messages : []
     const normalizeInlineDirectiveBlock = (blk) => {
       if (!isPlainObj(blk)) return null
       if (blk.type === 'tool_addition') {
-        const defKey = isPlainObj(blk.tool_definition) ? 'tool_definition' : isPlainObj(blk.tool) ? 'tool' : null
-        const rawDef = defKey ? blk[defKey] : null
-        if (!rawDef) return blk
-        let nextDef = rawDef
-        if (typeof rawDef.description === 'string' && rawDef.description && mode !== 'off') {
-          const nextDesc = normalizeSystemText(rawDef.description, {
-            mode,
-            deconflictHostTags: false,
-            appliedRules,
-          })
-          if (nextDesc !== rawDef.description) {
-            scopesTouched.add('tools')
-            nextDef = { ...nextDef, description: nextDesc }
-          }
+        const defKey = Array.isArray(blk.tools)
+          ? 'tools'
+          : isPlainObj(blk.tool_definition)
+            ? 'tool_definition'
+            : isPlainObj(blk.tool)
+              ? 'tool'
+              : null
+        if (!defKey && !(typeof blk.name === 'string' && blk.name)) return blk
+        const defs = defKey === 'tools' ? blk.tools : [defKey ? blk[defKey] : blk]
+        const normalized = normalizeClientToolsForAntigravity({ tools: defs }, { mode, appliedRules, scopesTouched })
+        for (const [name, schema] of normalized.toolSchemasByName) {
+          toolSchemasByName.set(name, schema)
         }
-        if (isPlainObj(rawDef.input_schema)) {
-          const avoided = avoidAgyBridgeParamCollisions(rawDef.input_schema, 'antigravity')
-          if (avoided !== rawDef.input_schema) {
-            nextDef = { ...nextDef, input_schema: avoided }
-          }
-          if (typeof rawDef.name === 'string' && rawDef.name) {
-            toolSchemasByName.set(rawDef.name, nextDef.input_schema)
-          }
-        }
-        return nextDef === rawDef ? blk : { ...blk, [defKey]: nextDef }
+        if (normalized.body.tools === defs) return blk
+        if (!defKey) return normalized.body.tools[0]
+        return { ...blk, [defKey]: defKey === 'tools' ? normalized.body.tools : normalized.body.tools[0] }
       }
       if (blk.type === 'tool_removal' || blk.type === 'tool_reference' || blk.type === 'clear_at') {
         return blk
       }
       return null
     }
+    // Normalize additions once, before leading/mid-turn system folding. Both
+    // passes may inspect the same directive; neither may replace original
+    // schemas with wire schemas used for tool argument restoration.
+    const rawMsgs = (Array.isArray(out.messages) ? out.messages : []).map((m) => {
+      if (!isPlainObj(m) || !Array.isArray(m.content)) return m
+      return { ...m, content: m.content.map((blk) => normalizeInlineDirectiveBlock(blk) || blk) }
+    })
     const splitAnthropicSystemTurn = (m) => {
       const directives = []
       const texts = []
       if (Array.isArray(m?.content)) {
         for (const blk of m.content) {
-          const dir = normalizeInlineDirectiveBlock(blk)
-          if (dir) {
-            directives.push(dir)
+          if (isPlainObj(blk) && ['tool_addition', 'tool_removal', 'tool_reference', 'clear_at'].includes(blk.type)) {
+            directives.push(blk)
             continue
           }
           if (isPlainObj(blk) && typeof blk.text === 'string' && blk.text.trim()) texts.push(blk.text)
