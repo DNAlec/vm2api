@@ -287,3 +287,9 @@ Go worker 用 trailer `X-Kin-Usage` / `X-Kin-Model` / `X-Kin-Stop-Reason` 回传
 工具声明及历史调用的两种命名均执行 `toolSummary` 防碰撞。客户占用 `_client_toolSummary` 时选择未占用的带数字后缀别名，响应按原 schema 还原；历史参数包含与选定别名冲突的未声明字段时明确拒绝，避免覆盖数据。已解析的 `invalid parameter schema` / metaschema / required 重复诊断按请求错误停止重试，不惩罚账号；普通 502 保留原重试与健康处理。
 
 账号待验证、地区不支持、明确的订阅/套餐不足及一般权限错误采用有限认证冷却；TOS、暂停及未明确为可恢复原因的账号资格拒绝仍保留阻断。有限冷却遵循调度器现有单探测机制，冷却到期后可重新参与选择；ready 遥测不能解除已有永久惩罚。本次不迁移或自动清除历史永久惩罚记录。
+
+### Gemini 流终态验证
+
+原生直通与 Gemini IR 回退在工具必需检查、会话保存和成功结算前验证流终态。裸 EOF 不代表成功：需要协议结束证据（Anthropic 的 stop reason + `message_stop`、Chat 的 finish reason + `[DONE]`、Responses 的匹配终态事件/状态、Gemini 的 finishReason），或 worker 明确的 `provider_complete=true`，或网关实际触发的本地长度/停止序列限制。缺失证据或显式 `provider_complete=false` 返回 502 `incomplete_response`；已有输出时保留 HTTP 200 并发送协议错误帧，不补成功终态、不再次调度。
+
+header 与多个 `kin_provider_result` body 记录合并后，任何明确的未完成/无可见输出标记都不会被后续记录覆盖。正常长度截断与过滤终态保留原协议语义；有本地停止或 provider 完成证据时，可补齐缺失的客户端终态，且 `[DONE]` / `message_stop` 始终置于最后。正常完成却未调用必需工具仍按工具契约错误处理。取消和显式上游错误优先，已观察到的 usage 在失败/取消路径中保留；稀疏 provider usage 按字段覆盖，不累计相加或把缺失字段当作零。

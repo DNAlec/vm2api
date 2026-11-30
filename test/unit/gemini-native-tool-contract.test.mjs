@@ -39,6 +39,7 @@ function fixture({
   providerResultCapability = true,
   inferenceEvidence,
   onDispatch,
+  responseHeaders = {},
 } = {}) {
   let calls = 0
   const logs = []
@@ -46,7 +47,10 @@ function fixture({
   const openStream = () => {
     calls++
     onDispatch?.(scheduler.inflightOf(envIds[0]))
-    return Object.assign(Readable.from(frames), { statusCode: 200, headers: { 'content-type': 'text/event-stream' } })
+    return Object.assign(Readable.from(frames), {
+      statusCode: 200,
+      headers: { 'content-type': 'text/event-stream', ...responseHeaders },
+    })
   }
   const scheduler = createGeminiScheduler({
     schedulerRuntime: runtime,
@@ -89,7 +93,10 @@ function fixture({
     callHostStream: async () => {
       calls++
       onDispatch?.(scheduler.inflightOf(envIds[0]))
-      return Object.assign(Readable.from(frames), { statusCode: 200, headers: { 'content-type': 'text/event-stream' } })
+      return Object.assign(Readable.from(frames), {
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream', ...responseHeaders },
+      })
     },
     resolveProxy: () => 'socks5h://192.0.2.1:1080',
   })
@@ -135,7 +142,7 @@ function fixture({
       res.write = (data) => {
         res.headersSent = true
         res.chunks.push(String(data))
-        onWrite?.(String(data), res.chunks.join(''))
+        onWrite?.(String(data), res.chunks.join(''), req, res)
         return true
       }
       res.end = (data) => {
@@ -1091,6 +1098,7 @@ for (const native of [false, true]) {
             ? { choices: [{ delta: { content: 'Hello' }, finish_reason: 'stop' }] }
             : { candidates: [{ content: { parts: [{ text: 'Hello' }] }, finishReason: 'STOP' }] },
         ),
+        ...(native ? ['data: [DONE]\n\n'] : []),
       ],
     })
     const res = await f.call(
@@ -1214,7 +1222,10 @@ for (const stream of [false, true]) {
         { model, stream, max_tokens: 100, input: 'hello', messages: [{ role: 'user', content: 'hello' }] },
         { path: scenario.path },
       )
-      assert.equal(response.status, 200, response.text)
+      const incomplete = /missing|contradictory|DONE only/.test(scenario.name)
+      assert.equal(response.status, incomplete && !stream ? 502 : 200, response.text)
+      assert.equal(f.logs[0].final_state, incomplete ? 'failed' : 'verified')
+      if (incomplete) assert.match(response.text, /incomplete_response/)
       const evidence = f.scheduler.completionEvidence(
         { id: 'env-validation', inference_binding: 'a'.repeat(64) },
         'socks5h://192.0.2.1:1080',
@@ -1524,4 +1535,321 @@ for (const protocol of ['anthropic', 'openai-responses', 'openai-chat', 'gemini'
       assert.equal(f.logs[0].hop_meta.prompt_normalization.normalize_identity, false)
       assert.equal(outbound.includes('caller-system-context'), sideload === 'always')
     })
+}
+
+for (const native of [false, true]) {
+  for (const stream of [false, true]) {
+    test(`stream terminal validation before tool contract (native=${native}, stream=${stream})`, async () => {
+      for (const required of [false, true]) {
+        for (const toolOnly of [false, true]) {
+          const releases = []
+          const completed = []
+          const f = fixture({
+            native,
+            envIds: stream ? ['a', 'b'] : ['a'],
+            runtime: createMockSchedulerRuntime({
+              onRelease: ({ payload }) => releases.push(payload),
+              onSwitch: () => assert.fail('a committed truncated stream must not retry'),
+            }),
+            attemptsRepo: { complete: (_id, _attempt, result) => completed.push(result) },
+            frames: [
+              frame({
+                candidates: [
+                  {
+                    content: {
+                      role: 'model',
+                      parts: toolOnly ? [{ functionCall: { name: 'Read-file.v2', args: {} } }] : [{ text: 'partial' }],
+                    },
+                  },
+                ],
+                usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+              }),
+            ],
+          })
+          const req = nativeRequest('gemini', stream, required ? 'required' : 'auto')
+          const response = await f.call(req.body, { path: req.path })
+          assert.match(response.text, /incomplete_response/)
+          assert.doesNotMatch(response.text, /gemini_tool_call_required|"finishReason":"STOP"/)
+          assert.equal(f.logs[0].final_state, 'failed')
+          assert.equal(f.logs[0].usage.output_tokens, 5)
+          assert.equal(releases.at(-1).outcome, 'error')
+          assert.notEqual(releases.at(-1).error_class, 'request_protocol')
+          assert.notEqual(completed.at(-1).errorScope, 'request')
+          assert.equal(f.calls, 1)
+          assert.equal(f.scheduler.inflightOf('env-validation'), 0)
+        }
+      }
+    })
+
+    test(`provider completion metadata cannot erase an earlier failure (native=${native}, stream=${stream})`, async () => {
+      const providerFrame = (result) => `event: kin_provider_result\ndata: ${JSON.stringify(result)}\n\n`
+      for (const location of ['header', 'body']) {
+        const incomplete = { provider_complete: false, visible_output: true }
+        const f = fixture({
+          native,
+          responseHeaders: location === 'header' ? { 'x-kin-provider-result': JSON.stringify(incomplete) } : {},
+          frames: [
+            ...(location === 'body' ? [providerFrame(incomplete)] : []),
+            ...nativeFrames('gemini', { text: 'answer' }),
+            providerFrame({ provider_complete: true, visible_output: true }),
+          ],
+        })
+        const req = nativeRequest('gemini', stream)
+        const response = await f.call(req.body, { path: req.path })
+        assert.match(response.text, /incomplete_response/)
+        assert.equal(f.logs[0].final_state, 'failed')
+      }
+    })
+  }
+}
+
+for (const native of [false, true]) {
+  test(`terminal validation retains late error, cancellation and usage (native=${native})`, async () => {
+    for (const cancel of [false, true]) {
+      const releases = [],
+        completed = []
+      const f = fixture({
+        native,
+        envIds: ['a', 'b'],
+        runtime: createMockSchedulerRuntime({
+          onSwitch: () => assert.fail('committed output must not retry'),
+          onRelease: ({ payload }) => releases.push(payload),
+        }),
+        attemptsRepo: { complete: (_id, _attempt, result) => completed.push(result) },
+        frames: [
+          frame({
+            candidates: [{ content: { parts: [{ text: 'partial' }] } }],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+          }),
+          frame({ error: { code: 503, status: 'UNAVAILABLE', message: 'synthetic provider error' } }),
+        ],
+      })
+      const req = nativeRequest('gemini', true)
+      await f.call(req.body, {
+        path: req.path,
+        onWrite: (_piece, text, req) => {
+          if (cancel && text.includes('partial')) req.emit('aborted')
+        },
+      })
+      assert.equal(f.calls, 1)
+      assert.equal(releases.length, 1)
+      assert.equal(releases[0].outcome, cancel ? 'aborted' : 'error')
+      assert.equal(completed[0].terminalState, cancel ? 'cancelled' : 'failed')
+      assert.equal(completed[0].usage.output_tokens, 5)
+      assert.equal(f.logs[0].final_state, cancel ? 'cancelled' : 'failed')
+      assert.notEqual(f.logs[0].error_code, 'gemini_tool_call_required')
+    }
+  })
+
+  test(`explicit completion and normal limits remain usable (native=${native})`, async () => {
+    for (const stream of [false, true]) {
+      for (const finish of ['STOP', 'MAX_TOKENS', 'SAFETY', 'provider-header', 'provider-body']) {
+        const chunk = {
+          candidates: [
+            {
+              content: { parts: [{ text: 'answer' }] },
+              ...(!finish.startsWith('provider') ? { finishReason: finish } : {}),
+            },
+          ],
+        }
+        const providerResult = {
+          provider_complete: true,
+          visible_output: true,
+          finish_reason: 'STOP',
+          usage: { input_tokens: 10, output_tokens: 5 },
+        }
+        const f = fixture({
+          native,
+          responseHeaders:
+            finish === 'provider-header' ? { 'x-kin-provider-result': JSON.stringify(providerResult) } : {},
+          frames: [
+            frame(chunk),
+            ...(finish === 'provider-body'
+              ? [`event: kin_provider_result\ndata: ${JSON.stringify(providerResult)}\n\n`]
+              : []),
+          ],
+        })
+        const req = nativeRequest('gemini', stream)
+        const response = await f.call(req.body, { path: req.path })
+        assert.equal(response.status, 200, response.text)
+        assert.equal(f.logs[0].final_state, 'verified')
+        if (finish.startsWith('provider')) assert.equal(f.logs[0].usage.output_tokens, 5)
+      }
+    }
+  })
+}
+
+for (const native of [false, true]) {
+  test(`provider usage fragments retain counters exactly once (native=${native})`, async () => {
+    const f = fixture({
+      native,
+      responseHeaders: {
+        'x-kin-provider-result': JSON.stringify({
+          provider_complete: true,
+          usage: { input_tokens: 10, output_tokens: 5 },
+        }),
+      },
+      frames: [
+        ...nativeFrames('gemini', { text: 'answer' }),
+        `event: kin_provider_result\ndata: ${JSON.stringify({ usage: { input_tokens: 11 } })}\n\n`,
+      ],
+    })
+    const req = nativeRequest('gemini', false)
+    const response = await f.call(req.body, { path: req.path })
+    assert.equal(response.status, 200, response.text)
+    assert.equal(f.logs.length, 1)
+    assert.equal(f.logs[0].usage.input_tokens, 11)
+    assert.equal(f.logs[0].usage.output_tokens, 5)
+  })
+
+  test(`intentional local output stops do not require worker EOF markers (native=${native})`, async () => {
+    for (const stream of [false, true]) {
+      for (const config of [{ maxOutputTokens: 1 }, { stopSequences: ['END'] }]) {
+        const f = fixture({
+          native,
+          frames: [frame({ candidates: [{ content: { parts: [{ text: 'abcdENDtail' }] } }] })],
+        })
+        const req = nativeRequest('gemini', stream, 'required')
+        req.body.generationConfig = config
+        const response = await f.call(req.body, { path: req.path })
+        assert.equal(response.status, 200, response.text)
+        assert.equal(f.logs[0].final_state, 'verified')
+        assert.doesNotMatch(response.text, /incomplete_response|ENDtail/)
+      }
+    }
+  })
+}
+
+test('local native output cap cannot swallow a later tool-contract failure', async () => {
+  const f = fixture({
+    native: true,
+    frames: [
+      frame({
+        candidates: [
+          { content: { parts: [{ text: 'abcdefgh' }, { functionCall: { name: 'undeclared', args: {} } }] } },
+        ],
+      }),
+    ],
+  })
+  const req = nativeRequest('gemini', false)
+  req.body.generationConfig = { maxOutputTokens: 1 }
+  const response = await f.call(req.body, { path: req.path })
+  assert.equal(response.status, 502, response.text)
+  assert.equal(f.logs[0].final_state, 'failed')
+})
+
+for (const protocol of ['anthropic', 'openai-chat', 'openai-responses', 'gemini']) {
+  test(`native ${protocol} emits a terminal after a proven local length stop`, async () => {
+    const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+    const text = 'abcdefgh'
+    const frames =
+      protocol === 'anthropic'
+        ? [
+            event('message_start', { message: { id: 'msg_limit', content: [] } }),
+            event('content_block_start', { index: 0, content_block: { type: 'text', text: '' } }),
+            event('content_block_delta', { index: 0, delta: { type: 'text_delta', text } }),
+          ]
+        : protocol === 'openai-chat'
+          ? [frame({ choices: [{ index: 0, delta: { content: text }, finish_reason: null }] })]
+          : protocol === 'openai-responses'
+            ? [event('response.output_text.delta', { delta: text, output_index: 0 })]
+            : [frame({ candidates: [{ content: { parts: [{ text }] } }] })]
+    for (const stream of [false, true]) {
+      const f = fixture({ native: true, frames: protocol === 'openai-chat' ? [...frames, 'data: [DONE]\n\n'] : frames })
+      const req =
+        protocol === 'anthropic' || protocol === 'gemini'
+          ? nativeRequest(protocol, stream)
+          : {
+              path: protocol === 'openai-chat' ? '/v1/chat/completions' : '/v1/responses',
+              body: { model, stream, input: 'hi', messages: [{ role: 'user', content: 'hi' }] },
+            }
+      if (protocol === 'gemini') req.body.generationConfig = { maxOutputTokens: 1 }
+      else if (protocol === 'openai-responses') req.body.max_output_tokens = 1
+      else req.body.max_tokens = 1
+      const response = await f.call(req.body, { path: req.path })
+      assert.equal(response.status, 200, response.text)
+      assert.equal(f.logs[0].final_state, 'verified')
+      assert.doesNotMatch(response.text, /incomplete_response|abcdefgh/)
+      if (protocol === 'anthropic')
+        assert.match(response.text, stream ? /event: message_stop/ : /"stop_reason":"max_tokens"/)
+      else if (protocol === 'openai-chat') {
+        assert.match(response.text, /"finish_reason":"length"/)
+        if (stream) assert.match(response.text, /\[DONE\]/)
+      } else if (protocol === 'openai-responses') {
+        assert.match(response.text, /"status":"incomplete"/)
+        assert.match(response.text, /"reason":"max_output_tokens"/)
+      } else assert.match(response.text, /"finishReason":"MAX_TOKENS"/)
+    }
+  })
+}
+
+test('provider completion fills missing semantic terminal before native stream sentinel', async () => {
+  const provider = `event: kin_provider_result\ndata: ${JSON.stringify({ provider_complete: true, visible_output: true, usage: { input_tokens: 10, output_tokens: 5 } })}\n\n`
+  for (const protocol of ['anthropic', 'openai-chat', 'openai-responses', 'gemini']) {
+    const frameText =
+      protocol === 'anthropic'
+        ? [
+            frame({ type: 'message_start', message: { id: 'msg_test', content: [] } }),
+            frame({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'answer' } }),
+            frame({ type: 'message_stop' }),
+          ]
+        : protocol === 'openai-chat'
+          ? [frame({ choices: [{ index: 0, delta: { content: 'answer' }, finish_reason: null }] }), 'data: [DONE]\n\n']
+          : protocol === 'openai-responses'
+            ? [frame({ type: 'response.output_text.delta', delta: 'answer', output_index: 0 }), 'data: [DONE]\n\n']
+            : [frame({ candidates: [{ content: { parts: [{ text: 'answer' }] } }] })]
+    const f = fixture({ native: true, frames: [...frameText, provider] })
+    const req =
+      protocol === 'gemini' || protocol === 'anthropic'
+        ? nativeRequest(protocol, true)
+        : {
+            path: protocol === 'openai-chat' ? '/v1/chat/completions' : '/v1/responses',
+            body: {
+              model,
+              stream: true,
+              input: 'hi',
+              messages: [{ role: 'user', content: 'hi' }],
+              stream_options: { include_usage: true },
+            },
+          }
+    const response = await f.call(req.body, { path: req.path })
+    assert.equal(f.logs[0].final_state, 'verified')
+    assert.doesNotMatch(response.text, /incomplete_response/)
+    if (protocol === 'anthropic')
+      assert.ok(response.text.indexOf('"stop_reason"') < response.text.indexOf('"type":"message_stop"'), response.text)
+    if (protocol === 'openai-chat')
+      assert.ok(response.text.indexOf('"finish_reason":"stop"') < response.text.indexOf('[DONE]'), response.text)
+    if (protocol === 'openai-responses')
+      assert.ok(response.text.indexOf('response.completed') < response.text.indexOf('[DONE]'), response.text)
+    if (protocol === 'gemini') {
+      assert.match(response.text, /"finishReason":"STOP"/)
+      assert.equal((response.text.match(/"candidatesTokenCount":5/g) || []).length, 1)
+    }
+    if (protocol === 'openai-chat') assert.equal((response.text.match(/"completion_tokens":5/g) || []).length, 1)
+    assert.equal(f.logs[0].usage.output_tokens, 5)
+  }
+})
+
+for (const native of [false, true]) {
+  test(`provider length completion preserves required-tool and streaming semantics (native=${native})`, async () => {
+    for (const stream of [false, true]) {
+      const f = fixture({
+        native,
+        frames: [
+          frame({
+            candidates: [{ content: { parts: [{ text: 'partial' }] } }],
+            usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 },
+          }),
+          `event: kin_provider_result\ndata: ${JSON.stringify({ provider_complete: true, finish_reason: 'MAX_TOKENS', usage: { input_tokens: 11 } })}\n\n`,
+        ],
+      })
+      const req = nativeRequest('gemini', stream, 'required')
+      const response = await f.call(req.body, { path: req.path })
+      assert.equal(response.status, 200, response.text)
+      assert.match(response.text, /"finishReason":"MAX_TOKENS"/)
+      assert.doesNotMatch(response.text, /gemini_tool_call_required/)
+      assert.equal(f.logs[0].usage.output_tokens, 5)
+      assert.equal(f.logs[0].usage.input_tokens, 11)
+    }
+  })
 }

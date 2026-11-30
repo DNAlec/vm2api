@@ -891,6 +891,64 @@ function parseProviderResultHeader(headers) {
   }
 }
 
+// Provider metadata can arrive in the header and in multiple body frames.
+// Once the worker reports failure, a later partial/success record cannot erase it.
+function mergeStreamProviderResult(previous, next) {
+  if (!previous) return next
+  if (!next) return previous
+  const merged = { ...previous, ...next }
+  if (previous.usage && next.usage) merged.usage = { ...previous.usage, ...next.usage }
+  for (const key of ['provider_complete', 'visible_output']) {
+    if (previous[key] === false || next[key] === false) merged[key] = false
+  }
+  return merged
+}
+
+function assertStreamCompleted({ protocolEnded, providerResult, localStop, timing, usage }) {
+  if (
+    providerResult?.provider_complete !== false &&
+    (localStop || protocolEnded || providerResult?.provider_complete === true)
+  )
+    return
+  const err = fail(
+    502,
+    'gemini_inference_invalid_output',
+    providerResult?.provider_complete === false
+      ? 'Upstream reported an incomplete response.'
+      : 'Upstream stream ended without a completion marker.',
+  )
+  err.upstreamReason = 'incomplete_stream'
+  err.timing = timing.snapshot()
+  err.usage = usage
+  throw err
+}
+
+// Provider usage records may be sparse; absent counters are not zero deltas.
+function overlayProviderUsage(previous, providerResult) {
+  const normalized = usageFromProviderResult(providerResult)
+  if (!normalized) return previous
+  if (!previous) return normalized
+  const usage = { ...previous }
+  const raw = providerResult.usage
+  for (const key of ['input_tokens', 'output_tokens']) {
+    if (raw[key] != null) usage[key] = normalized[key]
+  }
+  if (raw.cache_read_input_tokens != null) {
+    usage.cache_read_tokens = normalized.cache_read_tokens
+    usage.cache_read_input_tokens = normalized.cache_read_input_tokens
+  }
+  if ((raw.cache_creation_input_tokens ?? raw.cached_write_tokens ?? raw.cachedWriteTokens) != null) {
+    usage.cache_creation_input_tokens = normalized.cache_creation_input_tokens
+  }
+  if (raw.thinking_tokens != null) usage.reasoning_tokens = normalized.reasoning_tokens
+  usage.total_tokens =
+    (usage.input_tokens || 0) +
+    (usage.output_tokens || 0) +
+    (usage.cache_read_tokens || 0) +
+    (usage.cache_creation_input_tokens || 0)
+  return usage
+}
+
 function usageFromProviderResult(pr) {
   const u = pr?.usage
   if (!u || typeof u !== 'object') return null
@@ -1210,6 +1268,11 @@ async function consumePassthroughStreamResponse(
   let protocolIncomplete = false
   let anthropicStopReason = ''
   let anthropicMessageStop = false
+  let anthropicStopFrame = null
+  let responsesDone = false
+  let chatDone = false
+  let chatFinishSeen = false
+  let responsesTerminal = false
   let sawChunk = false
   let committed = false
   let firstThinkingAt = 0
@@ -1223,6 +1286,7 @@ async function consumePassthroughStreamResponse(
   const pendingFrames = []
   const terminalFrames = []
   const anthropicBlocks = new Map()
+  const anthropicClosedBlocks = new Set()
   let anthropicMessageId = `msg_${crypto.randomBytes(10).toString('hex')}`
   const geminiParts = []
   let geminiResponseId = `resp_${crypto.randomBytes(10).toString('hex')}`
@@ -1271,6 +1335,7 @@ async function consumePassthroughStreamResponse(
   let contentTruncated = false
   let acceptedToolCount = 0
   let sawChatUsageChunk = false
+  let sawGeminiUsage = false
 
   const clipVisiblePiece = (piece) => {
     if (contentTruncated || !piece) return ''
@@ -1380,7 +1445,7 @@ async function consumePassthroughStreamResponse(
         try {
           const parsed = JSON.parse(dataText)
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            providerResult = parsed
+            providerResult = mergeStreamProviderResult(providerResult, parsed)
             if (typeof parsed.response_id === 'string' && parsed.response_id.trim()) {
               providerResponseId = parsed.response_id.trim()
             }
@@ -1389,8 +1454,7 @@ async function consumePassthroughStreamResponse(
                 typeof parsed.conversation_id === 'string' ? parsed.conversation_id : meta?.conversationId || '',
               awaitingToolResults: parsed.awaiting_tool_results === true || meta?.awaitingToolResults === true,
             }
-            const prUsage = usageFromProviderResult(parsed)
-            if (prUsage) usage = prUsage
+            usage = overlayProviderUsage(usage, providerResult)
           }
         } catch {}
       }
@@ -1606,6 +1670,7 @@ async function consumePassthroughStreamResponse(
       }
       if (evType === 'content_block_stop') {
         const idx = Number(payload?.index ?? 0)
+        anthropicClosedBlocks.add(idx)
         const tracked = anthropicBlocks.get(idx)
         if (tracked?.type === 'suppressed') return
         if (tracked?.tc && tracked.tc._partialJson) {
@@ -1686,8 +1751,8 @@ async function consumePassthroughStreamResponse(
       }
       if (evType === 'message_stop') {
         anthropicMessageStop = true
+        anthropicStopFrame = wireFrame
         sawFinish = true
-        pushDownstreamFrame(wireFrame, { isTerminal: true })
         return
       }
       pushDownstreamFrame(wireFrame)
@@ -1697,8 +1762,8 @@ async function consumePassthroughStreamResponse(
     if (wireProtocol === 'openai-responses') {
       if (!dataText) return
       if (dataText === '[DONE]') {
+        responsesDone = true
         sawFinish = true
-        pushDownstreamFrame('data: [DONE]\n\n', { isTerminal: true })
         return
       }
       let payload
@@ -2016,6 +2081,9 @@ async function consumePassthroughStreamResponse(
           }
           timing.observe({ type: 'message_delta', delta: { stop_reason: stopReason } }, now())
         }
+        responsesTerminal =
+          (evType === 'response.completed' && resp?.status === 'completed') ||
+          (evType === 'response.incomplete' && resp?.status === 'incomplete')
         protocolComplete = evType === 'response.completed' && resp?.status === 'completed'
         protocolIncomplete ||= !protocolComplete
         pushDownstreamFrame(frameToSend, { isTerminal: true })
@@ -2028,6 +2096,7 @@ async function consumePassthroughStreamResponse(
     if (wireProtocol === 'openai-chat') {
       if (!dataText) return
       if (dataText === '[DONE]') {
+        chatDone = true
         sawFinish = true
         if (includeUsage === true && !sawChatUsageChunk && usage) {
           const pTok = (usage.input_tokens || 0) + (usage.cache_read_tokens || 0)
@@ -2051,7 +2120,6 @@ async function consumePassthroughStreamResponse(
           sawChatUsageChunk = true
           pushDownstreamFrame(`data: ${JSON.stringify(synthUsageChunk)}\n\n`, { isTerminal: true })
         }
-        pushDownstreamFrame('data: [DONE]\n\n', { isTerminal: true })
         return
       }
       let payload
@@ -2269,6 +2337,7 @@ async function consumePassthroughStreamResponse(
 
         let effectiveChoiceFinish = choice?.finish_reason
         if (typeof effectiveChoiceFinish === 'string' && effectiveChoiceFinish) {
+          chatFinishSeen = true
           if (enforcedStopSequence) {
             effectiveChoiceFinish = 'stop'
           } else if (contentTruncated && stopReason === 'length') {
@@ -2356,6 +2425,7 @@ async function consumePassthroughStreamResponse(
     if (typeof chunk.modelVersion === 'string' && chunk.modelVersion.trim()) reportedModel = chunk.modelVersion.trim()
     const rawUsage = chunk.usageMetadata ?? chunk.usage_metadata
     if (rawUsage && typeof rawUsage === 'object') {
+      sawGeminiUsage = true
       const promptTokens = Number(rawUsage.promptTokenCount ?? rawUsage.prompt_token_count ?? 0)
       const cachedTokens = Number(rawUsage.cachedContentTokenCount ?? rawUsage.cached_content_token_count ?? 0)
       const cacheWriteTokens = Number(
@@ -2534,9 +2604,22 @@ async function consumePassthroughStreamResponse(
     }
     signal?.throwIfAborted()
     splitter.flush()
+  } catch (err) {
+    // Only an expected transport close after our own early stop is benign.
+    // Never swallow parser/tool-contract failures or client cancellation.
+    if (
+      !contentTruncated ||
+      signal?.aborted ||
+      !['ERR_STREAM_PREMATURE_CLOSE', 'ECONNRESET', 'ABORT_ERR'].includes(err?.code)
+    ) {
+      err.timing = timing.snapshot()
+      err.usage = usage
+      throw err
+    }
   } finally {
     signal?.removeEventListener('abort', onAbort)
   }
+  signal?.throwIfAborted()
 
   if (streamError) {
     const err = mapStreamFailure(streamError, response?.statusCode)
@@ -2545,7 +2628,28 @@ async function consumePassthroughStreamResponse(
     throw err
   }
 
+  const protocolEnded =
+    wireProtocol === 'anthropic'
+      ? anthropicMessageStop && Boolean(anthropicStopReason)
+      : wireProtocol === 'openai-chat'
+        ? chatDone && chatFinishSeen
+        : wireProtocol === 'openai-responses'
+          ? responsesTerminal
+          : sawFinish
+  assertStreamCompleted({ protocolEnded, providerResult, localStop: contentTruncated, timing, usage })
+
   const effectiveFinish = String(providerResult?.finish_reason || finishReason || '').toUpperCase()
+  if (!protocolEnded && !contentTruncated && providerResult?.provider_complete === true) {
+    // Provider completion can substitute for a missing wire terminal, but its
+    // explicit length/filter reason must survive downstream normalization.
+    if (['MAX_TOKENS', 'MAX_OUTPUT_TOKENS', 'LENGTH'].includes(effectiveFinish)) {
+      stopReason = 'length'
+      finishReason = wireProtocol === 'openai-chat' ? 'length' : 'MAX_TOKENS'
+    } else if (['SAFETY', 'CONTENT_FILTER', 'REFUSAL'].includes(effectiveFinish)) {
+      stopReason = 'filter'
+      finishReason = wireProtocol === 'openai-chat' ? 'content_filter' : 'SAFETY'
+    }
+  }
   const hasVisibleOutput =
     sawVisibleText ||
     enforcedStopSequence ||
@@ -2558,8 +2662,10 @@ async function consumePassthroughStreamResponse(
     !abnormalFinish &&
     !providerIncomplete &&
     toolContract.required &&
+    !(wireProtocol === 'openai-responses' && responsesObject?.status === 'incomplete') &&
+    !(wireProtocol === 'anthropic' && anthropicStopReason === 'pause_turn') &&
     toolCalls.length === 0 &&
-    (stopReason === 'stop' || (!sawFinish && collectedText))
+    stopReason === 'stop'
   ) {
     throw toolFailure('gemini_tool_call_required', FAILURES.gemini_tool_call_required[1])
   }
@@ -2580,8 +2686,9 @@ async function consumePassthroughStreamResponse(
     flushCommit()
   }
 
+  const synthesizeTerminal = wantStream && !protocolEnded
   let passthroughJson = null
-  if (!wantStream) {
+  if (!wantStream || (synthesizeTerminal && wireProtocol === 'openai-responses')) {
     if (wireProtocol === 'anthropic') {
       const content = []
       const sortedIndices = [...anthropicBlocks.keys()].sort((a, b) => a - b)
@@ -2674,6 +2781,9 @@ async function consumePassthroughStreamResponse(
           status:
             !enforcedStopSequence && (stopReason === 'length' || stopReason === 'filter') ? 'incomplete' : 'completed',
           model: reportedModel || model,
+          ...(!enforcedStopSequence && (stopReason === 'length' || stopReason === 'filter')
+            ? { incomplete_details: { reason: stopReason === 'length' ? 'max_output_tokens' : 'content_filter' } }
+            : {}),
           output,
           output_text: collectedText,
           usage: {
@@ -2738,8 +2848,10 @@ async function consumePassthroughStreamResponse(
             message,
             finish_reason: enforcedStopSequence
               ? 'stop'
-              : finishReason ||
-                (chatLegacyFunction ? 'function_call' : effectiveChatTools.length ? 'tool_calls' : 'stop'),
+              : stopReason === 'length'
+                ? 'length'
+                : finishReason ||
+                  (chatLegacyFunction ? 'function_call' : effectiveChatTools.length ? 'tool_calls' : 'stop'),
           },
         ],
         usage: {
@@ -2778,6 +2890,127 @@ async function consumePassthroughStreamResponse(
     }
   }
 
+  if (synthesizeTerminal) {
+    // Only reached after completion was proven by a local stop or provider
+    // result. A bare EOF must never manufacture a successful terminal.
+    const sse = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+    if (wireProtocol === 'anthropic') {
+      for (const [index, block] of anthropicBlocks) {
+        if (block.type !== 'suppressed' && !anthropicClosedBlocks.has(index)) {
+          terminalFrames.push(sse('content_block_stop', { index }))
+        }
+      }
+      if (!anthropicStopReason)
+        terminalFrames.push(
+          sse('message_delta', {
+            delta: {
+              stop_reason: enforcedStopSequence
+                ? 'stop_sequence'
+                : stopReason === 'length'
+                  ? 'max_tokens'
+                  : stopReason === 'filter'
+                    ? 'refusal'
+                    : toolCalls.length
+                      ? 'tool_use'
+                      : 'end_turn',
+              stop_sequence: matchedStopSeq,
+            },
+            usage: {
+              input_tokens: usage?.input_tokens || 0,
+              output_tokens: usage?.output_tokens || 0,
+              ...(usage?.cache_read_input_tokens ? { cache_read_input_tokens: usage.cache_read_input_tokens } : {}),
+            },
+          }),
+        )
+    } else if (wireProtocol === 'openai-chat') {
+      if (!chatFinishSeen)
+        terminalFrames.push(
+          `data: ${JSON.stringify({
+            id: chatId,
+            object: 'chat.completion.chunk',
+            model: reportedModel || model,
+            choices: [
+              {
+                index: 0,
+                delta: {},
+                finish_reason:
+                  stopReason === 'length'
+                    ? 'length'
+                    : stopReason === 'filter'
+                      ? 'content_filter'
+                      : toolCalls.length
+                        ? 'tool_calls'
+                        : 'stop',
+              },
+            ],
+          })}\n\n`,
+        )
+      if (includeUsage === true && !sawChatUsageChunk && usage) {
+        const input = (usage.input_tokens || 0) + (usage.cache_read_tokens || 0)
+        const output = usage.output_tokens || 0
+        terminalFrames.push(
+          `data: ${JSON.stringify({
+            id: chatId,
+            object: 'chat.completion.chunk',
+            model: reportedModel || model,
+            choices: [],
+            usage: {
+              prompt_tokens: input,
+              completion_tokens: output,
+              total_tokens: input + output,
+              ...(usage.cache_read_tokens ? { prompt_tokens_details: { cached_tokens: usage.cache_read_tokens } } : {}),
+              ...(usage.reasoning_tokens
+                ? { completion_tokens_details: { reasoning_tokens: usage.reasoning_tokens } }
+                : {}),
+            },
+          })}\n\n`,
+        )
+      }
+    } else if (wireProtocol === 'openai-responses') {
+      if (stopReason === 'length') passthroughJson.incomplete_details = { reason: 'max_output_tokens' }
+      if (stopReason === 'filter') passthroughJson.incomplete_details = { reason: 'content_filter' }
+      terminalFrames.push(
+        sse(passthroughJson.status === 'incomplete' ? 'response.incomplete' : 'response.completed', {
+          response: passthroughJson,
+        }),
+      )
+    } else {
+      terminalFrames.push(
+        `data: ${JSON.stringify({
+          candidates: [
+            {
+              index: 0,
+              content: { role: 'model', parts: [] },
+              finishReason: stopReason === 'length' ? 'MAX_TOKENS' : stopReason === 'filter' ? 'SAFETY' : 'STOP',
+            },
+          ],
+          ...(!sawGeminiUsage && usage
+            ? {
+                usageMetadata: {
+                  promptTokenCount: (usage.input_tokens || 0) + (usage.cache_read_tokens || 0),
+                  candidatesTokenCount: Math.max(0, (usage.output_tokens || 0) - (usage.reasoning_tokens || 0)),
+                  totalTokenCount: usage.total_tokens || 0,
+                  ...(usage.cache_read_tokens ? { cachedContentTokenCount: usage.cache_read_tokens } : {}),
+                  ...(usage.reasoning_tokens ? { thoughtsTokenCount: usage.reasoning_tokens } : {}),
+                },
+              }
+            : {}),
+        })}\n\n`,
+      )
+    }
+  }
+
+  if (wantStream && wireProtocol === 'anthropic' && (anthropicMessageStop || synthesizeTerminal)) {
+    terminalFrames.push(anthropicStopFrame || 'event: message_stop\ndata: {"type":"message_stop"}\n\n')
+  }
+  if (
+    wantStream &&
+    ((wireProtocol === 'openai-chat' && (chatDone || synthesizeTerminal)) ||
+      (wireProtocol === 'openai-responses' && responsesDone))
+  ) {
+    terminalFrames.push('data: [DONE]\n\n')
+  }
+
   const finalResponsesId = providerResponseId || responsesId
   const result = {
     id:
@@ -2808,7 +3041,7 @@ async function consumePassthroughStreamResponse(
     meta,
     providerResult,
     passthroughHandled: wantStream,
-    passthroughJson,
+    passthroughJson: wantStream ? null : passthroughJson,
     usage: usage || {
       input_tokens: 0,
       output_tokens: 0,
@@ -2849,7 +3082,18 @@ async function consumeStreamResponse(
   let streamError = null
   let sawChunk = false
   let earlyStopped = false
+  let streamProviderResult = parseProviderResultHeader(response.headers)
+  let observedUsage = usageFromProviderResult(streamProviderResult)
+  let pendingProviderUsage = null
   const emit = (event) => {
+    if (event?.kind === 'provider_result') {
+      streamProviderResult = mergeStreamProviderResult(streamProviderResult, event.providerResult)
+      pendingProviderUsage = usageFromProviderResult(event.providerResult) ? event.providerResult : null
+    } else if (event?.kind === 'usage') {
+      observedUsage = pendingProviderUsage ? overlayProviderUsage(observedUsage, pendingProviderUsage) : event.usage
+      pendingProviderUsage = null
+      event = { ...event, usage: observedUsage }
+    }
     const at = now()
     if (event?.kind === 'start') {
       timing.observe({ type: 'message_start' }, at)
@@ -2881,9 +3125,13 @@ async function consumeStreamResponse(
   })
   const splitter = createSseFrameSplitter((frame) => {
     if (earlyStopped) return
-    decoder.decodeSseFrame(frame, (ev) => {
+    const kind = decoder.decodeSseFrame(frame, (ev) => {
       if (!earlyStopped) restore.push(ev, emit)
     })
+    // Gemini can report usage before a finish marker; the decoder buffers that
+    // event until completion. Keep its counters even if the next frame is a
+    // sparse provider result or a transport failure.
+    if (kind === 'chunk' && decoder.usage) observedUsage = decoder.usage
   })
   const onAbort = () => {
     try {
@@ -2911,13 +3159,17 @@ async function consumeStreamResponse(
       restore.flush(emit)
     }
   } catch (err) {
-    if (!earlyStopped) throw err
+    if (!earlyStopped || signal?.aborted) {
+      err.timing = timing.snapshot()
+      err.usage = observedUsage || decoder.usage || collector.result().usage
+      throw err
+    }
   } finally {
     signal?.removeEventListener('abort', onAbort)
   }
+  signal?.throwIfAborted()
   const result = collector.result()
-  const headerProviderResult = parseProviderResultHeader(response.headers)
-  const effectiveProviderResult = result.providerResult || headerProviderResult || null
+  const effectiveProviderResult = streamProviderResult
   if (effectiveProviderResult && !result.meta) {
     result.meta = {
       conversationId:
@@ -2929,18 +3181,29 @@ async function consumeStreamResponse(
       awaitingToolResults: effectiveProviderResult.awaiting_tool_results === true,
     }
   }
-  const prUsage = usageFromProviderResult(effectiveProviderResult)
-  if (
-    prUsage &&
-    (!result.usage || ((result.usage.input_tokens || 0) === 0 && (result.usage.output_tokens || 0) === 0))
-  ) {
-    result.usage = prUsage
-  }
+  result.usage = overlayProviderUsage(observedUsage || result.usage, effectiveProviderResult)
   if (streamError) {
     const err = mapStreamFailure(streamError, response?.statusCode)
     err.timing = timing.snapshot()
     err.usage = result.usage
     throw err
+  }
+  assertStreamCompleted({
+    protocolEnded: decoder.sawFinish,
+    providerResult: effectiveProviderResult,
+    localStop: earlyStopped,
+    timing,
+    usage: result.usage,
+  })
+  if (!decoder.sawFinish && !earlyStopped && effectiveProviderResult?.provider_complete === true) {
+    const finish = String(effectiveProviderResult.finish_reason || '').toUpperCase()
+    if (['MAX_TOKENS', 'MAX_OUTPUT_TOKENS', 'LENGTH'].includes(finish)) {
+      result.stopReason = 'length'
+      result.finishReason = 'MAX_TOKENS'
+    } else if (['SAFETY', 'CONTENT_FILTER', 'REFUSAL'].includes(finish)) {
+      result.stopReason = 'filter'
+      result.finishReason = 'SAFETY'
+    }
   }
   const hasVisibleOutput =
     Boolean(result.text && result.text.trim()) ||
@@ -2961,7 +3224,7 @@ async function consumeStreamResponse(
     !providerIncomplete &&
     requiresToolCall &&
     result.toolCalls.length === 0 &&
-    (result.stopReason === 'stop' || (!result.sawFinish && result.text))
+    result.stopReason === 'stop'
   ) {
     const message = requiredChoice.startsWith('name:')
       ? `Upstream completed without calling required function "${requiredChoice.slice(5)}".`
@@ -2986,6 +3249,9 @@ async function consumeStreamResponse(
     throw err
   }
   if (!result.sawFinish) {
+    if (effectiveProviderResult?.provider_complete === true) {
+      onEvent?.({ kind: 'stop', finishReason: result.finishReason, stopReason: result.stopReason })
+    }
     timing.observe({ type: 'message_stop' }, now())
   }
   return { ...result, providerResult: effectiveProviderResult, timing: timing.snapshot() }
