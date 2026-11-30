@@ -2,7 +2,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   mapUpstreamError,
+  passthroughUpstreamError,
+  rewriteClient503To429,
   rewritePoolErrorForClient,
+  classify503Subcategory,
   poolErrorKind,
   retryAfterSeconds,
   isWrapConnectionError,
@@ -19,6 +22,7 @@ import {
   sanitizeErrorDetailsForLog,
   resolveLoggedErrorCode,
   extractErrorLogFields,
+  CLIENT_OVERLOAD_429_MESSAGE,
   CLIENT_POOL_BUSY_MESSAGE,
   CLIENT_POOL_UNAVAILABLE_MESSAGE,
 } from '../../src/lib/core/errors.mjs'
@@ -704,5 +708,398 @@ test('#1845: sanitizeErrorDetailsForLog, extractErrorLogFields, and resolveLogge
       fallbackCode: 'upstream_error',
     }),
     'tool_turn_expired',
+  )
+})
+
+test('Step 4 ERR-* matrix: Antigravity V2 worker error taxonomy, failoverable honors, and 404 conversation_not_found', async () => {
+  const { createGeminiPublicHandler } = await import('../../src/lib/gemini/routes.mjs')
+  const { createGeminiScheduler } = await import('../../src/lib/gemini/scheduler.mjs')
+  const { createMockSchedulerRuntime } = await import('../helpers/mock-scheduler-runtime.mjs')
+  const { FULL_GEMINI_CAPABILITIES } = await import('../../src/lib/protocol/gemini-convert.mjs')
+
+  let envBehavior = () => ({ status: 200 })
+  const circuitFailures = []
+  const switchCalls = []
+  const baseRt = createMockSchedulerRuntime()
+  const runtime = {
+    ...baseRt,
+    async acquireNode(params) {
+      return {
+        lease_id: `lease_${Date.now()}_${Math.random()}`,
+        selected_node: { node_type: 'gemini_env', node_id: 'env-err-a', node_key: 'gemini_env:env-err-a' },
+        explain: { affinity: { why: params.sessionId ? 'session_sticky' : 'score' } },
+      }
+    },
+    async switchNode(leaseId, payload) {
+      switchCalls.push(payload)
+      return {
+        lease_id: `${leaseId}_sw`,
+        selected_node: { node_type: 'gemini_env', node_id: 'env-err-b', node_key: 'gemini_env:env-err-b' },
+        explain: { affinity: { why: 'failover' } },
+      }
+    },
+  }
+
+  const directCalls = []
+  const directClient = {
+    async resolveTarget({ id }) {
+      return {
+        kind: 'session',
+        socketPath: `/tmp/${id}.sock`,
+        token: 't'.repeat(32),
+        envId: id,
+        accountRoute: true,
+        capabilities: [
+          ...FULL_GEMINI_CAPABILITIES,
+          'acp_admission_v1',
+          'error_failoverable_v1',
+          'provider_result_v2',
+          'internal_openai_chat_wire_v1',
+          'internal_openai_responses_wire_v1',
+        ],
+        protocolCapabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-responses', 'openai-chat'],
+          acp_admission_v1: true,
+          error_failoverable_v1: true,
+          provider_result_v2: true,
+        },
+      }
+    },
+    async openDirectStream(target, opts) {
+      directCalls.push({ envId: target.envId, opts })
+      return envBehavior(target.envId, opts)
+    },
+    async cancelDirectTurn() {},
+    invalidate() {},
+  }
+
+  const makeOkChatRes = (text = 'recovered-on-b') => ({
+    ok: true,
+    res: {
+      statusCode: 200,
+      headers: { 'content-type': 'text/event-stream' },
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from(
+          `data: ${JSON.stringify({ id: 'cmpl_1', object: 'chat.completion.chunk', model: 'gemini-4-neon', choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\nevent: kin_provider_result\ndata: ${JSON.stringify({ visible_output: true, provider_complete: true, finish_reason: 'stop', usage: { input_tokens: 8, output_tokens: 3 } })}\n\n`,
+        )
+      },
+      destroy() {},
+    },
+  })
+
+  const scheduler = createGeminiScheduler({
+    schedulerRuntime: runtime,
+    poolScheduler: {
+      unitCircuit: {
+        stateOf: () => ({ state: 'closed' }),
+        recordFailure: (k) => circuitFailures.push(k),
+        recordSuccess: () => {},
+        releaseProbe: () => {},
+      },
+    },
+    callHost: async (op, payload) => {
+      if (op === 'list') {
+        return {
+          payload_state: 'installed',
+          environments: ['env-err-a', 'env-err-b'].map((id) => ({
+            id,
+            proxy_id: `px-${id}`,
+            auth_state: 'authorized',
+            auth_method: 'oauth',
+            models_discovered: true,
+            models: ['gemini-4-neon'],
+            capabilities: [...FULL_GEMINI_CAPABILITIES],
+          })),
+        }
+      }
+      if (op === 'get') return { id: payload.id, proxy_id: `px-${payload.id}`, auth_method: 'oauth' }
+      throw new Error(`unexpected ${op}`)
+    },
+    callHostStream: async () => {
+      throw new Error('should use directClient')
+    },
+    resolveProxy: () => 'socks5h://127.0.0.1:1080',
+    directClient,
+  })
+
+  const handler = createGeminiPublicHandler({
+    json: (res, status, body) => {
+      res.statusCode = status
+      res.payload = body
+    },
+    readBody: async (req) => req.body,
+    scheduler,
+  })
+
+  const invoke = async (url, body) => {
+    const res = {
+      statusCode: 200,
+      headers: {},
+      payload: null,
+      setHeader(k, v) {
+        this.headers[k.toLowerCase()] = v
+      },
+      writeHead(s) {
+        this.statusCode = s
+      },
+      write() {},
+      end() {},
+      once() {},
+    }
+    await handler(
+      {
+        method: 'POST',
+        url,
+        headers: {},
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key-err-v2', group_type: 'gemini' },
+        body,
+        once() {},
+      },
+      res,
+    )
+    return res
+  }
+
+  // ERR-01: Pre-dispatch 400 (unsupported PDF media) -> 0 directCalls, 0 circuitFailures
+  directCalls.length = 0
+  circuitFailures.length = 0
+  const rPdf = await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: false,
+    messages: [
+      {
+        role: 'user',
+        content: [{ type: 'file', file: { file_data: 'data:application/pdf;base64,JVBERi0xLjQK' } }],
+      },
+    ],
+  })
+  assert.equal(rPdf.statusCode, 400)
+  assert.equal(directCalls.length, 0)
+  assert.equal(circuitFailures.length, 0)
+
+  // ERR-02: Missing previous_response_id delta -> 404 conversation_not_found, x-should-retry: false, 0 directCalls
+  const rNotFound = await invoke('/v1/responses', {
+    model: 'gemini-4-neon',
+    stream: false,
+    previous_response_id: 'resp_missing_999',
+    input: 'delta turn only',
+  })
+  assert.equal(rNotFound.statusCode, 404)
+  assert.equal(rNotFound.payload?.error?.code, 'conversation_not_found')
+  assert.equal(rNotFound.headers['x-should-retry'], 'false')
+  assert.equal(directCalls.length, 0)
+  assert.equal(circuitFailures.length, 0)
+
+  // ERR-03: acp_models_uninitialized (503, failoverable: true) -> switches to env-err-b without tripping circuit
+  switchCalls.length = 0
+  envBehavior = (envId) => {
+    if (envId === 'env-err-a') {
+      const err = new Error('ACP model catalog still warming up')
+      err.status = 503
+      err.upstreamStatus = 503
+      err.code = 'gemini_upstream_unavailable'
+      err.workerCode = 'acp_models_uninitialized'
+      err.retryable = true
+      err.failoverable = true
+      return { ok: false, fallback: false, error: err }
+    }
+    return makeOkChatRes('from-b-after-warmup')
+  }
+  const rWarmup = await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: false,
+    messages: [{ role: 'user', content: 'hello' }],
+  })
+  assert.equal(rWarmup.statusCode, 200)
+  assert.equal(rWarmup.payload.choices[0].message.content, 'from-b-after-warmup')
+  assert.equal(switchCalls.length, 1)
+  assert.equal(circuitFailures.length, 0)
+
+  // ERR-04: acp_builtin_tool_denied (502, failoverable: false, tripCircuit: false) -> stops after 1 attempt, 0 switches, 0 circuitFailures
+  directCalls.length = 0
+  switchCalls.length = 0
+  envBehavior = () => {
+    const err = new Error('ACP built-in host tool denied')
+    err.status = 502
+    err.upstreamStatus = 502
+    err.code = 'gemini_inference_invalid_output'
+    err.workerCode = 'acp_builtin_tool_denied'
+    err.retryable = false
+    err.failoverable = false
+    err.tripCircuit = false
+    return { ok: false, fallback: false, error: err }
+  }
+  const rDenied = await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: false,
+    messages: [{ role: 'user', content: 'hello' }],
+  })
+  assert.equal(rDenied.statusCode, 502)
+  assert.equal(directCalls.length, 1)
+  assert.equal(switchCalls.length, 0)
+  assert.equal(circuitFailures.length, 0)
+
+  // ERR-04b: bridge_disconnected (502, failoverable: true) -> switches to env-err-b without tripping circuit
+  directCalls.length = 0
+  switchCalls.length = 0
+  envBehavior = (envId) => {
+    if (envId === 'env-err-a') {
+      const err = new Error('ACP stdio bridge disconnected')
+      err.status = 502
+      err.upstreamStatus = 502
+      err.code = 'gemini_inference_failed'
+      err.workerCode = 'bridge_disconnected'
+      err.bridgeDisconnected = true
+      err.retryable = false
+      err.failoverable = true
+      err.tripCircuit = false
+      return { ok: false, fallback: false, error: err }
+    }
+    return makeOkChatRes('from-b-after-bridge-disconnect')
+  }
+  const rBridge = await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: false,
+    messages: [{ role: 'user', content: 'hello' }],
+  })
+  assert.equal(rBridge.statusCode, 200)
+  assert.equal(rBridge.payload.choices[0].message.content, 'from-b-after-bridge-disconnect')
+  assert.equal(switchCalls.length, 1)
+  assert.equal(circuitFailures.length, 0)
+
+  // ERR-05: partial_output_nonretryable (409/502, retryable: false, failoverable: false) -> stops immediately after 1 attempt
+  directCalls.length = 0
+  switchCalls.length = 0
+  envBehavior = () => {
+    const err = new Error('Partial provider output interrupted')
+    err.status = 502
+    err.upstreamStatus = 409
+    err.code = 'gemini_inference_invalid_output'
+    err.workerCode = 'partial_output_nonretryable'
+    err.retryable = false
+    err.failoverable = false
+    err.tripCircuit = false
+    return { ok: false, fallback: false, error: err }
+  }
+  const rPartial = await invoke('/v1/chat/completions', {
+    model: 'gemini-4-neon',
+    stream: false,
+    messages: [{ role: 'user', content: 'hello' }],
+  })
+  assert.equal(rPartial.statusCode, 502)
+  assert.equal(directCalls.length, 1)
+  assert.equal(switchCalls.length, 0)
+  assert.equal(circuitFailures.length, 0)
+})
+
+test('Requirement 4: 503 sub-categorization, log field sanitization, and client 429 rewrite vs panel diagnostics', () => {
+  const contErr = mapUpstreamError(503, {
+    type: 'error',
+    error: {
+      type: 'continuation_storage_error',
+      message:
+        'write /var/lib/kin-slot/continuations.db failed: ENOSPC: no space left on device (Bearer sk-ant-secret123)',
+    },
+  })
+  assert.equal(contErr.status, 503)
+  assert.equal(contErr.body.error.code, 'continuation_storage_error')
+  assert.equal(contErr.body.error.details.sub_category, 'continuation_storage_error')
+  assert.equal(contErr.body.error.details.source, 'local_slot_storage')
+  assert.match(contErr.body.error.details.root_cause, /continuation storage unavailable/i)
+  assert.doesNotMatch(contErr.body.error.details.root_cause, /sk-ant-secret123/)
+
+  // ph24 case: crag-v2 tool grant WAL failure returned as 503 overloaded_error must NOT map to 529 upstream_overloaded
+  const walErr = mapUpstreamError(503, {
+    type: 'error',
+    error: {
+      type: 'overloaded_error',
+      message: 'failed to append tool grant WAL: No space left on device',
+    },
+  })
+  assert.equal(walErr.status, 503)
+  assert.equal(walErr.body.error.code, 'tool_grant_storage_error')
+  assert.equal(walErr.body.error.details.sub_category, 'tool_grant_storage_error')
+  assert.equal(walErr.body.error.details.source, 'local_slot_storage')
+
+  const queueErr = mapUpstreamError(503, {
+    type: 'error',
+    error: { type: 'overloaded_error', message: 'runtime queue is full' },
+  })
+  assert.equal(queueErr.status, 503)
+  assert.equal(queueErr.body.error.code, 'runtime_queue_full')
+  assert.equal(queueErr.body.error.details.source, 'local_kernel_queue')
+
+  const procExit = mapUpstreamError(503, {
+    type: 'error',
+    error: { type: 'process_error', message: 'crag-v2 exited with code 137' },
+  })
+  assert.equal(procExit.status, 503)
+  assert.equal(procExit.body.error.code, 'worker_process_exit')
+  assert.equal(procExit.body.error.details.sub_category, 'worker_process_exit')
+
+  const provOverloaded = mapUpstreamError(503, {
+    type: 'error',
+    error: { type: 'overloaded_error', message: 'upstream provider overloaded' },
+  })
+  assert.equal(provOverloaded.status, 503)
+  assert.equal(provOverloaded.body.error.code, 'provider_overloaded')
+  assert.equal(provOverloaded.body.error.details.sub_category, 'provider_overloaded')
+
+  const upstream503 = mapUpstreamError(503, {
+    type: 'error',
+    error: { type: 'api_error', message: 'backend temporary unavailable' },
+  })
+  assert.equal(upstream503.status, 503)
+  assert.equal(upstream503.body.error.code, 'upstream_server_error')
+  assert.equal(upstream503.body.error.details.sub_category, 'upstream_server_error')
+
+  const noAccount = classify503Subcategory({
+    status: 503,
+    code: 'no_available_account',
+    message: 'No eligible Claude accounts remain',
+  })
+  assert.equal(noAccount.subCategory, 'no_available_account')
+
+  // Strict passthrough treats slot storage/WAL faults as local gateway errors
+  const strictCont = passthroughUpstreamError(503, {
+    type: 'error',
+    error: { type: 'continuation_storage_error', message: 'ENOSPC' },
+  })
+  assert.equal(strictCont.status, 503)
+  assert.equal(strictCont.body.error.code, 'continuation_storage_error')
+
+  // Diagnostic vs client inference rewrite
+  const diagnostic = rewriteClient503To429(contErr, { panelDiagnostics: true })
+  assert.equal(diagnostic.status, 503)
+  assert.equal(diagnostic.body.error.code, 'continuation_storage_error')
+
+  const clientMapped = rewriteClient503To429(contErr, { panelDiagnostics: false })
+  assert.equal(clientMapped.status, 429)
+  assert.equal(clientMapped.body.error.type, 'overloaded_error')
+  assert.equal(clientMapped.body.error.code, 'continuation_storage_error')
+  assert.equal(clientMapped.body.error.message, CLIENT_OVERLOAD_429_MESSAGE)
+  assert.equal(clientMapped.body.error.details, undefined)
+  assert.ok(clientMapped.retryAfterSec >= 1)
+
+  // Non-503 contracts (e.g. 529 pool_overloaded) remain intact
+  const native529 = mapUpstreamError(529, { error: { type: 'overloaded_error', message: 'busy' } })
+  assert.equal(rewriteClient503To429(native529, { panelDiagnostics: false }).status, 529)
+
+  // Log extractor and resolver preserve specific sub-category instead of generic overloaded_error/upstream_error
+  const walLog = extractErrorLogFields({
+    status: 503,
+    body: { type: 'error', error: { type: 'overloaded_error', message: 'failed to append tool grant WAL: ENOSPC' } },
+  })
+  assert.equal(walLog.error_details.sub_category, 'tool_grant_storage_error')
+  assert.equal(
+    resolveLoggedErrorCode({
+      explicitCode: null,
+      mappedCode: 'tool_grant_storage_error',
+      upstreamType: walLog.upstream_type,
+      subCategory: walLog.error_details.sub_category,
+      fallbackCode: 'upstream_error',
+    }),
+    'tool_grant_storage_error',
   )
 })
