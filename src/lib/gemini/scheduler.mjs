@@ -1,3 +1,4 @@
+import { createResponsesOutputCollector } from './responses-output.mjs'
 import { normalizeCragGeminiNativePrompt } from './native-prompt.mjs'
 import {
   createGeminiInferenceEvidence,
@@ -897,6 +898,9 @@ function mergeStreamProviderResult(previous, next) {
   if (!previous) return next
   if (!next) return previous
   const merged = { ...previous, ...next }
+  if (ABNORMAL_FINISH_REASONS.has(String(previous.finish_reason || '').toUpperCase())) {
+    merged.finish_reason = previous.finish_reason
+  }
   if (previous.usage && next.usage) merged.usage = { ...previous.usage, ...next.usage }
   for (const key of ['provider_complete', 'visible_output']) {
     if (previous[key] === false || next[key] === false) merged[key] = false
@@ -904,8 +908,9 @@ function mergeStreamProviderResult(previous, next) {
   return merged
 }
 
-function assertStreamCompleted({ protocolEnded, providerResult, localStop, timing, usage }) {
+function assertStreamCompleted({ protocolEnded, protocolInvalid = false, providerResult, localStop, timing, usage }) {
   if (
+    !protocolInvalid &&
     providerResult?.provider_complete !== false &&
     (localStop || protocolEnded || providerResult?.provider_complete === true)
   )
@@ -913,9 +918,11 @@ function assertStreamCompleted({ protocolEnded, providerResult, localStop, timin
   const err = fail(
     502,
     'gemini_inference_invalid_output',
-    providerResult?.provider_complete === false
-      ? 'Upstream reported an incomplete response.'
-      : 'Upstream stream ended without a completion marker.',
+    protocolInvalid
+      ? 'Upstream returned a contradictory completion marker.'
+      : providerResult?.provider_complete === false
+        ? 'Upstream reported an incomplete response.'
+        : 'Upstream stream ended without a completion marker.',
   )
   err.upstreamReason = 'incomplete_stream'
   err.timing = timing.snapshot()
@@ -1273,6 +1280,8 @@ async function consumePassthroughStreamResponse(
   let chatDone = false
   let chatFinishSeen = false
   let responsesTerminal = false
+  let protocolInvalid = false
+  let wireAbnormalFinish = null
   let sawChunk = false
   let committed = false
   let firstThinkingAt = 0
@@ -1296,6 +1305,7 @@ async function consumePassthroughStreamResponse(
   const responsesSuppressedOutputIndices = new Set()
   const responsesToolNamesByIdx = new Map()
   const responsesOutputItems = []
+  const responsesOutputCollector = createResponsesOutputCollector()
   let chatId = `chatcmpl_${crypto.randomBytes(10).toString('hex')}`
   let chatCreated = null
   const chatToolCallsByIdx = new Map()
@@ -1436,39 +1446,62 @@ async function consumePassthroughStreamResponse(
     }
   }
 
+  const trackResponsesOutput = (action) => {
+    try {
+      return action()
+    } catch {
+      streamError ||= {
+        status: 502,
+        code: 'gemini_inference_invalid_output',
+        message: 'Inconsistent Responses output item.',
+      }
+      return null
+    }
+  }
+
+  const parseNativePayload = (dataText) => {
+    try {
+      const payload = JSON.parse(dataText)
+      if (payload && typeof payload === 'object' && !Array.isArray(payload)) return payload
+    } catch {}
+    // Retain the first explicit failure and never expose malformed upstream data.
+    streamError ||= {
+      status: 502,
+      code: 'gemini_inference_invalid_output',
+      message: 'Invalid JSON object in upstream SSE frame.',
+    }
+    return null
+  }
+
   const handleFrame = (rawFrame) => {
     const trimmedFrame = String(rawFrame || '')
     if (!trimmedFrame.trim()) return
     const { eventName, dataText } = parseRawSseFrameMeta(trimmedFrame)
     if (eventName === 'kin_provider_result') {
-      if (dataText) {
-        try {
-          const parsed = JSON.parse(dataText)
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            providerResult = mergeStreamProviderResult(providerResult, parsed)
-            if (typeof parsed.response_id === 'string' && parsed.response_id.trim()) {
-              providerResponseId = parsed.response_id.trim()
-            }
-            meta = {
-              conversationId:
-                typeof parsed.conversation_id === 'string' ? parsed.conversation_id : meta?.conversationId || '',
-              awaitingToolResults: parsed.awaiting_tool_results === true || meta?.awaitingToolResults === true,
-            }
-            usage = overlayProviderUsage(usage, providerResult)
-          }
-        } catch {}
+      const parsed = parseNativePayload(dataText)
+      if (!parsed) return
+      providerResult = mergeStreamProviderResult(providerResult, parsed)
+      if (typeof parsed.response_id === 'string' && parsed.response_id.trim()) {
+        providerResponseId = parsed.response_id.trim()
       }
+      meta = {
+        conversationId:
+          typeof parsed.conversation_id === 'string' ? parsed.conversation_id : meta?.conversationId || '',
+        awaitingToolResults: parsed.awaiting_tool_results === true || meta?.awaitingToolResults === true,
+      }
+      usage = overlayProviderUsage(usage, parsed)
+      return
+    }
+
+    if ((!dataText || dataText === '[DONE]') && (eventName === 'error' || eventName === 'response.failed')) {
+      parseNativePayload(dataText)
       return
     }
 
     if (wireProtocol === 'anthropic') {
       if (!dataText || dataText === '[DONE]') return
-      let payload
-      try {
-        payload = JSON.parse(dataText)
-      } catch {
-        return
-      }
+      const payload = parseNativePayload(dataText)
+      if (!payload) return
       const evType = eventName || String(payload?.type || '')
       if (evType === 'error') {
         if (!streamError) {
@@ -1766,12 +1799,8 @@ async function consumePassthroughStreamResponse(
         sawFinish = true
         return
       }
-      let payload
-      try {
-        payload = JSON.parse(dataText)
-      } catch {
-        return
-      }
+      const payload = parseNativePayload(dataText)
+      if (!payload) return
       const evType = eventName || String(payload?.type || '')
       if (evType === 'error' || evType === 'response.failed') {
         if (!streamError) {
@@ -1886,6 +1915,7 @@ async function consumePassthroughStreamResponse(
         const delta = clipVisiblePiece(rawDelta)
         if (!delta) return
         collectedText += delta
+        trackResponsesOutput(() => responsesOutputCollector.text(payload, delta))
         const substantive = delta.trim().length > 0
         if (substantive) {
           sawVisibleText = true
@@ -1898,6 +1928,7 @@ async function consumePassthroughStreamResponse(
       if (evType === 'response.output_text.done') {
         const rawDone = typeof payload?.text === 'string' ? payload.text : ''
         const doneText = contentTruncated ? collectedText : rawDone
+        trackResponsesOutput(() => responsesOutputCollector.text(payload, doneText, true))
         if (doneText.trim()) {
           sawVisibleText = true
           if (!collectedText) collectedText = doneText
@@ -1930,6 +1961,13 @@ async function consumePassthroughStreamResponse(
         const outIdx = payload?.output_index
         if (Number.isInteger(outIdx) && responsesSuppressedOutputIndices.has(outIdx)) return
         let frameToSend = wireFrame
+        const field = evType.startsWith('response.function_call_arguments') ? 'arguments' : 'input'
+        const done = evType.endsWith('.done')
+        const piece = done ? payload?.[field] : payload?.delta
+        if (typeof piece === 'string') {
+          const tracked = trackResponsesOutput(() => responsesOutputCollector.arguments(payload, field, piece, done))
+          if (tracked) sanitizeResponsesItem(tracked, outIdx)
+        }
         const tName = Number.isInteger(outIdx) ? responsesToolNamesByIdx.get(outIdx) || '' : ''
         if (evType === 'response.function_call_arguments.done' && typeof payload?.arguments === 'string' && tName) {
           const restoredArgs = restoreJsonStr(tName, payload.arguments)
@@ -1950,6 +1988,11 @@ async function consumePassthroughStreamResponse(
         const outIdx = Number.isInteger(payload?.output_index) ? payload.output_index : null
         const res = sanitizeResponsesItem(payload?.item, outIdx)
         if (res.kind === 'suppressed') return
+        if (contentTruncated && payload?.item?.type === 'message') {
+          if (outIdx != null) responsesSuppressedOutputIndices.add(outIdx)
+          return
+        }
+        trackResponsesOutput(() => responsesOutputCollector.record(res.item, outIdx))
         const frameToSend =
           res.item !== payload?.item ? formatRespFrame(evType, { ...payload, item: res.item }) : wireFrame
         if (res.kind === 'reasoning') {
@@ -1959,10 +2002,6 @@ async function consumePassthroughStreamResponse(
         if (res.kind === 'tool') {
           timing.observe({ type: 'content_block_delta', delta: { type: 'text_delta', text: 'x' } }, now())
           pushDownstreamFrame(frameToSend, { substantive: true })
-          return
-        }
-        if (contentTruncated && payload?.item?.type === 'message') {
-          if (outIdx != null) responsesSuppressedOutputIndices.add(outIdx)
           return
         }
         pushDownstreamFrame(frameToSend)
@@ -1980,7 +2019,12 @@ async function consumePassthroughStreamResponse(
             content: item.content.map((p) => (typeof p?.text === 'string' ? { ...p, text: collectedText } : p)),
           }
         }
-        if (item && typeof item === 'object') responsesOutputItems.push(item)
+        if (
+          item &&
+          typeof item === 'object' &&
+          trackResponsesOutput(() => responsesOutputCollector.record(item, outIdx, true)) === false
+        )
+          responsesOutputItems.push(item)
         const frameToSend = item !== payload?.item ? formatRespFrame(evType, { ...payload, item }) : wireFrame
         if (res.kind === 'reasoning') {
           pushDownstreamFrame(frameToSend, { isThinking: true })
@@ -2007,9 +2051,24 @@ async function consumePassthroughStreamResponse(
       if (evType === 'response.completed' || evType === 'response.incomplete') {
         sawFinish = true
         let resp = payload?.response
+        const validTerminal =
+          (evType === 'response.completed' && resp?.status === 'completed') ||
+          (evType === 'response.incomplete' && resp?.status === 'incomplete')
+        protocolInvalid ||= !validTerminal
+        let terminalEvent = evType
         let frameToSend = wireFrame
         if (resp && typeof resp === 'object') {
           let respChanged = false
+          if (validTerminal && contentTruncated) {
+            if (enforcedStopSequence) {
+              terminalEvent = 'response.completed'
+              resp = { ...resp, status: 'completed', incomplete_details: null }
+            } else if (stopReason === 'length') {
+              terminalEvent = 'response.incomplete'
+              resp = { ...resp, status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } }
+            }
+            respChanged = true
+          }
           if (Array.isArray(resp.output)) {
             const nextOut = []
             for (let i = 0; i < resp.output.length; i += 1) {
@@ -2045,7 +2104,7 @@ async function consumePassthroughStreamResponse(
             respChanged = true
           }
           if (respChanged) {
-            frameToSend = formatRespFrame(evType, { ...payload, response: resp })
+            frameToSend = formatRespFrame(terminalEvent, { ...payload, type: terminalEvent, response: resp })
           }
           responsesObject = resp
           if (typeof resp.id === 'string' && resp.id) responsesId = resp.id
@@ -2069,10 +2128,10 @@ async function consumePassthroughStreamResponse(
           const incReason = String(resp.incomplete_details?.reason || '').toLowerCase()
           if (!enforcedStopSequence && contentTruncated && stopReason === 'length') {
             finishReason = 'MAX_TOKENS'
-          } else if (evType === 'response.incomplete' && incReason === 'max_output_tokens') {
+          } else if (terminalEvent === 'response.incomplete' && incReason === 'max_output_tokens') {
             stopReason = 'length'
             finishReason = 'MAX_TOKENS'
-          } else if (evType === 'response.incomplete' && incReason === 'content_filter') {
+          } else if (terminalEvent === 'response.incomplete' && incReason === 'content_filter') {
             stopReason = 'filter'
             finishReason = 'SAFETY'
           } else if (!enforcedStopSequence) {
@@ -2082,9 +2141,9 @@ async function consumePassthroughStreamResponse(
           timing.observe({ type: 'message_delta', delta: { stop_reason: stopReason } }, now())
         }
         responsesTerminal =
-          (evType === 'response.completed' && resp?.status === 'completed') ||
-          (evType === 'response.incomplete' && resp?.status === 'incomplete')
-        protocolComplete = evType === 'response.completed' && resp?.status === 'completed'
+          (terminalEvent === 'response.completed' && resp?.status === 'completed') ||
+          (terminalEvent === 'response.incomplete' && resp?.status === 'incomplete')
+        protocolComplete = terminalEvent === 'response.completed' && resp?.status === 'completed'
         protocolIncomplete ||= !protocolComplete
         pushDownstreamFrame(frameToSend, { isTerminal: true })
         return
@@ -2122,12 +2181,8 @@ async function consumePassthroughStreamResponse(
         }
         return
       }
-      let payload
-      try {
-        payload = JSON.parse(dataText)
-      } catch {
-        return
-      }
+      const payload = parseNativePayload(dataText)
+      if (!payload) return
       const evType = eventName || String(payload?.type || '')
       if (evType === 'error' || (payload?.error && typeof payload.error === 'object')) {
         if (!streamError) {
@@ -2537,6 +2592,7 @@ async function consumePassthroughStreamResponse(
         cand.finishReason &&
         cand.finishReason !== 'FINISH_REASON_UNSPECIFIED'
       ) {
+        if (ABNORMAL_FINISH_REASONS.has(cand.finishReason.toUpperCase())) wireAbnormalFinish ||= cand.finishReason
         let effectiveGemFinish = cand.finishReason
         if (enforcedStopSequence) effectiveGemFinish = 'STOP'
         else if (contentTruncated && stopReason === 'length') effectiveGemFinish = 'MAX_TOKENS'
@@ -2604,13 +2660,14 @@ async function consumePassthroughStreamResponse(
     }
     signal?.throwIfAborted()
     splitter.flush()
+    signal?.throwIfAborted()
   } catch (err) {
     // Only an expected transport close after our own early stop is benign.
     // Never swallow parser/tool-contract failures or client cancellation.
     if (
-      !contentTruncated ||
       signal?.aborted ||
-      !['ERR_STREAM_PREMATURE_CLOSE', 'ECONNRESET', 'ABORT_ERR'].includes(err?.code)
+      (!streamError &&
+        (!contentTruncated || !['ERR_STREAM_PREMATURE_CLOSE', 'ECONNRESET', 'ABORT_ERR'].includes(err?.code)))
     ) {
       err.timing = timing.snapshot()
       err.usage = usage
@@ -2619,7 +2676,6 @@ async function consumePassthroughStreamResponse(
   } finally {
     signal?.removeEventListener('abort', onAbort)
   }
-  signal?.throwIfAborted()
 
   if (streamError) {
     const err = mapStreamFailure(streamError, response?.statusCode)
@@ -2636,7 +2692,7 @@ async function consumePassthroughStreamResponse(
         : wireProtocol === 'openai-responses'
           ? responsesTerminal
           : sawFinish
-  assertStreamCompleted({ protocolEnded, providerResult, localStop: contentTruncated, timing, usage })
+  assertStreamCompleted({ protocolEnded, protocolInvalid, providerResult, localStop: contentTruncated, timing, usage })
 
   const effectiveFinish = String(providerResult?.finish_reason || finishReason || '').toUpperCase()
   if (!protocolEnded && !contentTruncated && providerResult?.provider_complete === true) {
@@ -2657,7 +2713,8 @@ async function consumePassthroughStreamResponse(
     sawImage ||
     providerResult?.visible_output === true
   const providerIncomplete = providerResult?.provider_complete === false || providerResult?.visible_output === false
-  const abnormalFinish = ABNORMAL_FINISH_REASONS.has(effectiveFinish) && toolCalls.length === 0
+  const abnormalReason = wireAbnormalFinish || (ABNORMAL_FINISH_REASONS.has(effectiveFinish) ? effectiveFinish : null)
+  const abnormalFinish = Boolean(abnormalReason) && toolCalls.length === 0
   if (
     !abnormalFinish &&
     !providerIncomplete &&
@@ -2674,7 +2731,7 @@ async function consumePassthroughStreamResponse(
       502,
       'gemini_inference_invalid_output',
       abnormalFinish
-        ? `Upstream terminated abnormally (${effectiveFinish}) without usable output.`
+        ? `Upstream terminated abnormally (${abnormalReason}) without usable output.`
         : FAILURES.gemini_inference_invalid_output[1],
     )
     err.timing = timing.snapshot()
@@ -2749,29 +2806,37 @@ async function consumePassthroughStreamResponse(
           model: responsesObject.model || reportedModel || model,
         }
       } else {
-        const output = responsesOutputItems.length
-          ? responsesOutputItems
-          : [
-              ...(collectedText
-                ? [
-                    {
-                      id: `msg_${crypto.randomBytes(8).toString('hex')}`,
-                      type: 'message',
-                      status: 'completed',
-                      role: 'assistant',
-                      content: [{ type: 'output_text', text: collectedText, annotations: [] }],
-                    },
-                  ]
-                : []),
-              ...toolCalls.map((tc, i) => ({
-                id: `fc_${crypto.randomBytes(6).toString('hex')}`,
-                type: 'function_call',
-                status: 'completed',
-                call_id: tc.id || `call_${i}`,
-                name: tc.name,
-                arguments: JSON.stringify(restoreArgs(tc.name, tc.args || {})),
-              })),
-            ]
+        const tracked = [...responsesOutputCollector.result(), ...responsesOutputItems].map((item) => ({
+          ...item,
+          ...(item.status === 'in_progress' ? { status: stopReason === 'length' ? 'incomplete' : 'completed' } : {}),
+          ...(item.type === 'function_call' && typeof item.arguments === 'string'
+            ? { arguments: restoreJsonStr(item.name, item.arguments) }
+            : {}),
+        }))
+        const output = [
+          ...tracked,
+          ...(collectedText && !tracked.some((item) => item.type === 'message')
+            ? [
+                {
+                  id: `msg_${crypto.randomBytes(8).toString('hex')}`,
+                  type: 'message',
+                  status: stopReason === 'length' ? 'incomplete' : 'completed',
+                  role: 'assistant',
+                  content: [{ type: 'output_text', text: collectedText, annotations: [] }],
+                },
+              ]
+            : []),
+          ...toolCalls
+            .filter((tc) => !tracked.some((item) => (item.call_id || item.id) === tc.id))
+            .map((tc, i) => ({
+              id: `fc_${crypto.randomBytes(6).toString('hex')}`,
+              type: 'function_call',
+              status: 'completed',
+              call_id: tc.id || `call_${i}`,
+              name: tc.name,
+              arguments: JSON.stringify(restoreArgs(tc.name, tc.args || {})),
+            })),
+        ]
         const totalIn = (usage?.input_tokens || 0) + (usage?.cache_read_tokens || 0)
         const totalOut = usage?.output_tokens || 0
         passthroughJson = {
@@ -2938,9 +3003,11 @@ async function consumePassthroughStreamResponse(
                     ? 'length'
                     : stopReason === 'filter'
                       ? 'content_filter'
-                      : toolCalls.length
-                        ? 'tool_calls'
-                        : 'stop',
+                      : chatLegacyFunction
+                        ? 'function_call'
+                        : toolCalls.length
+                          ? 'tool_calls'
+                          : 'stop',
               },
             ],
           })}\n\n`,
@@ -3125,13 +3192,14 @@ async function consumeStreamResponse(
   })
   const splitter = createSseFrameSplitter((frame) => {
     if (earlyStopped) return
+    const previousUsage = decoder.usage
     const kind = decoder.decodeSseFrame(frame, (ev) => {
       if (!earlyStopped) restore.push(ev, emit)
     })
     // Gemini can report usage before a finish marker; the decoder buffers that
     // event until completion. Keep its counters even if the next frame is a
     // sparse provider result or a transport failure.
-    if (kind === 'chunk' && decoder.usage) observedUsage = decoder.usage
+    if (kind === 'chunk' && decoder.usage && decoder.usage !== previousUsage) observedUsage = decoder.usage
   })
   const onAbort = () => {
     try {
@@ -3158,8 +3226,9 @@ async function consumeStreamResponse(
       })
       restore.flush(emit)
     }
+    signal?.throwIfAborted()
   } catch (err) {
-    if (!earlyStopped || signal?.aborted) {
+    if (signal?.aborted || (!streamError && !earlyStopped)) {
       err.timing = timing.snapshot()
       err.usage = observedUsage || decoder.usage || collector.result().usage
       throw err
@@ -3167,7 +3236,6 @@ async function consumeStreamResponse(
   } finally {
     signal?.removeEventListener('abort', onAbort)
   }
-  signal?.throwIfAborted()
   const result = collector.result()
   const effectiveProviderResult = streamProviderResult
   if (effectiveProviderResult && !result.meta) {
@@ -3181,7 +3249,7 @@ async function consumeStreamResponse(
       awaitingToolResults: effectiveProviderResult.awaiting_tool_results === true,
     }
   }
-  result.usage = overlayProviderUsage(observedUsage || result.usage, effectiveProviderResult)
+  result.usage = observedUsage || result.usage
   if (streamError) {
     const err = mapStreamFailure(streamError, response?.statusCode)
     err.timing = timing.snapshot()
@@ -3212,10 +3280,10 @@ async function consumeStreamResponse(
     effectiveProviderResult?.visible_output === true
   const providerIncomplete =
     effectiveProviderResult?.provider_complete === false || effectiveProviderResult?.visible_output === false
-  const abnormalFinish =
-    ABNORMAL_FINISH_REASONS.has(
-      String(effectiveProviderResult?.finish_reason || result.finishReason || '').toUpperCase(),
-    ) && result.toolCalls.length === 0
+  const abnormalReason = [...decoder.finishReasons, effectiveProviderResult?.finish_reason].find((reason) =>
+    ABNORMAL_FINISH_REASONS.has(String(reason || '').toUpperCase()),
+  )
+  const abnormalFinish = Boolean(abnormalReason) && result.toolCalls.length === 0
   const requiredChoice = typeof restoreContext?.toolChoice === 'string' ? restoreContext.toolChoice : ''
   const requiresToolCall =
     (requiredChoice === 'required' || requiredChoice.startsWith('name:')) && (restoreContext?.toolMap?.size ?? 0) > 0
@@ -3241,7 +3309,7 @@ async function consumeStreamResponse(
       502,
       'gemini_inference_invalid_output',
       abnormalFinish
-        ? `Upstream terminated abnormally (${effectiveProviderResult?.finish_reason || result.finishReason}) without usable output.`
+        ? `Upstream terminated abnormally (${abnormalReason}) without usable output.`
         : FAILURES.gemini_inference_invalid_output[1],
     )
     err.timing = timing.snapshot()
