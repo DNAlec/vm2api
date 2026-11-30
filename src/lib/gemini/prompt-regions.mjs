@@ -1,5 +1,52 @@
+import { createHash } from 'node:crypto'
+
 // Shared boundaries for native and converted requests. Ordinary user prose is
 // never inferred to be an instruction unless the operator enables leading mode.
+// Older contexts already carry a digest of the original ordered role/text
+// blocks. Validate candidate endings against it instead of interpreting literal
+// XML examples as framing. This also works when the current system has changed.
+function historicalContextEnd(text, opening, contentStart) {
+  const id = /^<caller-system-context id="([a-f0-9]{24})">$/.exec(opening)?.[1]
+  const closing = '</caller-system-context>'
+  const firstEnd = text.indexOf(closing, contentStart)
+  if (!id) return firstEnd < 0 ? text.length : firstEnd + closing.length
+  // Keep ambiguous/unverifiable history intact, with bounded verification work.
+  let work = 4_000_000
+  let candidates = 0
+  let checks = 512
+  for (let end = firstEnd; end >= 0; end = text.indexOf(closing, end + closing.length)) {
+    work -= end - contentStart
+    if (++candidates > 128 || checks <= 0 || work < 0) break
+    const payload = text.slice(contentStart, end).replaceAll('\r\n', '\n')
+    const header = /^\n\[Caller (system|developer) context\]\n/.exec(payload)
+    if (!header || !payload.endsWith('\n')) continue
+    const body = payload.slice(header[0].length, -1)
+    const matches = (value) => {
+      if (--checks < 0 || work < 0) return false
+      const serialized = JSON.stringify(value)
+      work -= serialized.length
+      return work >= 0 && createHash('sha256').update(serialized).digest('hex').slice(0, 24) === id
+    }
+    // Try the entire body first. A marker can be either a real role boundary
+    // or a literal example; only the digest can distinguish those meanings.
+    if (matches([{ role: header[1], text: body }])) return end + closing.length
+    const markers = [...body.matchAll(/\n\n\[Caller (system|developer) context\]\n/g)]
+    if (!markers.length || markers.length > 32) continue
+    const blocks = []
+    const verifyPartition = (index, last, role) => {
+      if (checks <= 0 || work < 0) return false
+      if (index === markers.length) return matches([...blocks, { role, text: body.slice(last) }])
+      const marker = markers[index]
+      blocks.push({ role, text: body.slice(last, marker.index) })
+      const found = verifyPartition(index + 1, marker.index + marker[0].length, marker[1])
+      blocks.pop()
+      return found || verifyPartition(index + 1, last, role)
+    }
+    if (verifyPartition(0, 0, header[1])) return end + closing.length
+  }
+  return text.length
+}
+
 export function protectedPromptSpans(text, inline = true, { callerContext = false, expectedContext } = {}) {
   const spans = []
   // Scan code and caller contexts together: whichever opens first owns its
@@ -13,14 +60,10 @@ export function protectedPromptSpans(text, inline = true, { callerContext = fals
     const delimiter = match[0]
     const start = match.index
     if (delimiter.startsWith('<')) {
-      const closing = '</caller-system-context>'
-      const end = text.indexOf(closing, re.lastIndex)
       const stop =
         expectedContext && text.startsWith(expectedContext, start)
           ? start + expectedContext.length
-          : end < 0
-            ? text.length
-            : end + closing.length
+          : historicalContextEnd(text, delimiter, re.lastIndex)
       spans.push([start, stop, 'context'])
       re.lastIndex = stop
       continue

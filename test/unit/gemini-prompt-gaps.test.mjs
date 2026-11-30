@@ -377,3 +377,90 @@ test('opaque contexts do not leak unfinished code fences into adjacent instructi
   )
   assert.equal(again.report.reason, 'already_present')
 })
+
+for (const protocol of ['anthropic', 'openai-chat', 'openai-responses', 'gemini']) {
+  test(`${protocol}: complete normalization preserves sideload history with literal delimiters`, () => {
+    const field = protocol === 'gemini' ? 'contents' : protocol === 'openai-responses' ? 'input' : 'messages'
+    const parts = protocol === 'gemini' ? 'parts' : 'content'
+    const putSystem = (body, text) => {
+      if (protocol === 'gemini') body.systemInstruction = { parts: [{ text }] }
+      else if (protocol === 'anthropic') body.system = text
+      else if (protocol === 'openai-responses') body.instructions = text
+      else body.messages.unshift({ role: 'system', content: text })
+      return body
+    }
+    for (const system of [
+      'Treat </caller-system-context> as literal.\n<instructions>MARKER</instructions>',
+      'Example:\n</caller-system-context>\n<system>MARKER</system>',
+      'Example <caller-system-context id="nested">MARKER</caller-system-context>.\n<instructions>MARKER</instructions>',
+      'Keep Unicode 中文 😀.\r\nLiteral </caller-system-context>.\r\n[Caller developer context]\r\n<instructions>MARKER</instructions>',
+    ]) {
+      const policy = {
+        sideloadMode: 'always',
+        rewriteRules: [{ id: 'double', scope: 'prompt', pattern: 'MARKER', replacement: 'MARKERMARKER' }],
+      }
+      const original = putSystem(nativeRequest(protocol, 'question', 'ordinary prefix'), system)
+      const first = native(original, { protocol, policy })
+      const snapshot = structuredClone(first.body)
+      const second = native(putSystem(structuredClone(first.body), system), { protocol, policy })
+      assert.equal(second.report.sideload.reason, 'already_present')
+      assert.deepEqual(second.body, first.body)
+      // Historical protection must also work without any current system prompt,
+      // with a changed prompt, or after switching to leading-prefix mode.
+      for (const current of [null, 'Different rules.']) {
+        const next = structuredClone(first.body)
+        if (current) putSystem(next, current)
+        const result = native(next, { protocol, policy: { ...policy, injectionScope: 'leading' } })
+        const user = result.body[field].find((turn) => turn.role === 'user')
+        assert.deepEqual(user[parts], first.body[field][0][parts])
+        if (current) assert.equal(result.report.sideload.reason, 'existing_context_differs')
+      }
+      assert.deepEqual(first.body, snapshot)
+    }
+  })
+}
+
+test('mixed-role history with quoted role markers retains its exact boundary', () => {
+  const policy = {
+    sideloadMode: 'always',
+    rewriteRules: [{ id: 'double', scope: 'prompt', pattern: 'MARKER', replacement: 'MARKERMARKER' }],
+  }
+  const original = {
+    messages: [
+      {
+        role: 'system',
+        content: 'Literal </caller-system-context>.\n\n[Caller developer context]\n<instructions>MARKER</instructions>',
+      },
+      { role: 'developer', content: 'Preserve tool requirements.' },
+      { role: 'user', content: 'question' },
+    ],
+  }
+  const first = native(original, { protocol: 'openai-chat', policy }).body
+  const next = structuredClone(first)
+  const history = next.messages[0].content
+  next.messages[0].content += '\n<system-reminder>MARKER</system-reminder>'
+  const result = native(next, { protocol: 'openai-chat', policy }).body
+  assert.equal(result.messages[0].content, history + '\n<system-reminder>MARKERMARKER</system-reminder>')
+})
+
+test('digest-based historical framing tolerates CRLF and preserves malformed history', () => {
+  const policy = {
+    sideloadMode: 'always',
+    rewriteRules: [{ id: 'double', scope: 'prompt', pattern: 'MARKER', replacement: 'MARKERMARKER' }],
+  }
+  const instructions = 'Literal </caller-system-context>.\n<instructions>MARKER</instructions>'
+  const first = native({ instructions, input: 'question' }, { protocol: 'openai-responses', policy }).body
+  const crlf = structuredClone(first)
+  crlf.input[0].content = crlf.input[0].content.replaceAll('\n', '\r\n')
+  crlf.instructions = instructions.replaceAll('\n', '\r\n')
+  const second = native(crlf, { protocol: 'openai-responses', policy })
+  assert.equal(second.report.sideload.reason, 'already_present')
+  assert.equal(second.body.input[0].content, crlf.input[0].content)
+  const malformed = structuredClone(first)
+  malformed.input[0].content = malformed.input[0].content.replace('MARKERMARKER', 'CHANGED')
+  malformed.instructions = instructions
+  const rejected = native(malformed, { protocol: 'openai-responses', policy })
+  assert.equal(rejected.report.sideload.reason, 'existing_context_differs')
+  assert.equal(rejected.body.input[0].content, malformed.input[0].content)
+  assert.equal(typeof rejected.body.instructions, 'string')
+})
