@@ -2526,86 +2526,126 @@ test('bridge aliases preserve client fields even when the default aliases are de
   })
 })
 
+test('lowered schemas reject bridge aliases that cannot round-trip through the original schema', () => {
+  for (const schema of [
+    {
+      type: 'object',
+      properties: { toolSummary: { type: 'string' } },
+      allOf: [{ properties: { _client_toolSummary: { type: 'string' } } }],
+    },
+    { allOf: [{ type: 'object', properties: { toolSummary: { type: 'string' } } }] },
+  ]) {
+    const ir = parseInboundToGemini('openai-chat', {
+      model: 'gemini-4-neon',
+      tools: [{ type: 'function', function: { name: 'run', parameters: schema } }],
+      messages: [{ role: 'user', content: 'run' }],
+    })
+    assert.throws(() => buildGeminiRequest(ir, { target: 'antigravity' }), {
+      code: 'gemini_invalid_request',
+      status: 400,
+      localError: true,
+    })
+  }
+})
+
 test('four protocols preserve colliding client fields through history and response restoration', async () => {
   const { canonicalizeInboundForAntigravity } = await import('../../src/lib/gemini/prompt-normalizer.mjs')
-  const schema = {
-    type: 'object',
-    properties: { toolSummary: { type: 'string' }, _client_toolSummary: { type: 'string' } },
-    required: ['toolSummary', '_client_toolSummary'],
-  }
-  const args = { toolSummary: 'client summary', _client_toolSummary: 'client alias field' }
-  const model = 'gemini-4-neon'
-  const cases = [
-    [
-      'anthropic',
-      {
-        model,
-        max_tokens: 128,
-        tools: [{ name: 'run', input_schema: schema }],
-        messages: [
-          { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'run', input: args }] },
-          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: 'done' }] },
-        ],
-      },
-      (b) => b.messages[0].content[0].input,
-    ],
-    [
-      'openai-chat',
-      {
-        model,
-        tools: [{ type: 'function', function: { name: 'run', parameters: schema } }],
-        messages: [
-          {
-            role: 'assistant',
-            tool_calls: [{ id: 'c1', type: 'function', function: { name: 'run', arguments: JSON.stringify(args) } }],
-          },
-          { role: 'tool', tool_call_id: 'c1', content: 'done' },
-        ],
-      },
-      (b) => JSON.parse(b.messages[0].tool_calls[0].function.arguments),
-    ],
-    [
-      'openai-responses',
-      {
-        model,
-        tools: [{ type: 'function', name: 'run', parameters: schema }],
-        input: [
-          { type: 'function_call', call_id: 'c1', name: 'run', arguments: JSON.stringify(args) },
-          { type: 'function_call_output', call_id: 'c1', output: 'done' },
-        ],
-      },
-      (b) => JSON.parse(b.input[0].arguments),
-    ],
-    [
-      'gemini',
-      {
-        model,
-        tools: [{ function_declarations: [{ name: 'run', parameters: schema }] }],
-        contents: [
-          { role: 'model', parts: [{ function_call: { name: 'run', args } }] },
-          { role: 'user', parts: [{ function_response: { name: 'run', response: { result: 'done' } } }] },
-        ],
-      },
-      (b) => b.contents[0].parts[0].function_call.args,
-    ],
-  ]
-  for (const [protocol, body, historyArgs] of cases) {
-    if (protocol === 'openai-chat' || protocol === 'openai-responses') {
-      const conflicting = structuredClone(body)
-      const tool = protocol === 'openai-chat' ? conflicting.tools[0].function : conflicting.tools[0]
-      delete tool.parameters.properties._client_toolSummary
-      assert.throws(() => canonicalizeInboundForAntigravity(protocol, conflicting), { code: 'gemini_invalid_request' })
+  for (const forbiddenAlias of [false, true]) {
+    const schema = {
+      type: 'object',
+      properties: { toolSummary: { type: 'string' }, _client_toolSummary: forbiddenAlias ? false : { type: 'string' } },
+      required: forbiddenAlias ? ['toolSummary'] : ['toolSummary', '_client_toolSummary'],
     }
-    const canonical = canonicalizeInboundForAntigravity(protocol, body, { policy: { normalization: 'off' } })
-    assert.deepEqual(
-      restoreAgyBridgeToolArgs(historyArgs(canonical.body), canonical.toolSchemasByName.get('run')),
-      args,
-      protocol,
-    )
-    const ir = parseInboundToGemini(protocol, body)
-    const outbound = buildGeminiRequest(ir, { target: 'antigravity' })
-    const call = outbound.contents.flatMap((m) => m.parts).find((p) => p.functionCall).functionCall
-    assert.equal(call.args.toolSummary, undefined, protocol)
-    assert.deepEqual(restoreAgyBridgeToolArgs(call.args, ir.restoreContext.toolMap.get('run').schema), args, protocol)
+    const args = {
+      toolSummary: 'client summary',
+      ...(!forbiddenAlias ? { _client_toolSummary: 'client alias field' } : {}),
+    }
+    const model = 'gemini-4-neon'
+    const cases = [
+      [
+        'anthropic',
+        {
+          model,
+          max_tokens: 128,
+          tools: [{ name: 'run', input_schema: schema }],
+          messages: [
+            { role: 'assistant', content: [{ type: 'tool_use', id: 'c1', name: 'run', input: args }] },
+            { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'c1', content: 'done' }] },
+          ],
+        },
+        (b) => b.messages[0].content[0].input,
+      ],
+      [
+        'openai-chat',
+        {
+          model,
+          tools: [{ type: 'function', function: { name: 'run', parameters: schema } }],
+          messages: [
+            {
+              role: 'assistant',
+              tool_calls: [{ id: 'c1', type: 'function', function: { name: 'run', arguments: JSON.stringify(args) } }],
+            },
+            { role: 'tool', tool_call_id: 'c1', content: 'done' },
+          ],
+        },
+        (b) => JSON.parse(b.messages[0].tool_calls[0].function.arguments),
+      ],
+      [
+        'openai-responses',
+        {
+          model,
+          tools: [{ type: 'function', name: 'run', parameters: schema }],
+          input: [
+            { type: 'function_call', call_id: 'c1', name: 'run', arguments: JSON.stringify(args) },
+            { type: 'function_call_output', call_id: 'c1', output: 'done' },
+          ],
+        },
+        (b) => JSON.parse(b.input[0].arguments),
+      ],
+      [
+        'gemini',
+        {
+          model,
+          tools: [{ function_declarations: [{ name: 'run', parameters: schema }] }],
+          contents: [
+            { role: 'model', parts: [{ function_call: { name: 'run', args } }] },
+            { role: 'user', parts: [{ function_response: { name: 'run', response: { result: 'done' } } }] },
+          ],
+        },
+        (b) => b.contents[0].parts[0].function_call.args,
+      ],
+    ]
+    for (const [protocol, body, historyArgs] of cases) {
+      if (!forbiddenAlias && (protocol === 'openai-chat' || protocol === 'openai-responses')) {
+        const conflicting = structuredClone(body)
+        const tool = protocol === 'openai-chat' ? conflicting.tools[0].function : conflicting.tools[0]
+        delete tool.parameters.properties._client_toolSummary
+        assert.throws(() => canonicalizeInboundForAntigravity(protocol, conflicting), {
+          code: 'gemini_invalid_request',
+        })
+      }
+      const canonical = canonicalizeInboundForAntigravity(protocol, body, { policy: { normalization: 'off' } })
+      assert.deepEqual(
+        restoreAgyBridgeToolArgs(historyArgs(canonical.body), canonical.toolSchemasByName.get('run')),
+        args,
+        protocol,
+      )
+      const ir = parseInboundToGemini(protocol, body)
+      const outbound = buildGeminiRequest(ir, { target: 'antigravity' })
+      const call = outbound.contents.flatMap((m) => m.parts).find((p) => p.functionCall).functionCall
+      assert.equal(call.args.toolSummary, undefined, protocol)
+      const wireSchema = outbound.tools[0].functionDeclarations[0].parameters
+      assert.ok(wireSchema.properties._client_toolSummary_2, protocol)
+      assert.ok(wireSchema.required.includes('_client_toolSummary_2'), protocol)
+      assert.equal(Object.hasOwn(wireSchema.properties, '_client_toolSummary'), !forbiddenAlias, protocol)
+      for (const key of Object.keys(call.args)) assert.ok(Object.hasOwn(wireSchema.properties, key), protocol)
+      assert.deepEqual(restoreAgyBridgeToolArgs(call.args, ir.restoreContext.toolMap.get('run').schema), args, protocol)
+      const events = []
+      const restore = createGeminiRestoreTransform(ir.restoreContext, { target: 'antigravity' })
+      restore.push({ kind: 'tool_call', name: 'run', args: { ...call.args, toolSummary: 'bridge noise' } }, (ev) =>
+        events.push(ev),
+      )
+      assert.deepEqual(events[0].args, args, protocol)
+    }
   }
 })

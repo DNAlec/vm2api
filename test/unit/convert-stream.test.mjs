@@ -1368,6 +1368,44 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
     assert.ok(declarations[0].parameters.properties._client_toolSummary_3)
   }
 
+  // Lowering drops boolean-false properties, but must not recycle their aliases.
+  const forbiddenAliasSchema = {
+    type: 'object',
+    properties: { toolSummary: { type: 'string' }, _client_toolSummary: false },
+    required: ['toolSummary'],
+  }
+  toolSummaryArgs = { toolSummary: 'bridge-noise', _client_toolSummary_2: 'user-kept' }
+  for (const direct of [true, false]) {
+    useDirect = direct
+    realDirectClient.invalidate('env-p-a')
+    const response = await send('/v1/chat/completions', {
+      ...toolChatBody,
+      tools: [{ type: 'function', function: { name: 'exec_cmd', parameters: forbiddenAliasSchema } }],
+      messages: [
+        { role: 'user', content: 'run' },
+        {
+          role: 'assistant',
+          tool_calls: [
+            { id: 'c1', type: 'function', function: { name: 'exec_cmd', arguments: '{"toolSummary":"history"}' } },
+          ],
+        },
+        { role: 'tool', tool_call_id: 'c1', content: 'done' },
+      ],
+    })
+    assert.equal(response.status, 200)
+    assert.deepEqual(JSON.parse(response.json().choices[0].message.tool_calls[0].function.arguments), {
+      toolSummary: 'user-kept',
+    })
+    const sent = direct ? udsRequests.at(-1).bodyObj : fallbackBodies.at(-1)
+    const sentSchema = direct ? sent.tools[0].function.parameters : sent.tools[0].functionDeclarations[0].parameters
+    assert.ok(sentSchema.properties._client_toolSummary_2)
+    assert.ok(sentSchema.required.includes('_client_toolSummary_2'))
+    const history = direct
+      ? JSON.parse(sent.messages.find((m) => m.tool_calls)?.tool_calls[0].function.arguments)
+      : sent.contents.flatMap((m) => m.parts).find((p) => p.functionCall)?.functionCall.args
+    assert.deepEqual(history, { _client_toolSummary_2: 'history' })
+  }
+
   // Native generation controls survive both UDS and host transport fallback;
   // the fallback retains wire capabilities, unlike a legacy SHM-only worker.
   udsScenario = 'default'

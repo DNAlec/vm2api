@@ -4016,7 +4016,9 @@ export function buildGeminiRequest(
           const wireName = tool.wireName || resolveWireName(tool.name)
           const decl = { name: wireName }
           if (tool.description) decl.description = stripIllegalControlChars(tool.description)
-          decl.parameters = avoidAgyBridgeParamCollisions(sanitizeGeminiSchema(tool.schema, { plain: true }))
+          decl.parameters = avoidAgyBridgeParamCollisions(sanitizeGeminiSchema(tool.schema, { plain: true }), {
+            clientSchema: tool.schema,
+          })
           return decl
         })
         agTools.push({ functionDeclarations: decls })

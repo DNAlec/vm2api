@@ -1043,7 +1043,7 @@ export function clientDeclaredAgyBridgeParam(schema, param) {
  * downstream schema merging does not duplicate `required` entries (#1915).
  * Bridge injection is top-level only; renames apply only to root `properties`, not nested objects.
  */
-export function avoidAgyBridgeParamCollisions(schema) {
+export function avoidAgyBridgeParamCollisions(schema, { clientSchema = schema } = {}) {
   if (!isPlainObj(schema)) return schema
   const out = { ...schema }
   if (!isPlainObj(out.properties)) return out
@@ -1051,12 +1051,19 @@ export function avoidAgyBridgeParamCollisions(schema) {
   const renames = new Map()
   for (const key of Object.keys(props)) {
     if (AGY_BRIDGE_INJECTED_PARAMS.has(key)) {
-      const alias = agyBridgeClientAlias(key, schema)
-      if (!Object.hasOwn(props, alias)) {
-        renames.set(key, alias)
-        props[alias] = props[key]
-        delete props[key]
+      // Schema lowering may remove forbidden properties or expand composed
+      // schemas. Use the same original schema as history/response restoration.
+      const alias = agyBridgeClientAlias(key, clientSchema)
+      if (!clientDeclaredAgyBridgeParam(clientSchema, key) || Object.hasOwn(props, alias)) {
+        const error = new Error(`Lowered tool schema cannot preserve bridge alias '${alias}'.`)
+        error.status = 400
+        error.code = 'gemini_invalid_request'
+        error.localError = true
+        throw error
       }
+      renames.set(key, alias)
+      props[alias] = props[key]
+      delete props[key]
     }
   }
   out.properties = props
