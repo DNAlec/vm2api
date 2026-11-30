@@ -557,12 +557,49 @@ export function extractCragErrorFields(payload) {
         : null
   const details = Array.isArray(nested?.details) ? nested.details : Array.isArray(obj.details) ? obj.details : []
   const detailReasons = []
+  let validationUrl =
+    (typeof obj.validation_url === 'string' && obj.validation_url.trim()) ||
+    (typeof nested?.validation_url === 'string' && nested.validation_url.trim()) ||
+    null
+  let appealUrl =
+    (typeof obj.appeal_url === 'string' && obj.appeal_url.trim()) ||
+    (typeof nested?.appeal_url === 'string' && nested.appeal_url.trim()) ||
+    null
   for (const item of details) {
     if (!item || typeof item !== 'object') continue
     if (typeof item.reason === 'string' && item.reason.trim()) {
       detailReasons.push(item.reason.trim())
     }
+    if (item.metadata && typeof item.metadata === 'object') {
+      if (!appealUrl) {
+        for (const key of ['appeal_url', 'appealUrl']) {
+          const cand = item.metadata[key]
+          if (typeof cand === 'string' && cand.trim()) {
+            appealUrl = cand.trim()
+            break
+          }
+        }
+      }
+      if (!validationUrl) {
+        for (const key of ['validation_url', 'validationUrl', 'verification_url', 'verificationUrl', 'url']) {
+          const cand = item.metadata[key]
+          if (typeof cand === 'string' && cand.trim()) {
+            validationUrl = cand.trim()
+            break
+          }
+        }
+      }
+    }
+    if (!validationUrl && !appealUrl && Array.isArray(item.links)) {
+      for (const link of item.links) {
+        if (link && typeof link === 'object' && typeof link.url === 'string' && link.url.trim()) {
+          validationUrl = link.url.trim()
+          break
+        }
+      }
+    }
   }
+  if (!validationUrl && appealUrl) validationUrl = appealUrl
 
   const rawCode =
     (typeof obj.code === 'string' && obj.code.trim()) ||
@@ -653,6 +690,8 @@ export function extractCragErrorFields(payload) {
     contentRejected,
     retryable,
     failoverable,
+    validationUrl,
+    appealUrl,
   }
 }
 
@@ -706,18 +745,25 @@ export function classifyUpstream403(obj, message, extracted = null) {
       proxyEdgeForbidden: false,
     }
   }
+  const isTosText = TOS_DISABLED_TEXT_RE.test(hay)
   if (
     code === 'gemini_account_ineligible' ||
     reason === 'TOS_VIOLATION' ||
     reason === 'ACCOUNT_INELIGIBLE' ||
     reason === 'SUBSCRIPTION_REQUIRED' ||
     reason === 'INSUFFICIENT_TIER' ||
-    TOS_DISABLED_TEXT_RE.test(hay)
+    isTosText
   ) {
+    const resolvedReason =
+      reason === 'TOS_VIOLATION' || isTosText
+        ? 'TOS_VIOLATION'
+        : reason === 'ACCOUNT_INELIGIBLE' || reason === 'SUBSCRIPTION_REQUIRED' || reason === 'INSUFFICIENT_TIER'
+          ? reason
+          : 'ACCOUNT_INELIGIBLE'
     return {
       status: 403,
       code: 'gemini_account_ineligible',
-      reason: reason || (TOS_DISABLED_TEXT_RE.test(hay) ? 'TOS_VIOLATION' : 'ACCOUNT_INELIGIBLE'),
+      reason: resolvedReason,
       proxyEdgeForbidden: false,
     }
   }
@@ -815,6 +861,8 @@ export function mapCragWorkerError(httpStatus, payload) {
     err.upstreamStatus = upstream ?? (Number.isInteger(httpStatus) ? httpStatus : status)
     if (extracted.workerCode || code) err.workerCode = extracted.workerCode || code
     if (extracted.upstreamReason) err.upstreamReason = extracted.upstreamReason
+    if (extracted.validationUrl) err.validationUrl = extracted.validationUrl
+    if (extracted.appealUrl) err.appealUrl = extracted.appealUrl
     if (typeof extracted.retryable === 'boolean') err.retryable = extracted.retryable
     if (typeof extracted.failoverable === 'boolean') err.failoverable = extracted.failoverable
     if (code === 'bridge_disconnected' && upstream == null) err.bridgeDisconnected = true
