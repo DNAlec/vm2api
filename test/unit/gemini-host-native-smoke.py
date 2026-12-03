@@ -404,6 +404,17 @@ try:
 finally:
     host_mod.check_root_owned = orig_check
 
+# agy context overflow ("maxMessageTokens must be positive") is a non-failover 400, whatever the worker code says.
+for _ctx_payload in (
+    {"code": "acp_executor_error", "message": "agent executor error: generating and executing: serializing trajectory: maxMessageTokens must be positive, got 0"},
+    {"code": "upstream_http", "upstream_status": 502, "retryable": True, "failoverable": True, "message": "Agent execution terminated due to error. serializing trajectory: maxMessageTokens must be positive, got 0"},
+):
+    _ctx_err = native._map_worker_error(502, _ctx_payload)
+    assert _ctx_err.code == "gemini_invalid_request", _ctx_err.code
+    assert _ctx_err.status == 400 and _ctx_err.upstream_status == 400, (_ctx_err.status, _ctx_err.upstream_status)
+    assert _ctx_err.retryable is False and _ctx_err.failoverable is False
+    assert "maxMessageTokens" in _ctx_err.message
+
 # Error mapping checks for all CRAG upstream_status codes
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 429}).code == "gemini_quota_exhausted"
 assert native._map_worker_error(502, {"code": "upstream_http", "upstream_status": 403}).code == "gemini_location_unsupported"
@@ -562,7 +573,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-multiproc-host-") as mp_tmp:
                     "proxy_sha256": mp_sha,
                     "model": "gemini-test",
                     "request_id": f"req-slot-{idx}",
-                    "wire_protocol": "gemini",
+                    "wire_protocol": "gemini" if idx % 2 else None,
                     "body": {
                         "model": "gemini-test",
                         "contents": [{"role": "user", "parts": [{"text": f"hi {idx}"}]}],
@@ -571,9 +582,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-multiproc-host-") as mp_tmp:
                 }
             )
             assert ctx["request_id"] == f"req-slot-{idx}"
-            assert ctx["native_body"]["generationConfig"] == {
-                "maxOutputTokens": 1234, "temperature": 0.25, "topP": 0.8, "stopSequences": ["STOP_SYNTH"],
-            }
+            assert not ctx["native_body"].get("generationConfig"), ctx["native_body"]
         assert mp_host.view(mp_host.environments[mp_env_id])["active_slots"] == 10
 
         # 11th concurrent infer on acc1 MUST fail with 409 gemini_operation_busy
@@ -655,18 +664,21 @@ with tempfile.TemporaryDirectory(prefix="gemini-multiproc-host-") as mp_tmp:
         assert cleaned["contents"][0]["parts"][1] == {"text": "[Attached application/pdf: https://example.test/a.pdf]"}
         assert cleaned["contents"][1]["parts"] == [{"text": "ok"}]
 
-        controls = {"maxOutputTokens": 1234, "temperature": 0.25, "topP": 0.8, "topK": 20, "stopSequences": ["STOP_SYNTH"]}
+        # Sampling acceptance stays compatible while unsupported controls are stripped.
         for key in ("generationConfig", "generation_config"):
-            sample = {"contents": [{"role": "user", "parts": [{"text": "synthetic"}]}], key: controls}
-            native_cleaned = host_mod.Host._extract_native_turn_body("gemini-test", sample, preserve_generation_config=True)
-            assert native_cleaned["generationConfig"] == controls
-            for invalid in ({"temperature": -1}, {"temperature": "0.5"}, {"topP": 2}, {"maxOutputTokens": True}, {"stopSequences": [42]}):
-                try:
-                    host_mod.Host._extract_native_turn_body("gemini-test", {**sample, key: invalid}, preserve_generation_config=True)
-                except host_mod.Failure as err:
-                    assert (err.status, err.code) == (400, "gemini_invalid_request")
-                else:
-                    raise AssertionError("invalid generation controls accepted")
+            for config in (
+                {"maxOutputTokens": 1234, "temperature": 0, "topP": 0, "topK": 20, "stopSequences": ["STOP_SYNTH"]},
+                {"maxOutputTokens": 0}, {"maxOutputTokens": 1.5}, {"maxOutputTokens": "123"},
+                {"topK": 0}, {"temperature": -1}, {"temperature": 3}, {"temperature": "0.5"},
+                {"topP": 2}, {"stopSequences": [""]}, {"stopSequences": "STOP"},
+                {"stopSequences": [42, None]}, {"temperature": None, "stopSequences": []},
+                None, [], "invalid", 1,
+            ):
+                sample = {"contents": [{"role": "user", "parts": [{"text": "synthetic"}]}], key: config}
+                original = json.dumps(sample, sort_keys=True)
+                cleaned = host_mod.Host._extract_native_turn_body("gemini-test", sample)
+                assert not cleaned.get("generationConfig"), cleaned
+                assert json.dumps(sample, sort_keys=True) == original
 
         # Valid image generationConfig is preserved while non-image params are stripped
         img_cleaned = host_mod.Host._extract_native_turn_body(
@@ -996,6 +1008,88 @@ for nf_code in ("conversation_not_found", "resume_not_found", "mcp_slot_not_foun
         False,
         False,
     )
+
+# #2436: prompt_part_too_long forwards strict safe-int (limit, actual) from top-level or nested error,
+# rejecting bools, floats, unsafe ints, partial pairs, and non-prompt_part_too_long codes.
+mapped_ppl_top = native.mapCragWorkerError(
+    400,
+    {
+        "code": "prompt_part_too_long",
+        "error": "prompt exceeds limit",
+        "limit": 190000,
+        "actual": 196215,
+    },
+)
+assert (mapped_ppl_top.status, mapped_ppl_top.code, mapped_ppl_top.worker_code) == (
+    400,
+    "gemini_invalid_request",
+    "prompt_part_too_long",
+)
+assert (mapped_ppl_top.limit, mapped_ppl_top.actual) == (190000, 196215)
+
+mapped_ppl_nested = native.mapCragWorkerError(
+    400,
+    {
+        "error": {
+            "code": "prompt_part_too_long",
+            "message": "nested prompt exceeds limit",
+            "limit": 190000,
+            "actual": 196215,
+        }
+    },
+)
+assert (mapped_ppl_nested.limit, mapped_ppl_nested.actual) == (190000, 196215)
+
+for bad_bounds_payload in (
+    {"code": "prompt_part_too_long", "error": "bool limit", "limit": True, "actual": 196215},
+    {"code": "prompt_part_too_long", "error": "bool actual", "limit": 190000, "actual": False},
+    {"code": "prompt_part_too_long", "error": "float", "limit": 190000.0, "actual": 196215},
+    {"code": "prompt_part_too_long", "error": "partial", "limit": 190000},
+    {"code": "prompt_part_too_long", "error": "unsafe", "limit": 190000, "actual": 2**53},
+    {"code": "invalid_messages", "error": "wrong code", "limit": 190000, "actual": 196215},
+):
+    bad_mapped = native.mapCragWorkerError(400, bad_bounds_payload)
+    assert (bad_mapped.limit, bad_mapped.actual) == (None, None), bad_bounds_payload
+
+# Verify real scripts/gemini-host.py Host._emit_json_error + ControlHandler.send_json_error JSON bytes.
+import io as _io
+
+host_spec = spec_from_file_location("gemini_host_mod_2436", ROOT / "scripts/gemini-host.py")
+host_mod = module_from_spec(host_spec)
+host_spec.loader.exec_module(host_mod)
+
+
+def _capture_host_error(**emit_kwargs):
+    ch = host_mod.ControlHandler.__new__(host_mod.ControlHandler)
+    ch._headers_sent = False
+    ch.wfile = _io.BytesIO()
+    ch.send_response = lambda _status: None
+    ch.send_header = lambda _k, _v: None
+    ch.end_headers = lambda: None
+    host_mod.Host._emit_json_error(ch, 400, "gemini_invalid_request", "too long", **emit_kwargs)
+    return json.loads(ch.wfile.getvalue().decode("utf-8"))
+
+
+emitted_ok = _capture_host_error(
+    worker_code="prompt_part_too_long",
+    retryable=False,
+    failoverable=False,
+    limit=190000,
+    actual=196215,
+)
+assert emitted_ok["worker_code"] == "prompt_part_too_long"
+assert emitted_ok["limit"] == 190000
+assert emitted_ok["actual"] == 196215
+assert type(emitted_ok["limit"]) is int and type(emitted_ok["actual"]) is int
+
+for bad_emit in (
+    {"limit": True, "actual": 196215},
+    {"limit": 190000, "actual": False},
+    {"limit": 190000, "actual": None},
+    {"limit": 190000, "actual": 2**53},
+):
+    emitted_bad = _capture_host_error(worker_code="prompt_part_too_long", **bad_emit)
+    assert "limit" not in emitted_bad and "actual" not in emitted_bad, bad_emit
 
 print(
     "Native worker fixture: health, streaming, cancel, error mapping, pool concurrency, SSE completion and usage PASS"

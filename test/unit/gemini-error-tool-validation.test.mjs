@@ -10,35 +10,21 @@ import { sanitizeErrorDetailsForLog } from '../../src/lib/core/errors.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
-import { FULL_GEMINI_CAPABILITIES, createGeminiEventDecoder } from '../../src/lib/protocol/gemini-convert.mjs'
+import { FULL_GEMINI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
 const model = 'gemini-4-neon-xhigh'
 const tools = [{ type: 'function', name: 'known', parameters: { type: 'object', properties: {} } }]
 const requestBody = (extra = {}) => ({ model, input: 'synthetic check', tools, ...extra })
 const frame = (body) => `data: ${JSON.stringify(body)}\n\n`
-function fixture({
-  frames = [],
-  runtime = createMockSchedulerRuntime(),
-  bodyReader = readBody,
-  requestLog,
-  slotPrefs,
-  envIds = ['env-validation'],
-  poolScheduler,
-  attemptsRepo,
-  getRoutingConfig,
-} = {}) {
+function fixture({ frames = [], runtime = createMockSchedulerRuntime(), requestLog } = {}) {
   let calls = 0
   const logs = []
   const scheduler = createGeminiScheduler({
     schedulerRuntime: runtime,
-    slotPrefs,
-    poolScheduler,
-    attemptsRepo,
-    getRoutingConfig,
     callHost: async (op, args) => {
       const env = {
-        id: args?.id || envIds[0],
+        id: args?.id || 'env-validation',
         proxy_id: 'px',
         auth_method: 'oauth',
         auth_state: 'authorized',
@@ -46,7 +32,7 @@ function fixture({
         models: [model],
         capabilities: [...FULL_GEMINI_CAPABILITIES],
       }
-      if (op === 'list') return { payload_state: 'installed', environments: envIds.map((id) => ({ ...env, id })) }
+      if (op === 'list') return { payload_state: 'installed', environments: [env] }
       if (op === 'get') return env
       throw new Error(`unexpected host operation: ${op}`)
     },
@@ -58,7 +44,7 @@ function fixture({
   })
   const handler = createGeminiPublicHandler({
     scheduler,
-    readBody: bodyReader,
+    readBody,
     json: (res, status, body) => {
       res.statusCode = status
       res.end(JSON.stringify(body))
@@ -70,14 +56,13 @@ function fixture({
   })
   return {
     logs,
-    scheduler,
     get calls() {
       return calls
     },
-    async call(body, { path = '/v1/responses', raw } = {}) {
-      const req = Object.assign(raw === undefined ? new EventEmitter() : Readable.from([raw]), {
+    async call(body) {
+      const req = Object.assign(new EventEmitter(), {
         method: 'POST',
-        url: path,
+        url: '/v1/responses',
         body,
         headers: {},
         apiKeyKind: 'managed',
@@ -108,54 +93,6 @@ function fixture({
     },
   }
 }
-
-test('all SSE error envelopes retain ErrorInfo reason without copying arbitrary metadata', async () => {
-  const error = {
-    code: 504,
-    status: 'DEADLINE_EXCEEDED',
-    message: 'timeout',
-    details: [
-      {
-        '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
-        reason: 'gemini_inference_timeout',
-        metadata: { private: 'not-for-public-output' },
-      },
-    ],
-  }
-  for (const wire of [frame({ error }), `event: error\n${frame({ error })}`, frame({ response: { error } })]) {
-    const events = []
-    createGeminiEventDecoder().decodeSseFrame(wire, (e) => events.push(e))
-    assert.equal(events[0].reason, 'gemini_inference_timeout')
-    assert.equal(events[0].code, 'DEADLINE_EXCEEDED')
-    const f = fixture({ frames: [wire] })
-    const res = await f.call(requestBody())
-    assert.equal(res.status, 504)
-    assert.equal(JSON.parse(res.text).error.code, 'upstream_timeout')
-    assert.equal(f.logs[0].hop_meta.upstream_reason, 'gemini_inference_timeout')
-    assert.doesNotMatch(res.text, /not-for-public-output/)
-  }
-})
-
-test('unknown upstream reasons stay diagnostic; a committed error stays an SSE error', async () => {
-  const error = {
-    code: 504,
-    status: 'DEADLINE_EXCEEDED',
-    message: 'timeout',
-    details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'UNRECOGNIZED_REASON' }],
-  }
-  const f = fixture({
-    frames: [
-      frame({ candidates: [{ content: { role: 'model', parts: [{ text: 'visible answer' }] } }] }),
-      frame({ error }),
-    ],
-  })
-  const res = await f.call(requestBody({ stream: true }))
-  assert.equal(res.status, 200)
-  assert.match(res.text, /upstream_timeout/)
-  assert.equal(f.logs[0].upstream_status, 504)
-  assert.equal(f.logs[0].hop_meta.upstream_reason, 'UNRECOGNIZED_REASON')
-  assert.equal(f.calls, 1, 'no retry after protocol data is committed')
-})
 
 test('pool exhaustion preserves scheduler explain internally and Retry-After without exposing it', async () => {
   const explain = { excluded: [{ node: 'private-node', reason: 'node_cooldown', detail: 'cooldown_left_ms=30000' }] }

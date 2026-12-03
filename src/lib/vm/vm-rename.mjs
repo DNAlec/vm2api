@@ -4,7 +4,7 @@
  */
 import fs from 'node:fs'
 import path from 'node:path'
-import { isDbOpen, getDb } from '../db/database.mjs'
+import { isDbOpen, getDb, withTransaction } from '../db/database.mjs'
 import { atomicWriteJson, invalidateReadCache, invalidateVmSlotReadCache, isValidVmId } from './vm-file.mjs'
 import { removeVmFromDb } from './vm-db-sync.mjs'
 import { getActiveCodexRuntimeStore } from '../pool/codex-runtime-store.mjs'
@@ -20,12 +20,14 @@ export function parseVmRenameId(value) {
 }
 
 /** File-level refusal. A live container is checked separately. */
-export function vmRenameBlock(vm) {
+export function vmRenameBlock(vm, { trustLiveContainerCheck = false } = {}) {
   if (!vm) return { status: 404, code: 'vm_not_found', message: 'vm not found' }
   if (vm.node_id) {
     return { status: 409, code: 'remote_vm', message: '远程节点上的槽不能改编号' }
   }
-  const running = String(vm.status || '').toLowerCase() === 'running' || vm.runtime?.stopped === false
+  const status = String(vm.status || '').toLowerCase()
+  const allowStaleStoppedRuntime = status === 'stopped' && trustLiveContainerCheck
+  const running = status === 'running' || (!allowStaleStoppedRuntime && vm.runtime?.stopped === false)
   if (running) {
     return { status: 409, code: 'vm_running', message: '运行中的槽不能改编号，请先关机' }
   }
@@ -58,7 +60,7 @@ export function retargetVmId(fromId, toId) {
   if (!isDbOpen()) return
   const db = getDb()
   const tables = tableNames(db)
-  const tx = db.transaction(() => {
+  withTransaction(db, () => {
     const move = (table) => {
       if (!tables.has(table) || !columnNames(db, table).has('vm_id')) return
       db.prepare(`UPDATE ${table} SET vm_id = ? WHERE vm_id = ?`).run(toId, fromId)
@@ -89,7 +91,6 @@ export function retargetVmId(fromId, toId) {
       }
     }
   })
-  tx()
   getActiveCodexRuntimeStore()?.retargetVmId?.(fromId, toId)
 }
 
@@ -118,7 +119,7 @@ export function renameVmId(projectRoot, fromId, toId, { discardContainer } = {})
   } catch {
     return { ok: false, status: 404, code: 'vm_not_found', message: 'vm not found' }
   }
-  const blocked = vmRenameBlock(vm)
+  const blocked = vmRenameBlock(vm, { trustLiveContainerCheck: Boolean(discardContainer) })
   if (blocked) return { ok: false, ...blocked }
   if (fs.existsSync(toFile) || fs.existsSync(toHome)) {
     return { ok: false, status: 409, code: 'vm_id_taken', message: '这个编号已经有槽' }
@@ -139,7 +140,16 @@ export function renameVmId(projectRoot, fromId, toId, { discardContainer } = {})
   let retargeted = false
   let previousActive = null
   const activeFile = path.join(dir, 'active.json')
-  const next = { ...vm, id: nextId, updated_at: new Date().toISOString() }
+  const nextRuntime =
+    vm.runtime && typeof vm.runtime === 'object' && vm.runtime.stopped === false
+      ? { ...vm.runtime, stopped: true, pid: null, ip: null }
+      : vm.runtime
+  const next = {
+    ...vm,
+    ...(nextRuntime !== vm.runtime ? { runtime: nextRuntime } : {}),
+    id: nextId,
+    updated_at: new Date().toISOString(),
+  }
   try {
     if (fs.existsSync(fromHome)) {
       fs.renameSync(fromHome, toHome)

@@ -140,6 +140,7 @@ const PANEL_ROUTE_SAMPLES = [
   ['POST', '/api/panel/proxies/geo'],
   ['PUT', '/api/panel/proxies/config'],
   ['POST', '/api/panel/proxies/p1/probe'],
+  ['POST', '/api/panel/proxies/p1/anthropic-probe'],
   ['POST', '/api/panel/proxies/p1/geo'],
   ['POST', '/api/panel/proxies/p1/enable'],
   ['POST', '/api/panel/proxies/p1/disable'],
@@ -181,7 +182,7 @@ test('settings save imports public routing notify helpers', () => {
   const routes = fs.readFileSync(path.join(root, 'src/lib/admin/panel-routes.mjs'), 'utf8')
   assert.match(
     routes,
-    /import\s*\{[^}]*publicNotifyConfig[^}]*publicRoutingNotify[^}]*\}\s*from\s*['"]\.\/notify\.mjs['"]/,
+    /import\s*\{[^}]*publicNotifyConfig[^}]*publicRoutingConfig[^}]*\}\s*from\s*['"]\.\/notify\.mjs['"]/,
   )
 })
 

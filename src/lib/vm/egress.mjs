@@ -15,6 +15,7 @@ import { getDb, isDbOpen } from '../db/database.mjs'
 import { ProxiesRepo } from '../db/repos/proxies-repo.mjs'
 import { SettingsRepo } from '../db/repos/settings-repo.mjs'
 import { toHostPath } from './host-path.mjs'
+import { resolvePackagedBin } from './vm-file.mjs'
 import { socksEndpoint, socksProxyUrl } from './socks-address.mjs'
 import { assertProxyAllowed, proxyBlockedReason } from './proxy-policy.mjs'
 import { collectTakenSubnets, createSubnetAllocator, gatewayOf, parseCidr, subnetPoolConfig } from './subnet-pool.mjs'
@@ -30,14 +31,26 @@ import {
   sharedIpOf,
   sharedChainName,
   sharedEgressId,
-  sharedMembersOf,
   sharedNetworkName,
   sharedNodeIdForVm,
   sharedRoutes,
   unroutedMembers,
 } from './shared-egress.mjs'
 
-export const EGRESS_BIN = process.env.KIN_EGRESS_BIN || '/opt/kin-gateway/bin/kin-egress'
+export const EGRESS_BIN = resolvePackagedBin('kin-egress', {
+  envVars: ['KIN_EGRESS_BIN'],
+  includeRepoRoot: false,
+})
+
+function egressBinFor(projectRoot) {
+  return projectRoot
+    ? resolvePackagedBin('kin-egress', {
+        envVars: ['KIN_EGRESS_BIN'],
+        projectRoot,
+        includeRepoRoot: false,
+      })
+    : EGRESS_BIN
+}
 export const LOCAL_EGRESS_ID = 'px-local'
 
 /**
@@ -456,14 +469,17 @@ function egressProcessPids() {
   const probe = pidNamespaceCommand([
     'sh',
     '-c',
-    // The loop's status is the last /proc entry's grep; end with true so a non-matching tail is not a failed scan.
-    'for dir in /proc/[1-9]*; do tr "\\0" " " < "$dir/cmdline" 2>/dev/null | grep -q kin-egress && basename "$dir"; done; true',
+    // One grep over every cmdline instead of a tr|grep pair per process: a host with a
+    // thousand processes took seconds per scan, blocking the event loop. Relative paths
+    // keep the argument list short. -s skips processes that exit mid-scan; grep then
+    // exits 2, so end with true.
+    'cd /proc && grep -ls kin-egress [1-9]*/cmdline; true',
   ])
   const result = sh(probe)
   if (!result.ok) return []
   return result.stdout
     .split(/\s+/)
-    .map(Number)
+    .map((line) => Number(/^(\d+)\/cmdline$/.exec(line)?.[1]))
     .filter((pid) => Number.isInteger(pid) && pid > 0)
 }
 
@@ -1239,7 +1255,7 @@ export async function startEgressProcess({
   tcpPort,
   dnsPort,
   listenHost,
-  bin = EGRESS_BIN,
+  bin = egressBinFor(projectRoot),
   dnsUpstream = '',
   dnsEmptyTypes = [],
   domainForward = false,
@@ -1417,7 +1433,7 @@ function egressContainerVerdict(projectRoot, proxyId, container, info, bin) {
 export async function inspectEgressProcessAsync(
   projectRoot,
   proxyId,
-  { runtime = egressRuntime(), runDocker = dockerAsync, bin = EGRESS_BIN } = {},
+  { runtime = egressRuntime(), runDocker = dockerAsync, bin = egressBinFor(projectRoot) } = {},
 ) {
   if (runtime !== 'container') return inspectEgressProcess(projectRoot, proxyId, { runtime, bin })
   const container = egressContainerName(proxyId)
@@ -1433,7 +1449,7 @@ export async function inspectEgressProcessAsync(
 export function inspectEgressProcess(
   projectRoot,
   proxyId,
-  { runtime = egressRuntime(), runDocker = docker, bin = EGRESS_BIN } = {},
+  { runtime = egressRuntime(), runDocker = docker, bin = egressBinFor(projectRoot) } = {},
 ) {
   if (runtime === 'container') {
     const container = egressContainerName(proxyId)
@@ -1535,14 +1551,6 @@ export async function waitEgressExit(
   if (!killed.ok && pidAlive(pid)) return { ok: false, error: 'egress_kill_failed', pid }
   const reaped = await waitEgressReap(pid, killGraceMs)
   if (!reaped.ok) return reaped
-  return { ok: true }
-}
-
-export async function drainEgressForProxyConfig(projectRoot, proxyId) {
-  for (const pid of egressPidsForProxyConfig(projectRoot, proxyId)) {
-    const stopped = await stopOwnedEgress(pid)
-    if (!stopped.ok) return stopped
-  }
   return { ok: true }
 }
 
@@ -1897,19 +1905,6 @@ export async function ensureSharedEgress(projectRoot, opts = {}) {
   return runExclusiveProxyEgress(projectRoot, sharedEgressId(opts?.nodeId), () => startSharedEgress(projectRoot, opts))
 }
 
-/**
- * Bring a node's shared helper in line with the VMs on it.
- *
- * The one-line form for a call site that holds the VM list. Where
- * `ensureProxyEgress` is handed the one proxy whose helper it ensures, this is
- * handed the node's VMs and derives the membership, because a shared helper's
- * config depends on all of them rather than on any one.
- */
-export async function ensureSharedEgressForVms(projectRoot, vms = [], { nodeId = '', proxyUrlOf, ...opts } = {}) {
-  const members = sharedMembersOf(vms, { nodeId, proxyUrlOf: proxyUrlOf || ((vm) => boundProxyUrl(vm?.proxy)) })
-  return ensureSharedEgress(projectRoot, { nodeId, members, ...opts })
-}
-
 /** The route table the helper is currently configured with, as written on disk. */
 export function persistedEgressRoutes(projectRoot, proxyId) {
   try {
@@ -2065,24 +2060,6 @@ export async function ensureSharedEgressForVm(
     }
     return { ...started, ip, subnet: net.subnet, dropped: existing.length - pruned.length }
   })
-}
-
-export function stopSharedEgress(projectRoot, nodeId = '', { runDocker = docker, runIptables = iptables } = {}) {
-  const info = inspectSharedEgressNetwork(nodeId, runDocker)
-  const stopped = stopEgressProcess(projectRoot, sharedEgressId(nodeId), { runDocker })
-  if (info?.subnet) {
-    removeIptables(
-      sharedIptablesPlan({
-        chain: sharedChainName(nodeId),
-        bridge: info.bridge,
-        subnet: info.subnet,
-        tcpPort: 0,
-        dnsPort: 0,
-      }),
-      runIptables,
-    )
-  }
-  return { ok: true, proxy_id: sharedEgressId(nodeId), ...stopped }
 }
 
 export function stopProxyEgress(projectRoot, proxyId, { subnet, runDocker = docker, runIptables = iptables } = {}) {
