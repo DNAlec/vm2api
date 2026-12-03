@@ -1,6 +1,6 @@
 import { createGeminiInferenceEvidence } from '../../src/lib/gemini/inference-evidence.mjs'
 import assert from 'node:assert/strict'
-import { createHook } from 'node:async_hooks'
+import { createHook, executionAsyncId } from 'node:async_hooks'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -39,6 +39,7 @@ function silenceFixture(t, { native, plan, end = true, idle = 200, firstByte = i
   const controller = new AbortController()
   const releases = []
   const runtime = createMockSchedulerRuntime({ onRelease: ({ payload }) => releases.push(payload) })
+  const timingEvents = []
   let openedAt
   let lastByteAt
   let transportDestroys = 0
@@ -57,10 +58,11 @@ function silenceFixture(t, { native, plan, end = true, idle = 200, firstByte = i
     }),
     responseFactory: () => {
       const timers = []
-      openedAt = Date.now()
+      openedAt = performance.now()
       response = new Readable({
         read() {},
         destroy(err, cb) {
+          timingEvents.push({ type: 'destroy', id: executionAsyncId() })
           transportDestroys++
           for (const timer of timers) clearTimeout(timer)
           cb(err)
@@ -69,7 +71,8 @@ function silenceFixture(t, { native, plan, end = true, idle = 200, firstByte = i
       for (const [delay, bytes] of plan) {
         timers.push(
           setTimeout(() => {
-            lastByteAt = Date.now()
+            lastByteAt = performance.now()
+            timingEvents.push({ type: 'chunk', delay, bytes })
             response.push(bytes)
           }, delay),
         )
@@ -90,7 +93,11 @@ function silenceFixture(t, { native, plan, end = true, idle = 200, firstByte = i
       if (caller?.includes('/gemini/scheduler.mjs:')) {
         schedulerTimers.set(id, resource)
         recordedTimers.push(resource)
+        timingEvents.push({ type: 'arm', id, delay: resource._idleTimeout })
       }
+    },
+    before(id) {
+      if (schedulerTimers.has(id)) timingEvents.push({ type: 'fire', id })
     },
     destroy(id) {
       schedulerTimers.delete(id)
@@ -112,8 +119,9 @@ function silenceFixture(t, { native, plan, end = true, idle = 200, firstByte = i
     ...f,
     releases,
     controller,
-    elapsed: () => Date.now() - openedAt,
-    silence: () => Date.now() - (lastByteAt || openedAt),
+    timingEvents,
+    elapsed: () => performance.now() - openedAt,
+    silence: () => performance.now() - (lastByteAt ?? openedAt),
     transportDestroys: () => transportDestroys,
     run: (opts = {}) =>
       f.scheduler.stream({
@@ -127,6 +135,29 @@ function silenceFixture(t, { native, plan, end = true, idle = 200, firstByte = i
       }),
     cancellations: () => f.cancellations,
   }
+}
+
+function assertWatchdogExpiry(f, delays) {
+  const armed = f.timingEvents.filter(({ type }) => type === 'arm')
+  const fired = f.timingEvents.filter(({ type }) => type === 'fire')
+  const destroyed = f.timingEvents.filter(({ type }) => type === 'destroy')
+  // Real Node timers have millisecond granularity: a Date.now() difference can
+  // be one tick short. Verify the exact requested policy + grace and that the
+  // latest armed timer actually fired and directly destroyed the response.
+  assert.deepEqual(
+    armed.map(({ delay }) => delay),
+    delays,
+  )
+  assert.deepEqual(
+    fired.map(({ id }) => id),
+    [armed.at(-1).id],
+  )
+  assert.deepEqual(
+    destroyed.map(({ id }) => id),
+    [fired[0].id],
+  )
+  assert.ok(f.timingEvents.indexOf(armed.at(-1)) < f.timingEvents.indexOf(fired[0]))
+  assert.ok(f.timingEvents.indexOf(fired[0]) < f.timingEvents.indexOf(destroyed[0]))
 }
 
 const silenceText = frame({ candidates: [{ content: { parts: [{ text: 'x' }] } }] })
@@ -146,7 +177,7 @@ for (const native of [false, true]) {
       assert.equal(err.workerCode, 'idle_timeout')
       return true
     })
-    assert.ok(f.silence() >= 220, `fired before idle + grace: ${f.silence()}ms`)
+    assertWatchdogExpiry(f, [220, 220])
     assert.ok(f.silence() < 700, `stalled for ${f.silence()}ms`)
     assert.equal(f.responses[0].destroyed, true, 'stalled response must be destroyed')
     assert.equal(f.transportDestroys(), 1)
@@ -185,13 +216,24 @@ for (const native of [false, true]) {
   test(`silence watchdog includes first-byte policy before first chunk (native=${native})`, async (t) => {
     const f = silenceFixture(t, { native, plan: [[280, silenceDone]], idle: 100, firstByte: 400 })
     assert.equal((await f.run()).text, 'done')
-    assert.ok(f.elapsed() >= 280)
+    assert.deepEqual(
+      f.timingEvents.filter(({ type }) => type === 'chunk'),
+      [{ type: 'chunk', delay: 280, bytes: silenceDone }],
+    )
+    assert.deepEqual(
+      f.timingEvents.filter(({ type }) => type === 'arm').map(({ delay }) => delay),
+      [420, 120],
+    )
+    assert.equal(
+      f.timingEvents.some(({ type }) => type === 'fire'),
+      false,
+    )
   })
 
   test(`silence watchdog bounds headers-only silence (native=${native})`, async (t) => {
     const f = silenceFixture(t, { native, plan: [], end: false, idle: 100, firstByte: 300 })
     await assert.rejects(f.run(), { status: 504, code: 'gemini_inference_timeout', upstreamReason: 'idle_timeout' })
-    assert.ok(f.elapsed() >= 320)
+    assertWatchdogExpiry(f, [320])
     assert.ok(f.elapsed() < 800)
     assert.equal(f.responses[0].destroyed, true)
     assert.equal(f.releases.length, 1)
