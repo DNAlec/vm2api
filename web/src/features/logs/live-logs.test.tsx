@@ -13,6 +13,7 @@ import {
   ActiveSessionsList,
   sessionInflightState,
 } from './active-sessions-list'
+import { LOGS_TABLE_COLUMNS } from './column-visibility'
 import { SummaryTab } from './log-detail/summary-tab'
 import {
   USAGE_LOGS_BATCH_QUERY_KEY,
@@ -934,67 +935,109 @@ describe('request log detail parallel fetch, log stats key, and batch-only reset
     ).toBe(true)
   })
 
-  it('renders 0 instead of dash for completed Codex/Gemini rows with null cacheCreationInputTokens, while keeping reported values and in-flight dash', () => {
-    const codexRow = makeLogRow({
-      id: 'log_codex_null_cw',
-      requestId: 'req_codex_null_cw',
+  it.each([
+    {
+      label: 'completed Codex with unreported cache writes',
       model: 'gpt-5.4',
       endpoint: '/v1/responses',
       protocol: 'openai.responses',
-      inputTokens: 823,
-      outputTokens: 58,
       cacheCreationInputTokens: null,
       cacheReadInputTokens: 240128,
-    })
-    const geminiWriteRow = makeLogRow({
-      id: 'log_gem_cw',
-      requestId: 'req_gem_cw',
+      inFlight: false,
+      expectedCache: '写0读240.13K',
+    },
+    {
+      label: 'completed Gemini with unreported cache writes',
       model: 'gemini-4-neon',
       endpoint: '/v1beta/models/gemini-4-neon:generateContent',
       protocol: 'google.gemini',
-      inputTokens: 300,
-      outputTokens: 60,
-      cacheCreationInputTokens: 1500,
-      cacheReadInputTokens: 700,
-    })
-    const inFlightRow = makeLogRow({
-      id: '0',
-      requestId: 'req_inflight_cw',
-      statusCode: null,
-      inputTokens: 0,
-      outputTokens: 0,
       cacheCreationInputTokens: null,
       cacheReadInputTokens: 0,
-      in_flight: true,
-      _live: { phase: 'streaming', started_at: Date.now() - 1000 },
-    })
-    mockState.infiniteResult = {
-      data: {
-        pages: [
-          {
-            logs: [codexRow, geminiWriteRow, inFlightRow],
-            nextCursor: null,
-            hasMore: false,
-          },
-        ],
-      },
-      error: null,
-      isLoading: false,
-      hasNextPage: false,
-      isFetchingNextPage: false,
-      fetchNextPage: () => {},
+      inFlight: false,
+      expectedCache: '写0读0',
+    },
+    {
+      label: 'completed Gemini with reported cache writes',
+      model: 'gemini-4-neon',
+      endpoint: '/v1beta/models/gemini-4-neon:generateContent',
+      protocol: 'google.gemini',
+      cacheCreationInputTokens: 1500,
+      cacheReadInputTokens: 700,
+      inFlight: false,
+      expectedCache: '写1.5K读700',
+    },
+    {
+      label: 'in-flight Gemini awaiting cache usage',
+      model: 'gemini-4-neon',
+      endpoint: '/v1beta/models/gemini-4-neon:generateContent',
+      protocol: 'google.gemini',
+      cacheCreationInputTokens: null,
+      cacheReadInputTokens: 0,
+      inFlight: true,
+      expectedCache: null,
+    },
+    {
+      label: 'in-flight Gemini with reported cache usage',
+      model: 'gemini-4-neon',
+      endpoint: '/v1beta/models/gemini-4-neon:generateContent',
+      protocol: 'google.gemini',
+      cacheCreationInputTokens: 1500,
+      cacheReadInputTokens: 700,
+      inFlight: true,
+      expectedCache: '写1.5K读700',
+    },
+  ])(
+    'renders cache values for $label',
+    ({ label: _label, inFlight, expectedCache, ...fields }) => {
+      const row = makeLogRow({
+        ...fields,
+        originalModel: fields.model,
+        statusCode: inFlight ? null : 200,
+        in_flight: inFlight,
+        _live: inFlight
+          ? { phase: 'streaming', started_at: Date.now() - 1000 }
+          : null,
+      })
+      mockState.infiniteResult = {
+        data: {
+          pages: [
+            {
+              logs: [row],
+              nextCursor: null,
+              hasMore: false,
+            },
+          ],
+        },
+        error: null,
+        isLoading: false,
+        hasNextPage: false,
+        isFetchingNextPage: false,
+        fetchNextPage: () => {},
+      }
+
+      const html = renderToStaticMarkup(
+        <VirtualizedLogsTable
+          filters={{}}
+          autoRefreshEnabled={false}
+          hiddenColumns={LOGS_TABLE_COLUMNS.filter(
+            ({ id }) => id !== 'cache'
+          ).map(({ id }) => id)}
+          onOpenDetail={() => {}}
+        />
+      )
+
+      // Assert the read/write text together, regardless of nested labels or CSS.
+      // With other optional columns hidden, only pending cache can render a dash.
+      const text = html.replace(/<[^>]*>/g, '')
+      const dashCells = html.match(/>-(?=<)/g) ?? []
+      if (expectedCache === null) {
+        expect(dashCells).toHaveLength(1)
+        expect(text).not.toContain('写')
+        expect(text).not.toContain('读')
+      } else {
+        expect(text).toContain(expectedCache)
+        expect(dashCells).toHaveLength(0)
+      }
     }
-
-    const html = renderToStaticMarkup(
-      <VirtualizedLogsTable
-        filters={{}}
-        autoRefreshEnabled={false}
-        onOpenDetail={() => {}}
-      />
-    )
-
-    expect(html).toContain('<span class="ml-auto">0</span>')
-    expect(html).toContain('<span class="ml-auto">1.5K</span>')
-    expect(html).not.toContain('<span class="ml-auto">-</span>')
-  })
+  )
 })
