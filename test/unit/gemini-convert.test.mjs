@@ -2804,7 +2804,10 @@ test('four protocols preserve colliding client fields through history and respon
       }
       const canonical = canonicalizeInboundForAntigravity(protocol, body, { policy: { normalization: 'off' } })
       assert.deepEqual(
-        restoreAgyBridgeToolArgs(historyArgs(canonical.body), canonical.toolSchemasByName.get('run')),
+        restoreAgyBridgeToolArgs(
+          historyArgs(canonical.body),
+          canonical.toolSchemasByName.get(protocol === 'openai-responses' ? JSON.stringify(['', 'run']) : 'run'),
+        ),
         args,
         protocol,
       )
@@ -2824,6 +2827,78 @@ test('four protocols preserve colliding client fields through history and respon
         events.push(ev),
       )
       assert.deepEqual(events[0].args, args, protocol)
+    }
+  }
+})
+
+test('Responses IR preserves namespace identities through dotted wire-name collisions and tool choices', () => {
+  const definitions = [
+    { name: 'run', namespace: 'safe', args: { toolSummary: 'namespaced', _client_toolSummary: 'business' } },
+    { name: 'safe.run', args: { toolSummary: 'dotted' } },
+    { name: 'run', args: { toolSummary: 'global' } },
+  ]
+  const tools = definitions.map(({ name, namespace, args }) => {
+    const tool = {
+      type: 'function',
+      name,
+      parameters: {
+        type: 'object',
+        properties: Object.fromEntries(Object.keys(args).map((key) => [key, { type: 'string' }])),
+      },
+    }
+    return namespace ? { type: 'namespace', name: namespace, tools: [tool] } : tool
+  })
+  const input = definitions.flatMap(({ name, namespace, args }, index) => [
+    {
+      type: 'function_call',
+      call_id: `history_${index}`,
+      name,
+      ...(namespace ? { namespace } : {}),
+      arguments: JSON.stringify(args),
+    },
+    { type: 'function_call_output', call_id: `history_${index}`, output: 'done' },
+  ])
+  const body = { model: 'gemini-4-neon', tools, input }
+  const ir = parseInboundToGemini('openai-responses', body)
+  assert.equal(ir.tools.length, 3)
+  const wireNames = ir.tools.map((tool) => tool.wireName)
+  assert.equal(new Set(wireNames).size, 3)
+  const expectedArgs = definitions.map((tool, index) =>
+    index === 0
+      ? { _client_toolSummary: tool.args._client_toolSummary, _client_toolSummary_2: tool.args.toolSummary }
+      : { _client_toolSummary: tool.args.toolSummary },
+  )
+  const assertHistory = (outbound) => {
+    const calls = outbound.contents.flatMap((message) => message.parts).filter((part) => part.functionCall)
+    assert.deepEqual(
+      calls.map((part) => [part.functionCall.name, part.functionCall.args]),
+      wireNames.map((name, index) => [name, expectedArgs[index]]),
+    )
+    const results = outbound.contents.flatMap((message) => message.parts).filter((part) => part.functionResponse)
+    assert.deepEqual(
+      results.map((part) => part.functionResponse.name),
+      wireNames,
+    )
+  }
+  assertHistory(buildGeminiRequest(ir, { target: 'antigravity' }))
+  const restored = []
+  const transform = createGeminiRestoreTransform(ir.restoreContext, { target: 'antigravity' })
+  for (const [index, name] of wireNames.entries()) {
+    transform.push({ kind: 'tool_call', id: `reply_${index}`, name, args: expectedArgs[index] }, (ev) =>
+      restored.push(ev),
+    )
+  }
+  assert.deepEqual(
+    restored.map((event) => [event.name, event.namespace || '', event.args]),
+    definitions.map((tool) => [tool.name, tool.namespace || '', tool.args]),
+  )
+  for (const [index, tool] of definitions.entries()) {
+    const choice = { type: 'function', name: tool.name, namespace: tool.namespace || 'functions' }
+    for (const tool_choice of [choice, { type: 'allowed_tools', mode: 'required', tools: [choice] }]) {
+      const selectedIr = parseInboundToGemini('openai-responses', { ...body, tool_choice })
+      const outbound = buildGeminiRequest(selectedIr, { target: 'antigravity' })
+      assert.deepEqual(outbound.toolConfig.functionCallingConfig.allowedFunctionNames, [wireNames[index]])
+      assertHistory(outbound)
     }
   }
 })

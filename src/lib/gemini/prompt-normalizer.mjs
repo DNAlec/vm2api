@@ -1052,6 +1052,11 @@ function orderedDistinctStringsLocal(items) {
 /** Parameter names CRAGGemini / agy may inject when materializing MCP tools (#1915). */
 const AGY_BRIDGE_INJECTED_PARAMS = new Set(['toolSummary'])
 
+// Responses namespaces are separate from names: a flat "ns.run" is not ns/run.
+export function responsesToolIdentity(name, namespace) {
+  return JSON.stringify([namespace && namespace !== 'functions' ? namespace : '', name])
+}
+
 function agyBridgeClientAlias(param, schema) {
   const base = `_client_${param}`
   const props = isPlainObj(schema?.properties) ? schema.properties : {}
@@ -1946,6 +1951,8 @@ function filterResponsesToolsByAllowedSet(tools, allowedSet) {
 
 function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules, scopesTouched, strippedFields }) {
   const toolSchemasByName = new Map()
+  const schemaKey = (name, namespace) =>
+    protocol === 'openai-responses' ? responsesToolIdentity(name, namespace) : name
   let out = body
   const cleanDescription = (desc) => {
     if (typeof desc !== 'string' || !desc) return desc
@@ -2000,7 +2007,7 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
               : isPlainObj(decl.parameters_json_schema)
                 ? decl.parameters_json_schema
                 : null
-          if (name && rawSchema) toolSchemasByName.set(name, rawSchema)
+          if (name && rawSchema) toolSchemasByName.set(schemaKey(name), rawSchema)
           if (decl.parameters !== undefined) {
             const safe = cleanRootToolSchema(decl.parameters)
             if (safe !== decl.parameters) {
@@ -2047,7 +2054,8 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
           const childFn = child.type === 'function' && isPlainObj(child.function) ? child.function : null
           if (childFn) {
             const cName = typeof childFn.name === 'string' ? childFn.name : ''
-            if (cName && isPlainObj(childFn.parameters)) toolSchemasByName.set(cName, childFn.parameters)
+            if (cName && isPlainObj(childFn.parameters))
+              toolSchemasByName.set(schemaKey(cName, entry.name), childFn.parameters)
             let fnChanged = false
             let nextFn = childFn
             if (childFn.parameters !== undefined) {
@@ -2070,7 +2078,8 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
             }
           } else {
             const cName = typeof child.name === 'string' ? child.name : ''
-            if (cName && isPlainObj(child.parameters)) toolSchemasByName.set(cName, child.parameters)
+            if (cName && isPlainObj(child.parameters))
+              toolSchemasByName.set(schemaKey(cName, entry.name), child.parameters)
             if (child.parameters !== undefined) {
               const safe = cleanRootToolSchema(child.parameters)
               if (safe !== child.parameters) {
@@ -2101,7 +2110,7 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
       if (entry.type === 'function' && isPlainObj(entry.function)) {
         const fn = entry.function
         const name = typeof fn.name === 'string' ? fn.name : ''
-        if (name && isPlainObj(fn.parameters)) toolSchemasByName.set(name, fn.parameters)
+        if (name && isPlainObj(fn.parameters)) toolSchemasByName.set(schemaKey(name), fn.parameters)
         let fnChanged = false
         let nextFn = fn
         if (fn.parameters !== undefined) {
@@ -2131,7 +2140,7 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
       let entryChanged = false
       let nextEntry = entry
       if (entry.input_schema !== undefined) {
-        if (name && isPlainObj(entry.input_schema)) toolSchemasByName.set(name, entry.input_schema)
+        if (name && isPlainObj(entry.input_schema)) toolSchemasByName.set(schemaKey(name), entry.input_schema)
         const safe = cleanRootToolSchema(entry.input_schema)
         if (safe !== entry.input_schema) {
           nextEntry = { ...nextEntry, input_schema: safe }
@@ -2139,7 +2148,7 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
         }
       }
       if (entry.parameters !== undefined) {
-        if (name && isPlainObj(entry.parameters)) toolSchemasByName.set(name, entry.parameters)
+        if (name && isPlainObj(entry.parameters)) toolSchemasByName.set(schemaKey(name), entry.parameters)
         const safe = cleanRootToolSchema(entry.parameters)
         if (safe !== entry.parameters) {
           nextEntry = { ...nextEntry, parameters: safe }
@@ -2164,7 +2173,7 @@ function normalizeClientToolsForAntigravity(body, { protocol, mode, appliedRules
     const nextFns = out.functions.map((fn) => {
       if (!isPlainObj(fn)) return fn
       const name = typeof fn.name === 'string' ? fn.name : ''
-      if (name && isPlainObj(fn.parameters)) toolSchemasByName.set(name, fn.parameters)
+      if (name && isPlainObj(fn.parameters)) toolSchemasByName.set(schemaKey(name), fn.parameters)
       let fnChanged = false
       let nextFn = fn
       if (fn.parameters !== undefined) {
@@ -4086,7 +4095,7 @@ export function canonicalizeInboundForAntigravity(
             nextItem = { ...nextItem, call_id: rawCallId }
           }
           if (nextItem.type === 'function_call' && typeof nextItem.name === 'string') {
-            const schema = toolSchemasByName.get(nextItem.name)
+            const schema = toolSchemasByName.get(responsesToolIdentity(nextItem.name, nextItem.namespace))
             const nextArgs = rewriteSerializedToolArgs(nextItem.arguments, schema)
             if (nextArgs !== nextItem.arguments) nextItem = { ...nextItem, arguments: nextArgs }
           }

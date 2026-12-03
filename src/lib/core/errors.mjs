@@ -1173,9 +1173,6 @@ export function sanitizeErrorDetailsForLog(rawDetails, { status = null, upstream
         compact[key] = out[key]
       }
     }
-    if (Buffer.byteLength(JSON.stringify(compact), 'utf8') > ERROR_DETAILS_MAX_BYTES && compact.root_cause) {
-      compact.root_cause = sanitizeErrorSummary(compact.root_cause, 96)
-    }
     return Object.keys(compact).length ? compact : null
   }
   return out

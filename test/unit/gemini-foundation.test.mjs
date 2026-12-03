@@ -1349,7 +1349,7 @@ test('CRAGGemini end-to-end 4-protocol parity, early-stop cancel, and tool-conti
       '/v1beta/models/gemini-4-neon:generateContent',
       {
         contents: [{ role: 'user', parts: [{ text: 'Return Tokyo temp as JSON' }] }],
-        generationConfig: { maxOutputTokens: 128, responseMimeType: 'application/json' },
+        generationConfig: { temperature: 0.4, maxOutputTokens: 128, responseMimeType: 'application/json' },
       },
       (body) => body.candidates[0].content.parts[0].text,
     ],

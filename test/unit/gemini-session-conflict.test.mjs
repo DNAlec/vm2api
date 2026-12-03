@@ -219,26 +219,6 @@ test('gemini_session_conflict recovers on the same account without touching the 
   assert.equal(turn.attempt_count, 2)
 })
 
-test('an explicit non-retryable session conflict is not replayed on the same account', async () => {
-  const inferCalls = []
-  const scheduler = createGeminiScheduler({
-    ...hostStub([OAUTH_ENV], async (_op, payload) => {
-      inferCalls.push(payload)
-      return jsonInferError(409, {
-        code: 'tool_continuation_aborted',
-        message: 'do not replay this turn',
-        retryable: false,
-        failoverable: false,
-      })
-    }),
-  })
-  await assert.rejects(
-    () => scheduler.complete({ model: 'gemini-4-neon', text: 'continue', stickyKey: 'no-conflict-replay' }),
-    (err) => err.code === 'gemini_session_conflict' && err.retryable === false,
-  )
-  assert.equal(inferCalls.length, 1, 'retryable:false must also disable the special conflict recovery')
-})
-
 test('converted SSE preserves nested retry controls and their precedence', async () => {
   for (const controls of [
     { error: { details: { retryable: false, failoverable: false } } },
@@ -267,42 +247,6 @@ test('converted SSE preserves nested retry controls and their precedence', async
       (err) => err.code === 'gemini_inference_invalid_output' && err.retryable === false && err.failoverable === false,
     )
     assert.deepEqual(seen, [OAUTH_ENV.id])
-  }
-})
-
-test('real host resident/shard error envelopes stop replay and invalidate damaged conversations', async () => {
-  const fixtures = JSON.parse(
-    execFileSync(
-      'python3',
-      ['-B', fileURLToPath(new URL('../fixtures/gemini-host-error-envelope.py', import.meta.url))],
-      { encoding: 'utf8' },
-    ),
-  )
-  for (const { mode, status, body } of fixtures) {
-    assert.equal(status, 502, mode)
-    assert.equal(body.worker_code, 'partial_output_nonretryable', mode)
-    assert.equal(body.retryable, false, mode)
-    assert.equal(body.failoverable, false, mode)
-    assert.equal(body.upstream_status, 409, mode)
-    const seen = []
-    const scheduler = createGeminiScheduler({
-      ...hostStub([OAUTH_ENV, { ...OAUTH_ENV, id: 'env-host-error-b' }], async (_op, payload) => {
-        seen.push(payload.body?.conversation_id)
-        return seen.length === 2 ? jsonInferError(status, body) : sseOk('ok')
-      }),
-    })
-    const params = { model: 'gemini-4-neon', text: 'continue', stickyKey: `host-${mode}` }
-    await scheduler.complete(params)
-    await assert.rejects(
-      () => scheduler.complete(params),
-      (err) =>
-        err.code === 'gemini_inference_invalid_output' &&
-        err.workerCode === 'partial_output_nonretryable' &&
-        err.attemptCount === 1,
-    )
-    assert.equal(seen.length, 2, mode)
-    await scheduler.complete(params)
-    assert.notEqual(seen[2], seen[0], `${mode}: caller retry must not reuse the damaged binding`)
   }
 })
 

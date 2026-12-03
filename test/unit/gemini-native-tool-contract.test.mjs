@@ -1717,6 +1717,7 @@ test('all SSE error envelopes retain ErrorInfo reason without copying arbitrary 
     // Public envelopes use the mapped upstream_timeout; the internal log keeps the reason-derived code.
     assert.equal(JSON.parse(res.text).error.code, 'upstream_timeout')
     assert.equal(f.logs[0].error_code, 'gemini_inference_timeout')
+    assert.equal(f.logs[0].hop_meta.upstream_reason, 'gemini_inference_timeout')
     assert.doesNotMatch(res.text, /not-for-public-output/)
   }
 })
@@ -1737,6 +1738,7 @@ test('unknown upstream reasons stay diagnostic; a committed error stays an SSE e
   assert.match(res.text, /upstream_timeout/)
   assert.doesNotMatch(res.text, /UNRECOGNIZED_REASON/)
   assert.equal(f.logs[0].upstream_status, 504)
+  assert.equal(f.logs[0].hop_meta.upstream_reason, 'UNRECOGNIZED_REASON')
   const events = []
   createGeminiEventDecoder().decodeSseFrame(frame({ error }), (event) => events.push(event))
   assert.equal(events[0].reason, 'UNRECOGNIZED_REASON')
@@ -1744,6 +1746,142 @@ test('unknown upstream reasons stay diagnostic; a committed error stays an SSE e
 })
 
 const responsesEvent = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+for (const stream of [false, true]) {
+  test(`Responses bridge aliases retain namespace identity in history and replies (stream=${stream})`, async () => {
+    const definitions = [
+      { name: 'run', namespace: 'safe', aliases: 1 },
+      { name: 'run', namespace: 'other', aliases: 0 },
+      { name: 'run', aliases: 2 },
+      { name: 'safe.run', aliases: 3 },
+    ].map((tool, index) => {
+      const properties = { toolSummary: { type: 'string' } }
+      const args = { toolSummary: `summary ${index}` }
+      for (let i = 1; i <= tool.aliases; i++) {
+        const key = `_client_toolSummary${i === 1 ? '' : `_${i}`}`
+        properties[key] = { type: 'string' }
+        args[key] = `business ${index}/${i}`
+      }
+      const alias = `_client_toolSummary${tool.aliases === 0 ? '' : `_${tool.aliases + 1}`}`
+      const wireArgs = { ...args, [alias]: args.toolSummary }
+      delete wireArgs.toolSummary
+      return { ...tool, parameters: { type: 'object', properties }, args, wireArgs }
+    })
+    const tools = definitions.map(({ name, namespace, parameters }) => {
+      const tool = { type: 'function', name, parameters }
+      return namespace ? { type: 'namespace', name: namespace, tools: [tool] } : tool
+    })
+    for (const completion of [
+      'terminal-only',
+      'fragmented',
+      'item-done-without-identity',
+      'terminal-without-identity',
+      'provider-complete',
+    ]) {
+      // "functions" is the global namespace even when the declaration is top-level.
+      const calls = definitions.map((tool, index) => ({
+        type: 'function_call',
+        id: `fc_${index}`,
+        call_id: `call_${index}`,
+        name: tool.name,
+        ...(tool.namespace ? { namespace: tool.namespace } : index === 2 ? { namespace: 'functions' } : {}),
+        arguments: JSON.stringify({ ...tool.wireArgs, toolSummary: 'bridge noise' }),
+      }))
+      const input = calls.flatMap((call, index) => [
+        { ...call, arguments: JSON.stringify(definitions[index].args) },
+        { type: 'function_call_output', call_id: call.call_id, output: 'done' },
+      ])
+      const snapshots = completion.endsWith('without-identity')
+        ? calls.map(({ id, call_id, namespace, ...item }) => item)
+        : calls
+      input.push({ role: 'user', content: 'continue' })
+      const frames = []
+      if (completion !== 'terminal-only') {
+        for (const [index, call] of calls.entries()) {
+          frames.push(
+            responsesEvent('response.output_item.added', {
+              output_index: index,
+              item: { ...call, arguments: '' },
+            }),
+          )
+        }
+        // Interleave fragments and split keys so no delta alone contains valid JSON.
+        for (let offset = 0; offset < Math.max(...calls.map((call) => call.arguments.length)); offset += 5) {
+          for (const [index, call] of calls.entries()) {
+            const delta = call.arguments.slice(offset, offset + 5)
+            if (delta)
+              frames.push(
+                responsesEvent('response.function_call_arguments.delta', {
+                  ...(offset % 10 === 0 ? { output_index: index } : {}),
+                  item_id: call.id,
+                  delta,
+                }),
+              )
+          }
+        }
+        if (completion === 'fragmented' || completion === 'item-done-without-identity') {
+          for (const [index, call] of calls.entries()) {
+            if (completion === 'fragmented')
+              frames.push(
+                responsesEvent('response.function_call_arguments.done', {
+                  output_index: index,
+                  item_id: call.id,
+                  arguments: call.arguments,
+                }),
+              )
+            frames.push(responsesEvent('response.output_item.done', { output_index: index, item: snapshots[index] }))
+          }
+        }
+      }
+      frames.push(
+        completion === 'provider-complete'
+          ? `event: kin_provider_result\ndata: ${JSON.stringify({ provider_complete: true, visible_output: true, finish_reason: 'STOP' })}\n\n`
+          : responsesEvent('response.completed', {
+              response: { id: 'resp_aliases', status: 'completed', output: snapshots },
+            }),
+      )
+      const f = fixture({ native: true, frames })
+      const response = await f.call({ model, tools, input, stream })
+      assert.equal(response.status, 200, response.text)
+      const history = f.directCalls[0].bodyObj.input.filter((item) => item.type === 'function_call')
+      assert.deepEqual(
+        history.map((item) => JSON.parse(item.arguments)),
+        definitions.map((tool) => tool.wireArgs),
+        completion,
+      )
+      const events = stream
+        ? response.text
+            .split('\n')
+            .filter((line) => line.startsWith('data: '))
+            .map((line) => JSON.parse(line.slice(6)))
+        : []
+      const output = stream
+        ? events.findLast((event) => event.type === 'response.completed').response.output
+        : JSON.parse(response.text).output
+      assert.deepEqual(
+        output.map((item) => [item.name, item.namespace || '', JSON.parse(item.arguments)]),
+        calls.map((call, index) => [call.name, call.namespace || '', definitions[index].args]),
+        completion,
+      )
+      if (stream && completion !== 'terminal-only') {
+        for (const [index, call] of calls.entries()) {
+          const joined = events
+            .filter((event) => event.type === 'response.function_call_arguments.delta' && event.item_id === call.id)
+            .map((event) => event.delta)
+            .join('')
+          assert.deepEqual(JSON.parse(joined), definitions[index].args, `${completion}/${index}`)
+          const doneIndex = events.findIndex(
+            (event) => event.type === 'response.output_item.done' && event.item.id === call.id,
+          )
+          const deltaIndex = events.findIndex(
+            (event) => event.type === 'response.function_call_arguments.delta' && event.item_id === call.id,
+          )
+          if (doneIndex !== -1) assert.ok(deltaIndex < doneIndex, 'restored arguments must precede item.done')
+        }
+      }
+    }
+  })
+}
+
 for (const stream of [false, true]) {
   test(`native Responses enforces complete namespace identity (stream=${stream})`, async () => {
     for (const kind of ['function', 'custom']) {
