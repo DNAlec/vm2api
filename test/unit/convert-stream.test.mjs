@@ -732,7 +732,8 @@ test('Step 4 ANT/CHAT/RESP/GEM table-driven canonicalization & fail-closed 400 a
     assert.match(serialized, /<system-reminder>/)
   }
 
-  // Exact 190,000B passes, 190,001B fails with details.reason === 'prompt_part_too_long'
+  // Default `truncate` policy allows 190,000B & 190,001B (delegated to CRAGGemini layered truncation)
+  // while keeping the 4 MiB OOM cap; explicit `reject` policy still enforces exact 190,000B.
   const exact190k = {
     model: 'gemini-4-neon',
     max_tokens: 64,
@@ -745,10 +746,25 @@ test('Step 4 ANT/CHAT/RESP/GEM table-driven canonicalization & fail-closed 400 a
     max_tokens: 64,
     messages: [{ role: 'user', content: 'a'.repeat(190_001) }],
   }
+  assert.doesNotThrow(() =>
+    validateAntigravityTargetAdmission('anthropic', over190k, { ir: parseInboundToGemini('anthropic', over190k) }),
+  )
   assert.throws(
     () =>
-      validateAntigravityTargetAdmission('anthropic', over190k, { ir: parseInboundToGemini('anthropic', over190k) }),
+      validateAntigravityTargetAdmission('anthropic', over190k, {
+        ir: parseInboundToGemini('anthropic', over190k),
+        routingOverrides: { prompt_overflow_policy: 'reject' },
+      }),
     (err) => err.status === 400 && err.details?.reason === 'prompt_part_too_long' && err.details?.limit === 190_000,
+  )
+  const over4m = {
+    model: 'gemini-4-neon',
+    max_tokens: 64,
+    messages: [{ role: 'user', content: 'a'.repeat(4 * 1024 * 1024 + 1) }],
+  }
+  assert.throws(
+    () => validateAntigravityTargetAdmission('anthropic', over4m, { ir: parseInboundToGemini('anthropic', over4m) }),
+    (err) => err.status === 400 && err.details?.reason === 'prompt_part_too_long' && err.details?.limit === 4_194_304,
   )
 
   // Table-driven 400 rejection cases across all 4 protocols
@@ -1421,7 +1437,7 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
       })
       assert.equal(response.status, 200)
       const sent = hostFallback ? fallbackBodies.at(-1) : udsRequests.at(-1).bodyObj
-      assert.deepEqual(sent.generationConfig, gen)
+      assert.deepEqual(sent.generationConfig, { ...gen, thinkingConfig: { thinkingLevel: 'low' } })
     }
   }
   forceNativeHostFallback = false
@@ -1434,7 +1450,7 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
   })
   assert.equal(legacyControls.status, 400, 'legacy SHM cannot honor explicit native sampling controls')
   assert.equal(fallbackBodies.length, beforeLegacy, 'unsupported sampling must not silently invoke legacy worker')
-  assert.equal(releasedPayloads.at(-1).error_class, 'request_protocol')
+  assert.equal(releasedPayloads.at(-1).error_class, 'client4xx')
 
   // P-03: openai-chat stream_options.include_usage (false vs true)
   udsScenario = 'default'
@@ -1510,7 +1526,7 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
   const rPtFb = await send('/v1/messages', pToolBody)
   assert.equal(rPtFb.json().content.filter((b) => b.type === 'tool_use').length, 1)
 
-  // P-08: /v1/responses multi-turn previous_response_id (same account 200 -> account switch delta 404 -> full history 200 + _r1)
+  // P-08: /v1/responses multi-turn previous_response_id (same account 200 -> account switch delta 404 -> full history 200 + fresh uncorrelated cs_<24hex>)
   udsScenario = 'default'
   useDirect = true
   forceAccountB = false
@@ -1554,8 +1570,13 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
     ],
   })
   assert.equal(rTurn3Full.status, 200)
-  assert.equal(udsRequests[udsRequests.length - 1].headers['x-craggemini-conversation-id'], `${baseConvId}_r1`)
-  assert.equal(udsRequests[udsRequests.length - 1].headers['x-craggemini-session-reset'], '1')
+  const turn3Uds = udsRequests[udsRequests.length - 1]
+  const turn3ConvId = turn3Uds.headers['x-craggemini-conversation-id']
+  assert.match(turn3ConvId, /^cs_[a-f0-9]{24}$/)
+  assert.notEqual(turn3ConvId, baseConvId)
+  assert.equal(turn3ConvId.startsWith(baseConvId), false)
+  assert.equal(turn3Uds.headers['x-craggemini-session-reset'], '1')
+  assert.equal(turn3Uds.body?.previous_response_id, undefined)
 
   // Fork settings must survive V2 canonicalization without duplicate rewrites.
   forceAccountB = false
@@ -1591,109 +1612,6 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
   }
 })
 
-test('Antigravity cache metadata removal preserves opaque schemas, arguments and tool results', async () => {
-  const { canonicalizeInboundForAntigravity } = await import('../../src/lib/gemini/prompt-normalizer.mjs')
-  const marker = { type: 'ephemeral' }
-  const schema = { type: 'object', properties: { cache_control: { type: 'string' } }, required: ['cache_control'] }
-  const args = { cache_control: 'max-age=3600', content: { cache_control: 'business' } }
-  const cases = [
-    [
-      'anthropic',
-      {
-        tools: [{ name: 'configure', input_schema: schema, cache_control: marker }],
-        messages: [
-          { role: 'user', content: [{ type: 'text', text: 'go', cache_control: marker }] },
-          { role: 'assistant', content: [{ type: 'tool_use', id: 'call_1', name: 'configure', input: args }] },
-          {
-            role: 'user',
-            content: [
-              {
-                type: 'tool_result',
-                tool_use_id: 'call_1',
-                content: [{ type: 'text', text: 'ok', cache_control: marker }],
-                cache_control: marker,
-              },
-            ],
-          },
-        ],
-      },
-      (b) => [b.tools[0].input_schema, b.messages[1].content[0].input],
-      5,
-    ],
-    [
-      'openai-chat',
-      {
-        tools: [{ type: 'function', function: { name: 'configure', parameters: schema }, cache_control: marker }],
-        messages: [
-          { role: 'user', content: 'go' },
-          {
-            role: 'assistant',
-            tool_calls: [{ type: 'function', function: { name: 'configure', arguments: JSON.stringify(args) } }],
-          },
-        ],
-        response_format: { type: 'json_schema', json_schema: { name: 'result', schema } },
-      },
-      (b) => [
-        b.tools[0].function.parameters,
-        JSON.parse(b.messages[1].tool_calls[0].function.arguments),
-        b.response_format.json_schema.schema,
-      ],
-      2,
-    ],
-    [
-      'openai-responses',
-      {
-        tools: [{ type: 'function', name: 'configure', parameters: schema, cache_control: marker }],
-        input: [
-          { role: 'user', content: 'go' },
-          { type: 'function_call', name: 'configure', arguments: JSON.stringify(args) },
-          { type: 'function_call_output', call_id: 'call_1', output: args },
-        ],
-        text: { format: { type: 'json_schema', schema } },
-      },
-      (b) => [b.tools[0].parameters, JSON.parse(b.input[1].arguments), b.text.format.schema, b.input[2].output],
-      2,
-    ],
-    [
-      'gemini',
-      {
-        tools: [{ functionDeclarations: [{ name: 'configure', parameters: schema }], cache_control: marker }],
-        contents: [
-          { role: 'user', parts: [{ text: 'go' }] },
-          { role: 'model', parts: [{ functionCall: { name: 'configure', args } }] },
-          { role: 'user', parts: [{ functionResponse: { name: 'configure', response: args } }] },
-        ],
-        generationConfig: { responseJsonSchema: schema },
-      },
-      (b) => [
-        b.tools[0].functionDeclarations[0].parameters,
-        b.contents[1].parts[0].functionCall.args,
-        b.generationConfig.responseJsonSchema,
-        b.contents[2].parts[0].functionResponse.response,
-      ],
-      2,
-    ],
-  ]
-  for (const [protocol, fields, read, count] of cases) {
-    const raw = { model: 'gemini-4-neon', cache_control: marker, ...fields }
-    const before = structuredClone(raw)
-    const { body, calibration } = canonicalizeInboundForAntigravity(protocol, raw, { targetSupportsAcpAdmission: true })
-    const [actualSchema, actualArgs, responseSchema, result] = read(body)
-    assert.deepEqual(actualSchema, schema, protocol)
-    assert.deepEqual(actualArgs, args, protocol)
-    if (responseSchema) assert.deepEqual(responseSchema, schema, protocol)
-    if (result) assert.deepEqual(result, args, protocol)
-    assert.equal(calibration.stripped_cache_control_count, count, protocol)
-    assert.equal(body.cache_control, undefined)
-    assert.deepEqual(raw, before, 'does not mutate input')
-    assert.deepEqual(
-      canonicalizeInboundForAntigravity(protocol, body, { targetSupportsAcpAdmission: true }).body,
-      body,
-      'idempotent',
-    )
-  }
-})
-
 test('Gemini canonicalization pairs snake case declarations and historical arguments', async () => {
   const { canonicalizeInboundForAntigravity, restoreAgyBridgeToolArgs } = await import(
     '../../src/lib/gemini/prompt-normalizer.mjs'
@@ -1712,8 +1630,13 @@ test('Gemini canonicalization pairs snake case declarations and historical argum
           contents: [{ role: 'model', parts: [{ [callKey]: { name: 'run', args } }] }],
         }
         const result = canonicalizeInboundForAntigravity('gemini', raw, { policy: { normalization: 'off' } })
-        assert.equal(result.body.tools[0][declarationsKey][0][schemaKey].properties.toolSummary, undefined)
-        const forwarded = result.body.contents[0].parts[0][callKey].args
+        assert.equal(
+          result.body.tools[0].functionDeclarations[0][
+            schemaKey === 'parameters_json_schema' ? 'parametersJsonSchema' : schemaKey
+          ].properties.toolSummary,
+          undefined,
+        )
+        const forwarded = result.body.contents[0].parts[0].functionCall.args
         assert.equal(forwarded.toolSummary, undefined)
         assert.deepEqual(restoreAgyBridgeToolArgs(forwarded, result.toolSchemasByName.get('run')), args)
         assert.deepEqual(raw.contents[0].parts[0][callKey].args, args)

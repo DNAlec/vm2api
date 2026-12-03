@@ -31,8 +31,10 @@ export type GeminiPanelEvidence = {
   quota_status?: {
     state: 'available' | 'partial' | 'exhausted' | 'unknown'
     model_count: number
+    available_count?: number
     exhausted_models: string[]
     unknown_count: number
+    unknown_models?: string[]
     reset_at: string | null
     checked_at: string | null
     snapshot_state?: 'fresh' | 'stale' | 'unknown'
@@ -62,6 +64,8 @@ export function geminiQuotaLabel(
       : '额度耗尽，等待恢复'
   if (quota.state === 'partial')
     return `部分模型受限（${quota.exhausted_models.length}/${quota.model_count}）`
+  if (quota.state === 'available' && quota.snapshot_state === 'stale')
+    return '额度快照已过期，待刷新'
   if (quota.state === 'unknown')
     return quota.snapshot_state === 'stale'
       ? '额度快照已过期，待刷新'
@@ -236,7 +240,21 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
   gemini_inference_invalid_output: '响应无法解析',
   gemini_inference_output_limit: '响应超过长度限制',
   gemini_inference_tool_blocked: '不支持工具调用',
+  gemini_inference_start_failed: '本地推理进程启动失败',
+  gemini_native_worker_unavailable: 'CRAGGemini 常驻内核不可用',
   gemini_native_config_invalid: 'CRAGGemini 配置被载荷拒绝',
+  gemini_native_tty_unavailable: '宿主机虚拟终端资源耗尽',
+  gemini_native_bridge_timeout: 'CRAGGemini 桥接握手超时',
+  gemini_authorization_unavailable: 'Google 授权服务暂不可用',
+  gemini_terminal_unavailable: '宿主机终端服务不可用',
+  gemini_host_unavailable: 'Gemini 宿主服务暂不可用',
+  gemini_host_protocol_error: 'Gemini 宿主服务协议不兼容',
+  gemini_host_socket_missing: '找不到 Gemini 控制 socket',
+  gemini_host_socket_refused: 'Gemini 控制 socket 拒绝连接',
+  gemini_host_socket_denied: 'Gemini 控制 socket 无访问权限',
+  gemini_host_timeout: 'Gemini 宿主服务响应超时',
+  gemini_host_unsupported_platform: 'Gemini 宿主服务不支持当前平台',
+  gemini_host_invalid_socket: 'Gemini 控制 socket 路径无效',
   gemini_sandbox_apparmor_restricted: '宿主 AppArmor 限制了 Gemini 沙箱',
   gemini_sandbox_unavailable: '宿主非特权沙箱不可用',
   gemini_host_resource_exhausted: '宿主机文件描述符耗尽（EMFILE/ENFILE）',
@@ -252,6 +270,156 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
 
 export const DEFAULT_GEMINI_TEST_PROMPT = 'hello'
 export const ANTIGRAVITY_MODEL_PREFIX = 'ag-'
+export const GEMINI_EFFORT_ORDER = [
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+] as const
+
+const GEMINI_EFFORT_RANK = new Map<string, number>(
+  GEMINI_EFFORT_ORDER.map((tier, idx) => [tier, idx])
+)
+const GOOGLE_GEMINI_BASE_RE = /^gemini-[a-z0-9]/i
+const ANTIGRAVITY_CLAUDE_BASE_RE = /^(?:ag-)?claude-[a-z0-9]/i
+const ANTIGRAVITY_CLAUDE_DOTTED_RE =
+  /^(claude-(?:opus|sonnet|haiku)-)(\d+)\.(\d+)(?=$|[-()])/i
+const GOOGLE_GEMINI_PAREN_TIER_RE =
+  /\((minimal|low|medium|high|xhigh|extra-high|max)\)$/i
+const GOOGLE_GEMINI_DASH_TIER_RE =
+  /-(minimal|low|medium|high|xhigh|extra-high|max)$/i
+
+function normalizeGeminiEffortToken(raw: string | undefined | null): string {
+  const s = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^thinking_level_/, '')
+  if (s === 'max' || s === 'extra-high' || s === 'extra_high') return 'xhigh'
+  return GEMINI_EFFORT_RANK.has(s) ? s : ''
+}
+
+export function sortGeminiEfforts(tiers: readonly string[]): string[] {
+  const seen = new Set<string>()
+  for (const tier of tiers) {
+    const norm = normalizeGeminiEffortToken(tier)
+    if (norm) seen.add(norm)
+  }
+  return [...seen].sort(
+    (a, b) =>
+      (GEMINI_EFFORT_RANK.get(a) ?? 99) - (GEMINI_EFFORT_RANK.get(b) ?? 99)
+  )
+}
+
+export function isGoogleGeminiBase(modelId: string): boolean {
+  const stripped = String(modelId || '')
+    .trim()
+    .replace(/^models\//i, '')
+  return GOOGLE_GEMINI_BASE_RE.test(stripped)
+}
+
+export function isAntigravityClaudeBase(modelId: string): boolean {
+  const stripped = String(modelId || '')
+    .trim()
+    .replace(/^models\//i, '')
+  return ANTIGRAVITY_CLAUDE_BASE_RE.test(stripped)
+}
+
+export function abstractAntigravityClaudeId(rawId: string): {
+  baseId: string
+  publicId: string
+  effort: string | null
+  isTiered: boolean
+} {
+  const stripped = String(rawId || '')
+    .trim()
+    .replace(/^models\//i, '')
+  const unprefixed = stripped.toLowerCase().startsWith(ANTIGRAVITY_MODEL_PREFIX)
+    ? stripped.slice(ANTIGRAVITY_MODEL_PREFIX.length)
+    : stripped
+  let work = unprefixed.replace(ANTIGRAVITY_CLAUDE_DOTTED_RE, '$1$2-$3')
+  let effort: string | null = null
+  let isTiered = false
+
+  const parenMatch = GOOGLE_GEMINI_PAREN_TIER_RE.exec(work)
+  if (parenMatch && parenMatch.index > 0) {
+    const parsed = normalizeGeminiEffortToken(parenMatch[1])
+    if (parsed) {
+      work = work.slice(0, parenMatch.index)
+      effort = parsed
+      isTiered = true
+    }
+  } else {
+    const dashMatch = GOOGLE_GEMINI_DASH_TIER_RE.exec(work)
+    if (dashMatch && dashMatch.index > 0) {
+      const parsed = normalizeGeminiEffortToken(dashMatch[1])
+      if (parsed) {
+        work = work.slice(0, dashMatch.index)
+        effort = parsed
+        isTiered = true
+      }
+    }
+  }
+
+  if (/-thinking$/i.test(work) && work.length > '-thinking'.length) {
+    work = work.slice(0, -'-thinking'.length)
+  }
+
+  if (!isTiered) {
+    const dashMatch = GOOGLE_GEMINI_DASH_TIER_RE.exec(work)
+    if (dashMatch && dashMatch.index > 0) {
+      const parsed = normalizeGeminiEffortToken(dashMatch[1])
+      if (parsed) {
+        work = work.slice(0, dashMatch.index)
+        effort = parsed
+        isTiered = true
+      }
+    }
+  }
+
+  return {
+    baseId: work,
+    publicId: `${ANTIGRAVITY_MODEL_PREFIX}${work}`,
+    effort,
+    isTiered,
+  }
+}
+
+export function abstractGoogleGeminiId(rawId: string): {
+  baseId: string
+  effort: string | null
+  isTiered: boolean
+} {
+  const stripped = String(rawId || '')
+    .trim()
+    .replace(/^models\//i, '')
+  if (!isGoogleGeminiBase(stripped)) {
+    return { baseId: stripped, effort: null, isTiered: false }
+  }
+  const parenMatch = GOOGLE_GEMINI_PAREN_TIER_RE.exec(stripped)
+  if (parenMatch && parenMatch.index > 0) {
+    const effort = normalizeGeminiEffortToken(parenMatch[1])
+    if (effort) {
+      return {
+        baseId: stripped.slice(0, parenMatch.index),
+        effort,
+        isTiered: true,
+      }
+    }
+  }
+  const dashMatch = GOOGLE_GEMINI_DASH_TIER_RE.exec(stripped)
+  if (dashMatch && dashMatch.index > 0) {
+    const effort = normalizeGeminiEffortToken(dashMatch[1])
+    if (effort) {
+      return {
+        baseId: stripped.slice(0, dashMatch.index),
+        effort,
+        isTiered: true,
+      }
+    }
+  }
+  return { baseId: stripped, effort: null, isTiered: false }
+}
 
 export type GeminiModelProvider = 'google' | 'anthropic' | 'openai'
 
@@ -266,6 +434,7 @@ export type GeminiGroupedModel = {
   publicId: string
   provider: GeminiModelProvider
   quotaGroup: string
+  efforts: string[]
 }
 
 export type GeminiModelGroup = {
@@ -303,18 +472,80 @@ export function groupGeminiModels(
     anthropic: [],
     openai: [],
   }
-  const seen = new Set<string>()
+  const googleByBase = new Map<
+    string,
+    { entry: GeminiGroupedModel; efforts: string[] }
+  >()
+  const claudeByBase = new Map<
+    string,
+    { entry: GeminiGroupedModel; efforts: string[] }
+  >()
+  const seenNonGoogle = new Set<string>()
   for (const raw of models) {
     const rawId = raw?.trim()
-    if (!rawId || seen.has(rawId)) continue
-    seen.add(rawId)
-    const meta = catalogMap.get(rawId)
-    const provider: GeminiModelProvider =
-      meta?.provider === 'google' ||
-      meta?.provider === 'anthropic' ||
-      meta?.provider === 'openai'
-        ? meta.provider
+    if (!rawId) continue
+    const rawMeta = catalogMap.get(rawId)
+    const preliminaryProvider: GeminiModelProvider =
+      rawMeta?.provider === 'google' ||
+      rawMeta?.provider === 'anthropic' ||
+      rawMeta?.provider === 'openai'
+        ? rawMeta.provider
         : inferModelProvider(rawId)
+    if (preliminaryProvider === 'google' && isGoogleGeminiBase(rawId)) {
+      const abs = abstractGoogleGeminiId(rawId)
+      const baseId = abs.baseId
+      const baseKey = baseId.toLowerCase()
+      const meta = rawMeta ?? catalogMap.get(baseId)
+      const quotaGroup =
+        meta?.quota_group ||
+        (baseKey.includes('argon') ? 'gemini-argon-wtu' : 'gemini')
+      let existing = googleByBase.get(baseKey)
+      if (!existing) {
+        const groupedEntry: GeminiGroupedModel = {
+          rawId: baseId,
+          publicId: baseId,
+          provider: 'google',
+          quotaGroup,
+          efforts: [],
+        }
+        existing = { entry: groupedEntry, efforts: [] }
+        googleByBase.set(baseKey, existing)
+        buckets.google.push(groupedEntry)
+      }
+      if (abs.isTiered && abs.effort) {
+        existing.efforts.push(abs.effort)
+        existing.entry.efforts = sortGeminiEfforts(existing.efforts)
+      }
+      continue
+    }
+    if (preliminaryProvider === 'anthropic' && isAntigravityClaudeBase(rawId)) {
+      const abs = abstractAntigravityClaudeId(rawId)
+      const baseKey = abs.publicId.toLowerCase()
+      const meta =
+        rawMeta ?? catalogMap.get(abs.baseId) ?? catalogMap.get(abs.publicId)
+      const quotaGroup = meta?.quota_group || '3p'
+      let existing = claudeByBase.get(baseKey)
+      if (!existing) {
+        const groupedEntry: GeminiGroupedModel = {
+          rawId: abs.baseId,
+          publicId: abs.publicId,
+          provider: 'anthropic',
+          quotaGroup,
+          efforts: [],
+        }
+        existing = { entry: groupedEntry, efforts: [] }
+        claudeByBase.set(baseKey, existing)
+        buckets.anthropic.push(groupedEntry)
+      }
+      if (abs.isTiered && abs.effort) {
+        existing.efforts.push(abs.effort)
+        existing.entry.efforts = sortGeminiEfforts(existing.efforts)
+      }
+      continue
+    }
+    if (seenNonGoogle.has(rawId)) continue
+    seenNonGoogle.add(rawId)
+    const provider = preliminaryProvider
     const publicId =
       provider === 'google'
         ? rawId
@@ -322,13 +553,19 @@ export function groupGeminiModels(
           ? rawId
           : `${ANTIGRAVITY_MODEL_PREFIX}${rawId}`
     const quotaGroup =
-      meta?.quota_group ||
+      rawMeta?.quota_group ||
       (provider !== 'google'
         ? '3p'
         : rawId.toLowerCase().includes('argon')
           ? 'gemini-argon-wtu'
           : 'gemini')
-    buckets[provider].push({ rawId, publicId, provider, quotaGroup })
+    buckets[provider].push({
+      rawId,
+      publicId,
+      provider,
+      quotaGroup,
+      efforts: [],
+    })
   }
   return (['google', 'anthropic', 'openai'] as const)
     .filter((provider) => buckets[provider].length > 0)
@@ -337,6 +574,198 @@ export function groupGeminiModels(
       label: MODEL_GROUP_LABELS[provider],
       models: buckets[provider],
     }))
+}
+
+export type GeminiModelQuotaEntry = {
+  model: string
+  remaining_fraction: number | null
+  reset_at?: string | null
+}
+
+export type GeminiQuotaGroupEntry = {
+  name: string
+  windows: ReadonlyArray<{
+    id: string
+    period: '5h' | 'weekly'
+    remaining_fraction: number | null
+    reset_at?: string | null
+  }>
+}
+
+export type GeminiModelAvailabilityEntry = GeminiGroupedModel & {
+  remainingFraction: number | null
+  resetAt: string | null
+  exhausted: boolean
+  available: boolean
+}
+
+export type GeminiModelAvailabilityGroup = {
+  provider: GeminiModelProvider
+  label: string
+  models: GeminiModelAvailabilityEntry[]
+}
+
+export type GeminiModelAvailabilitySummary = {
+  groups: GeminiModelAvailabilityGroup[]
+  models: GeminiModelAvailabilityEntry[]
+  total: number
+  availableCount: number
+  exhaustedCount: number
+}
+
+function canonicalModelMatchKey(rawId: string): string {
+  const trimmed = String(rawId || '')
+    .trim()
+    .replace(/^models\//i, '')
+  if (!trimmed) return ''
+  const unprefixed = trimmed.toLowerCase().startsWith(ANTIGRAVITY_MODEL_PREFIX)
+    ? trimmed.slice(ANTIGRAVITY_MODEL_PREFIX.length)
+    : trimmed
+  if (
+    inferModelProvider(unprefixed) === 'google' &&
+    isGoogleGeminiBase(unprefixed)
+  ) {
+    return abstractGoogleGeminiId(unprefixed).baseId.toLowerCase()
+  }
+  if (
+    inferModelProvider(unprefixed) === 'anthropic' &&
+    isAntigravityClaudeBase(unprefixed)
+  ) {
+    return abstractAntigravityClaudeId(unprefixed).baseId.toLowerCase()
+  }
+  return unprefixed.toLowerCase()
+}
+
+function isQuotaFraction(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= 1
+  )
+}
+
+function isFutureOrOpenReset(
+  resetAt: string | null | undefined,
+  now: number
+): boolean {
+  const ms = Date.parse(resetAt ?? '')
+  return !Number.isFinite(ms) || ms > now
+}
+
+/**
+ * Single source of truth for per-model availability & tightest quota reading across
+ * VM list cells and Gemini environment detail drawers.
+ */
+export function geminiModelAvailability(
+  environment: {
+    models?: readonly string[]
+    account?: {
+      model_catalog?: readonly GeminiModelCatalogEntry[]
+      quotas?: readonly GeminiModelQuotaEntry[]
+      quota_groups?: readonly GeminiQuotaGroupEntry[]
+    } | null
+    quota_status?: {
+      exhausted_models?: readonly string[]
+    } | null
+  },
+  now = Date.now()
+): GeminiModelAvailabilitySummary {
+  const rawModels =
+    environment.models && environment.models.length > 0
+      ? environment.models
+      : (environment.account?.quotas ?? []).map((q) => q.model)
+  const baseGroups = groupGeminiModels(
+    rawModels,
+    environment.account?.model_catalog
+  )
+  const exhaustedSet = new Set(
+    (environment.quota_status?.exhausted_models ?? [])
+      .map(canonicalModelMatchKey)
+      .filter(Boolean)
+  )
+  const quotasByKey = new Map<string, GeminiModelQuotaEntry[]>()
+  for (const quota of environment.account?.quotas ?? []) {
+    const key = canonicalModelMatchKey(quota?.model)
+    if (!key) continue
+    const list = quotasByKey.get(key)
+    if (list) list.push(quota)
+    else quotasByKey.set(key, [quota])
+  }
+  const groupWindows = (environment.account?.quota_groups ?? []).flatMap(
+    (g) => g?.windows ?? []
+  )
+
+  const groups: GeminiModelAvailabilityGroup[] = baseGroups.map((group) => ({
+    provider: group.provider,
+    label: group.label,
+    models: group.models.map((entry) => {
+      const matchKey = canonicalModelMatchKey(entry.publicId)
+      const applicableGroups = new Set<string>([entry.quotaGroup])
+      if (entry.quotaGroup === 'gemini-argon-wtu')
+        applicableGroups.add('gemini')
+
+      const candidates: Array<{
+        remaining_fraction: number | null
+        reset_at?: string | null
+      }> = []
+      for (const q of quotasByKey.get(matchKey) ?? []) {
+        if (isFutureOrOpenReset(q.reset_at, now)) candidates.push(q)
+      }
+      for (const win of groupWindows) {
+        const match = /^(gemini-argon-wtu|gemini|3p)-(5h|weekly)$/.exec(
+          win?.id ?? ''
+        )
+        if (
+          match &&
+          applicableGroups.has(match[1]) &&
+          isFutureOrOpenReset(win.reset_at, now)
+        ) {
+          candidates.push(win)
+        }
+      }
+
+      let minRemaining: number | null = null
+      let resetAt: string | null = null
+      for (const c of candidates) {
+        if (!isQuotaFraction(c.remaining_fraction)) continue
+        if (minRemaining == null || c.remaining_fraction < minRemaining) {
+          minRemaining = c.remaining_fraction
+          resetAt = c.reset_at ?? null
+        } else if (
+          c.remaining_fraction === minRemaining &&
+          !resetAt &&
+          c.reset_at
+        ) {
+          resetAt = c.reset_at
+        }
+      }
+      if (minRemaining == null) {
+        resetAt = candidates.find((c) => c.reset_at)?.reset_at ?? null
+      }
+
+      const exhausted =
+        exhaustedSet.has(matchKey) ||
+        (minRemaining != null && minRemaining <= 0)
+      return {
+        ...entry,
+        remainingFraction: minRemaining,
+        resetAt,
+        exhausted,
+        available: !exhausted,
+      }
+    }),
+  }))
+
+  const models = groups.flatMap((g) => g.models)
+  const exhaustedCount = models.filter((m) => m.exhausted).length
+  return {
+    groups,
+    models,
+    total: models.length,
+    availableCount: models.length - exhaustedCount,
+    exhaustedCount,
+  }
 }
 
 function isBlockedTestModel(id: string): boolean {
@@ -355,16 +784,29 @@ export function defaultGeminiTestModel(models: readonly string[]): string {
   if (!clean.length) return ''
   const usable = clean.filter((id) => !isBlockedTestModel(id))
   const pool = usable.length ? usable : clean
+  const foldedPool: string[] = []
+  const seen = new Set<string>()
+  for (const rawId of pool) {
+    const trimmed = rawId.trim()
+    const provider = inferModelProvider(trimmed)
+    const candidate =
+      provider === 'google' && isGoogleGeminiBase(trimmed)
+        ? abstractGoogleGeminiId(trimmed).baseId
+        : trimmed
+    if (!candidate || seen.has(candidate)) continue
+    seen.add(candidate)
+    foldedPool.push(candidate)
+  }
   return (
-    pool.find((id) => id === 'gemini-4-neon') ??
-    pool.find((id) => id === 'gemini-4-neon-high') ??
-    pool.find((id) => id.startsWith('gemini-4-neon')) ??
-    pool.find((id) => id.startsWith('gemini-4-')) ??
-    pool.find((id) => id === 'gemini-3.8-flash-medium') ??
-    pool.find((id) => id.startsWith('gemini-3.8-flash')) ??
-    pool.find((id) => id === 'gemini-3.1-flash-image') ??
-    pool.find((id) => id.startsWith('gemini-')) ??
-    pool[0]
+    foldedPool.find((id) => id === 'gemini-4-neon') ??
+    foldedPool.find((id) => id.startsWith('gemini-4-neon')) ??
+    foldedPool.find((id) => id.startsWith('gemini-4-')) ??
+    foldedPool.find((id) => id === 'gemini-3.8-flash') ??
+    foldedPool.find((id) => id.startsWith('gemini-3.8-flash')) ??
+    foldedPool.find((id) => id === 'gemini-3.1-flash-image') ??
+    foldedPool.find((id) => id.startsWith('gemini-')) ??
+    foldedPool[0] ??
+    ''
   )
 }
 
@@ -657,6 +1099,11 @@ const UNSCHEDULABLE_REASON_LABELS: Readonly<Record<string, string>> = {
   ineligible: '账号资格受限',
   tos_violation: '违反服务条款 · 已停用',
   suspended: '账号已停用 · 需申诉或换号',
+  env_not_ready: '宿主环境未就绪 · 已暂停调度',
+  quota_restricted: '配额受限 · 已暂停调度',
+  client_unsupported: '客户端版本不受支持 · 已暂停调度',
+  error: '账号检查失败 · 已暂停调度',
+  partial: '账号信息不完整 · 已暂停调度',
 }
 
 export function geminiUnschedulableLabel(
@@ -729,6 +1176,7 @@ function candidateBlocker(
 }
 
 type GeminiGroup =
+  | 'pool'
   | 'off'
   | 'none'
   | 'bad'
@@ -810,9 +1258,19 @@ export function geminiAccountStatus(
         } else if (inference.key === 'failed') {
           group = 'host_failed'
           tone = inference
+        } else if (inference.key === 'running') {
+          group = 'pending'
+          tone = inference
+        } else if (
+          (environment.quota_status?.state === 'available' ||
+            environment.quota_status?.state === 'partial') &&
+          environment.quota_status?.snapshot_state === 'fresh'
+        ) {
+          group = 'pool'
+          tone = { key: 'pool', cls: 'ok', text: '可用' }
         } else {
           group = 'pending'
-          tone = inference.key === 'running' ? inference : PENDING_TONE
+          tone = PENDING_TONE
         }
         break
       default:

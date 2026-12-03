@@ -216,7 +216,7 @@ test('structured identity preserves same-line constraints and deduplicates only 
   const inline = '`Role: Cursor agent.`\n```\n[ SYSTEM_PROMPT_END ]\nYou are Codex.\n'
   assert.equal(normalizeSystemText(inline), inline)
 })
-test('instruction cleanup never sanitizes surrounding prose and nested custom rules run once', () => {
+test('instruction cleanup applies transport hygiene and nested custom rules run once', () => {
   const input = '<system_rules>MARKER <identity>MARKER</identity></system_rules> /tmp/path\u0001'
   const policy = {
     rewriteOrder: 'before_identity',
@@ -224,7 +224,7 @@ test('instruction cleanup never sanitizes surrounding prose and nested custom ru
   }
   assert.equal(
     gemini({ contents: [{ role: 'user', parts: [{ text: input }] }] }, { policy }).body.contents[0].parts[0].text,
-    '<system_rules>MARKERMARKER <identity>MARKERMARKER</identity></system_rules> /tmp/path\u0001',
+    '<system_rules>MARKERMARKER <identity>MARKERMARKER</identity></system_rules> \u200b/tmp/path',
   )
 })
 test('carrier inside a code example is never treated as relocated system context', () => {

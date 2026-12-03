@@ -92,6 +92,7 @@ export const ErrorCode = {
   NO_AVAILABLE_ACCOUNT: 'no_available_account',
   SCHEDULER_UNAVAILABLE: 'scheduler_unavailable',
   FABLE_REQUIRES_MAX: 'fable_requires_max',
+  DAILY_SESSION_LIMIT: 'daily_session_limit',
   NATIVE_HANDOFF_MISSING: 'native_handoff_missing',
   NATIVE_HANDOFF_INVALID: 'native_handoff_invalid',
   NATIVE_HANDOFF_CONFLICT: 'native_handoff_conflict',
@@ -147,6 +148,69 @@ export const CLIENT_POOL_UNAVAILABLE_MESSAGE = '号池当前没有可用账号'
 export const CLIENT_POOL_RATE_LIMITED_MESSAGE = '号池账号均被上游限流，稍后再试'
 export const CLIENT_POOL_FABLE_RATE_LIMITED_MESSAGE = '号池中暂无可用 Fable 额度，请等待额度重置'
 export const CLIENT_OVERLOAD_429_MESSAGE = '负载过高稍后重试'
+export const CRAG_LICENSE_INVALID_RETRY_DELAY_MS = 5_000
+
+const CRAG_LICENSE_CODE_RE =
+  /^license_(required|expired|not_yet_valid|invalid|binding_mismatch|unconfigured|crag_host_over_quota|crag_host_usage_unverified|crag_kvm_sync_failed|crag_slot_sync_failed)$/
+const CRAG_LICENSE_INVALID_MESSAGE_RE = /the license or encrypted package is invalid/i
+
+/**
+ * Extract a CRAG license error code from either `error.code`, `error.type` (CRAG wire format),
+ * or the canonical `LicenseError::Invalid` message.
+ */
+export function extractCragLicenseCode(body) {
+  if (!body || typeof body !== 'object') return null
+  const err = body.error && typeof body.error === 'object' ? body.error : null
+  for (const candidate of [err?.code, err?.type, body.code]) {
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim()
+      if (CRAG_LICENSE_CODE_RE.test(trimmed)) return trimmed
+    }
+  }
+  const msg =
+    (typeof err?.message === 'string' && err.message) ||
+    (typeof body.error === 'string' && body.error) ||
+    (typeof body.message === 'string' && body.message) ||
+    (typeof body.raw === 'string' && body.raw) ||
+    ''
+  if (CRAG_LICENSE_INVALID_MESSAGE_RE.test(msg)) return 'license_invalid'
+  return null
+}
+
+/** Whether a hop result failed with CRAG `license_invalid`. */
+export function isCragLicenseInvalidResult(result) {
+  if (!result || result.ok === true) return false
+  return extractCragLicenseCode(result.body) === 'license_invalid'
+}
+
+/** Resolve retry backoff (ms) after a `license_invalid` resync (default 5000ms, clamped to [0, 30000]). */
+export function resolveLicenseInvalidRetryDelayMs({ licenseInvalidRetryDelayMs, routing } = {}) {
+  const raw = licenseInvalidRetryDelayMs ?? routing?.inference?.license_invalid_retry_delay_ms
+  if (raw == null || raw === '') return CRAG_LICENSE_INVALID_RETRY_DELAY_MS
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n < 0) return CRAG_LICENSE_INVALID_RETRY_DELAY_MS
+  return Math.min(30_000, Math.round(n))
+}
+
+/** Abort-aware sleep helper returning `true` if the full delay elapsed and `false` if aborted. */
+export function sleepWithAbort(ms, signal = null) {
+  const delay = Math.max(0, Number(ms) || 0)
+  if (signal?.aborted) return Promise.resolve(false)
+  if (delay <= 0) return Promise.resolve(true)
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort)
+      resolve(true)
+    }, delay)
+    // Deliberately not unref()'d: this backoff is awaited inside a request, and an unref'd timer
+    // lets the process drop the wait when nothing else holds the event loop open.
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+  })
+}
 
 /**
  * Capacity: every eligible seat stayed busy until the bounded wait ran out, the
@@ -196,12 +260,8 @@ export function isWrapConnectionError(message = '') {
   return WRAP_CONNECTION_MESSAGE.test(String(message || ''))
 }
 
-export function isUsagePolicyErrorMessage(message = '') {
-  return USAGE_POLICY_MESSAGE.test(String(message || ''))
-}
-
 /** Usage Policy text the upstream will not answer for this prompt. */
-export function isUnanswerablePromptMessage(message = '') {
+export function isUsagePolicyErrorMessage(message = '') {
   return USAGE_POLICY_MESSAGE.test(String(message || ''))
 }
 
@@ -283,6 +343,50 @@ export function makePolicyOverloadError({ requestId, retryAfterSec = 600 } = {})
   }
 }
 
+/** Policy blocks are non-retryable 400 rejections, not 403 auth/login failures. */
+export const POLICY_BLOCK_STATUS = 400
+export const POLICY_BLOCK_MESSAGE = '请求被协议拦截'
+
+export function makePolicyBlockError({
+  requestId,
+  type = ErrorType.POLICY,
+  code = ErrorCode.POLICY_BLOCKED,
+  message = POLICY_BLOCK_MESSAGE,
+  status = POLICY_BLOCK_STATUS,
+  details = {},
+} = {}) {
+  const numStatus = Number(status)
+  const safeStatus =
+    Number.isFinite(numStatus) && numStatus >= 400 && numStatus <= 599 ? Math.floor(numStatus) : POLICY_BLOCK_STATUS
+  return makeError({
+    type: type || ErrorType.POLICY,
+    code: code || ErrorCode.POLICY_BLOCKED,
+    message: message || POLICY_BLOCK_MESSAGE,
+    status: safeStatus,
+    request_id: requestId,
+    details: { retryable: false, ...(details && typeof details === 'object' ? details : {}) },
+  })
+}
+
+export function makeDistillBlockError({
+  requestId,
+  type = ErrorType.POLICY,
+  code = ErrorCode.DISTILL_BLOCKED,
+  message = '',
+  status = POLICY_BLOCK_STATUS,
+  details = {},
+} = {}) {
+  const safeCode = code || ErrorCode.DISTILL_BLOCKED
+  return makePolicyBlockError({
+    requestId,
+    type: type || ErrorType.POLICY,
+    code: safeCode,
+    message: message || safeCode,
+    status,
+    details,
+  })
+}
+
 /** Policy refusals are request rejections, not login failures or transient service failures. */
 export function makeRefusalGuardError({
   requestId,
@@ -293,20 +397,28 @@ export function makeRefusalGuardError({
 } = {}) {
   const kind = Object.hasOwn(REFUSAL_GUARD_MESSAGES, blockedBy) ? blockedBy : 'upstream'
   const safeDetails = { ...details, blocked_by: kind, retryable: false }
+  const internalDetails = {}
+  const internalKeys = ['copy_preset', 'session_block_scenario']
+  if (internalKeys.some((key) => Object.hasOwn(details, key))) internalKeys.push('ban_reason')
+  for (const key of internalKeys) {
+    if (Object.hasOwn(safeDetails, key)) internalDetails[key] = safeDetails[key]
+    delete safeDetails[key]
+  }
   delete safeDetails.source_request_id
   const sourceId = typeof sourceRequestId === 'string' ? sourceRequestId.trim() : ''
   if (kind === 'device' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(sourceId)) {
     safeDetails.source_request_id = sourceId
   }
-  return makeError({
+  const error = makeError({
     // Claude Code treats 403 as login failure; use a non-retryable policy contract instead.
     type: ErrorType.POLICY,
     code: ErrorCode.REFUSAL_GUARD,
     message: message || REFUSAL_GUARD_MESSAGES[kind],
-    status: 400,
+    status: POLICY_BLOCK_STATUS,
     request_id: requestId,
     details: safeDetails,
   })
+  return { ...error, errorDetails: { ...safeDetails, ...internalDetails } }
 }
 
 /**
@@ -609,7 +721,10 @@ export function sanitizeErrorToken(value, maxLen = 128) {
 export function sanitizeErrorSummary(value, maxLen = 200) {
   if (typeof value !== 'string') return null
   const cleaned = value
-    .replace(/(?:Bearer|sk-(?:ant|kin|vm)-|AIza|eyJ)[A-Za-z0-9._-]+/gi, '[REDACTED]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi, '$1[REDACTED]@')
+    .replace(/(\b(?:api[_-]?key|x-api-key)["']?\s*[:=]\s*["']?)[^\s"'&,;}]+/gi, '$1[REDACTED]')
+    .replace(/(?:Bearer|\bsk-|\bAIza|\beyJ)[A-Za-z0-9._-]+/gi, '[REDACTED]')
     .replace(/[\r\n\t]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
@@ -752,7 +867,7 @@ export function classify503Subcategory({
   if (errCode === 'slot_busy' || reason === 'slot_busy' || /no free slot|slot_busy/i.test(hay)) {
     return {
       subCategory: ErrorCode.SLOT_BUSY,
-      rootCause: 'Slot worker has no free concurrency seat',
+      rootCause: appendSafeDetail('Slot worker has no free concurrency seat', combinedMsg),
       source: 'local_slot_worker',
       scope: 'worker',
       circuit: false,
@@ -773,7 +888,7 @@ export function classify503Subcategory({
       rootCause: appendSafeDetail('Slot worker process exited unexpectedly', combinedMsg),
       source: 'local_slot_worker',
       scope: 'worker',
-      circuit: true,
+      circuit: false,
       retrySameAccount: false,
     }
   }
@@ -897,6 +1012,25 @@ export function rewriteClient503To429(mapped, { panelDiagnostics = false } = {})
   })
 }
 
+/**
+ * Mask internal CRAG `license_invalid` errors before responding to non-diagnostic end users.
+ * Exact license failure details stay in local server logs and `usage_logs`, never on client responses.
+ */
+export function sanitizeClientLicenseInvalidError(
+  mapped,
+  { panelDiagnostics = false, originalBody = null, retryAfterSec = 5 } = {},
+) {
+  if (panelDiagnostics || !mapped) return mapped
+  const code = extractCragLicenseCode(mapped.body) || extractCragLicenseCode(originalBody)
+  if (code !== 'license_invalid') return mapped
+  const retry = Math.max(5, Number(mapped.retryAfterSec) || Number(retryAfterSec) || 5)
+  return makeClientOverload429Error({
+    requestId: mapped.body?.error?.request_id ?? null,
+    retryAfterSec: retry,
+    code: ErrorCode.UPSTREAM_OVERLOADED,
+  })
+}
+
 function sanitizeInterruptedAt(value) {
   if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return Math.trunc(value)
   if (typeof value === 'string') {
@@ -974,10 +1108,25 @@ export function sanitizeErrorDetailsForLog(rawDetails, { status = null, upstream
   if (riskBucket) out.risk_bucket = riskBucket
   const punishment = sanitizeErrorToken(src.punishment, 64)
   if (punishment) out.punishment = punishment
+  const banSkipped = sanitizeErrorToken(src.ban_skipped, 64)
+  if (banSkipped) out.ban_skipped = banSkipped
+  if (typeof src.session_block_ms === 'number' && Number.isFinite(src.session_block_ms) && src.session_block_ms >= 0) {
+    out.session_block_ms = src.session_block_ms
+  }
+  const banReason = sanitizeErrorToken(src.ban_reason, 128)
+  if (banReason) out.ban_reason = banReason
+  const expiresAt = sanitizeInterruptedAt(src.expires_at)
+  if (expiresAt != null) out.expires_at = expiresAt
+  const tool = sanitizeErrorToken(src.tool, 128)
+  if (tool) out.tool = tool
   const u400Category = sanitizeErrorToken(src.upstream_400_category, 48)
   if (u400Category) out.upstream_400_category = u400Category
   const u400Action = sanitizeErrorToken(src.upstream_400_action, 32)
   if (u400Action) out.upstream_400_action = u400Action
+  const sessionBlockScenario = sanitizeErrorToken(src.session_block_scenario, 48)
+  if (sessionBlockScenario) out.session_block_scenario = sessionBlockScenario
+  const copyPreset = sanitizeErrorToken(src.copy_preset, 32)
+  if (copyPreset) out.copy_preset = copyPreset
   const subCategory = sanitizeErrorToken(src.sub_category ?? src.error_subcategory, 64)
   if (subCategory) out.sub_category = subCategory
   const rootCause = sanitizeErrorSummary(src.root_cause, 200)
@@ -1009,6 +1158,11 @@ export function sanitizeErrorDetailsForLog(rawDetails, { status = null, upstream
       'gate_miss',
       'risk_bucket',
       'punishment',
+      'ban_skipped',
+      'session_block_ms',
+      'ban_reason',
+      'expires_at',
+      'tool',
       'upstream_400_category',
       'upstream_400_action',
     ]) {
@@ -1212,14 +1366,11 @@ export function mapUpstreamError(status, body, headers = {}) {
     (upType ? body?.message : null) ||
     body?.raw ||
     null
-  if (
-    /^license_(required|expired|not_yet_valid|invalid|binding_mismatch|unconfigured|crag_host_over_quota|crag_host_usage_unverified)$/.test(
-      inboundCode,
-    )
-  ) {
+  const licenseCode = extractCragLicenseCode(body)
+  if (licenseCode) {
     return makeError({
       type: ErrorType.PERMISSION,
-      code: inboundCode,
+      code: licenseCode,
       message: String(msg || 'CRAG registration is required.'),
       status: 403,
     })
@@ -1231,6 +1382,18 @@ export function mapUpstreamError(status, body, headers = {}) {
       message: String(msg || 'Fable requires an available Max account'),
       status: 429,
     })
+  }
+  if (inboundCode === ErrorCode.DAILY_SESSION_LIMIT) {
+    const retryAfterSec = retryAfterSeconds(headers['retry-after'])
+    return {
+      ...makeError({
+        type: ErrorType.RATE_LIMIT,
+        code: ErrorCode.DAILY_SESSION_LIMIT,
+        message: String(msg || 'Anthropic accounts have reached their daily new session limit'),
+        status: 429,
+      }),
+      ...(retryAfterSec ? { retryAfterSec } : {}),
+    }
   }
   if (inboundCode === ErrorCode.QUOTA_GUARD_REQUEST_TOO_LARGE) {
     return makeError({
@@ -1331,7 +1494,7 @@ export function mapUpstreamError(status, body, headers = {}) {
       upstreamStatus: status,
     })
   }
-  if (isUnanswerablePromptMessage(msg)) {
+  if (isUsagePolicyErrorMessage(msg)) {
     return makeRefusalGuardError({
       requestId: request_id,
       details: {
@@ -1412,6 +1575,9 @@ export function mapUpstreamError(status, body, headers = {}) {
 
   const sub503 =
     status === 503 ||
+    inboundCode === ErrorCode.KERNEL_UNAVAILABLE ||
+    inboundCode === ErrorCode.RUNTIME_QUEUE_FULL ||
+    inboundCode === ErrorCode.RUNTIME_QUEUE_TIMEOUT ||
     inboundCode === ErrorCode.CONTINUATION_STORAGE_ERROR ||
     upType === ErrorCode.CONTINUATION_STORAGE_ERROR ||
     inboundCode === ErrorCode.TOOL_GRANT_STORAGE_ERROR ||
@@ -1572,6 +1738,7 @@ export function mapUpstreamError(status, body, headers = {}) {
 
 const STRICT_LOCAL_GATEWAY_CODES = new Set([
   ErrorCode.FABLE_REQUIRES_MAX,
+  ErrorCode.DAILY_SESSION_LIMIT,
   ErrorCode.QUOTA_GUARD_REQUEST_TOO_LARGE,
   ErrorCode.SLOT_OAUTH_UNAVAILABLE,
   ErrorCode.CLUSTER_DELIVERY_UNCONFIRMED,
@@ -1630,9 +1797,7 @@ export function passthroughUpstreamError(status, body, headers = {}) {
     null
   const inboundType = String(body?.error?.type || '')
   if (
-    /^license_(required|expired|not_yet_valid|invalid|binding_mismatch|unconfigured|crag_host_over_quota|crag_host_usage_unverified)$/.test(
-      inboundCode,
-    ) ||
+    extractCragLicenseCode(body) ||
     STRICT_LOCAL_GATEWAY_CODES.has(inboundCode) ||
     inboundType === ErrorCode.CONTINUATION_STORAGE_ERROR ||
     inboundType === ErrorCode.TOOL_GRANT_STORAGE_ERROR ||

@@ -1512,3 +1512,94 @@ test('Requirement 4: 503 local storage / WAL / queue faults route on worker with
   assert.equal(generic503.cooldownUntil, null)
   assert.equal(generic503.circuit, true)
 })
+
+test('CRAG license_invalid stops by default, fails over once without cooldown after hop retry, and stops if committed', () => {
+  const body = {
+    type: 'error',
+    error: {
+      type: 'license_invalid',
+      message: 'The license or encrypted package is invalid. Obtain an authentic replacement.',
+    },
+  }
+  const direct = classifyUpstreamResult({ ok: false, status: 403, committed: false, body })
+  assert.equal(direct.scope, 'request')
+  assert.equal(direct.action, 'stop')
+  assert.equal(direct.reason, 'license_invalid')
+  assert.equal(direct.cooldownUntil, null)
+
+  const afterHopRetry = classifyUpstreamResult({
+    ok: false,
+    status: 403,
+    committed: false,
+    license_retried: true,
+    body,
+  })
+  assert.equal(afterHopRetry.scope, 'worker')
+  assert.equal(afterHopRetry.action, 'continue')
+  assert.equal(afterHopRetry.reason, 'license_invalid')
+  assert.equal(afterHopRetry.retrySameAccount, false)
+  assert.equal(afterHopRetry.cooldownUntil, null)
+
+  const committed = classifyUpstreamResult({
+    ok: false,
+    status: 403,
+    committed: true,
+    license_retried: true,
+    body,
+  })
+  assert.equal(committed.action, 'stop')
+})
+
+test('shared unit-decision primitives cover grant revocations, proxy 403s, and stateEffect', async () => {
+  const { attachFailureDecision, isGrantRevokedText } = await import('../../src/lib/pool/unit-decision.mjs')
+  const { isProxyEdge403Text } = await import('../../src/lib/pool/upstream-error-policy.mjs')
+
+  for (const sample of [
+    'Token has been revoked',
+    'token_revoked',
+    'Encountered invalidated oauth token for user',
+    'oauth_revoked',
+    'invalid_grant',
+    'oauth_invalid_grant',
+  ]) {
+    assert.equal(isGrantRevokedText(sample), true, sample)
+  }
+  assert.equal(isGrantRevokedText('temporary upstream timeout'), false)
+
+  assert.equal(isProxyEdge403Text('<!doctype html><title>Just a moment...</title>'), true)
+  assert.equal(isProxyEdge403Text('Cloudflare Ray ID: 123'), true)
+  assert.equal(isProxyEdge403Text('forbidden by proxy'), true)
+  assert.equal(isProxyEdge403Text('permission_error: forbidden'), false)
+
+  assert.equal(
+    attachFailureDecision({ scope: 'worker', action: 'continue', reason: 'worker_process_exit' }).decision.stateEffect,
+    'none',
+  )
+  assert.equal(
+    attachFailureDecision({ scope: 'key', action: 'continue-and-cooldown', cooldownUntil: Date.now() + 60_000 })
+      .decision.stateEffect,
+    'cooldown_key',
+  )
+  assert.equal(
+    attachFailureDecision({ scope: 'account', action: 'continue-and-cooldown', cooldownUntil: Date.now() + 30_000 })
+      .decision.stateEffect,
+    'cooldown_account',
+  )
+  assert.equal(
+    attachFailureDecision({ scope: 'provider', action: 'continue', circuit: true, reason: 'provider_overloaded' })
+      .decision.stateEffect,
+    'circuit',
+  )
+  assert.equal(
+    attachFailureDecision({ scope: 'account', action: 'continue', reason: 'oauth_revoked' }).decision.stateEffect,
+    'unschedulable',
+  )
+
+  const procExit = classifyUpstreamResult({
+    status: 503,
+    body: { error: { type: 'process_error', message: 'crag-v2 exited with code 137' } },
+  })
+  assert.equal(procExit.reason, 'worker_process_exit')
+  assert.equal(Boolean(procExit.circuit), false)
+  assert.equal(procExit.decision.stateEffect, 'none')
+})
