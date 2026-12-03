@@ -243,13 +243,17 @@ test('publicPhysicalFeatures falls back to public machine spec', () => {
 })
 
 test('publicPhysicalFeatures and summarizeVm expose 3-OS machine_profile traits without leaking secret seeds or IDs', () => {
+  // Pin derivation so the macOS fixture always exercises a valid 6-core Intel profile.
+  const pepper = 'panel-public-boot-test-1'
   for (const [idx, acct] of ['acct-mac-1', 'acct-win-2', 'acct-lin-3'].entries()) {
     const osOverride = ['darwin', 'win32', 'linux'][idx]
     const mp = deriveSlotMachineProfile({
       accountUuid: acct,
       email: `secret.${idx}@private.corp`,
       osFamily: osOverride,
+      pepper,
     })
+    if (osOverride === 'darwin') assert.equal(mp.hardware.cpu_cores, 6)
     const vm = {
       id: `vm-os-${idx}`,
       name: `Slot ${osOverride}`,
@@ -267,7 +271,9 @@ test('publicPhysicalFeatures and summarizeVm expose 3-OS machine_profile traits 
     assert.equal(features.stainless_os, mp.stainless_os)
     assert.equal(features.os_version, mp.os_version)
     assert.equal(features.machine_home, mp.machine_home)
-    assert.ok(features.cpu_cores >= 8)
+    assert.equal(features.cpu_model, mp.hardware.cpu_model)
+    assert.equal(features.cpu_cores, mp.hardware.cpu_cores)
+    assert.equal(features.memory_bytes, mp.hardware.memory_bytes)
     const rawFeatures = JSON.stringify(features)
     assert.ok(!rawFeatures.includes(mp.device_id))
     assert.ok(!rawFeatures.includes(mp.machine_id))
@@ -278,6 +284,7 @@ test('publicPhysicalFeatures and summarizeVm expose 3-OS machine_profile traits 
     const summary = summarizeVm(vm)
     assert.equal(summary.machine_profile.os_family, osOverride)
     assert.equal(summary.machine_profile.stainless_os, mp.stainless_os)
+    assert.equal(summary.machine_profile.hardware.cpu_cores, mp.hardware.cpu_cores)
     assert.equal(summary.machine_profile.tool_id_seed, undefined)
     assert.equal(summary.machine_profile.session_id_seed, undefined)
   }
