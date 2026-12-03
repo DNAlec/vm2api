@@ -285,7 +285,7 @@ GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不�
 
 ### Gemini 原生生成参数与错误归因
 
-支持 `internal_gemini_wire_v1` 的 worker 通过原生 Gemini wire 接收显式的 `maxOutputTokens`、`temperature`、`topP`、`topK`、`stopSequences`，直连和宿主 `/infer` 转发均保留。驼峰与 proto-JSON 下划线命名等价；类型/范围非法时返回 400。不添加默认大输出预算，网关既有输出截断仍保留。旧 SHM 路径不支持原生采样，Gemini 请求显式指定温度/topP/topK 时返回 400；长度和停止序列仍由网关本地约束。透传到 worker 不代表已验证所有闭源内核版本的实际采样行为。
+支持 `internal_gemini_wire_v1` 的 worker 通过原生 Gemini wire 接收显式的 `maxOutputTokens`、`temperature`、`topP`、`topK`、`stopSequences`，直连和宿主 `/infer` 转发均保留。驼峰与 proto-JSON 下划线命名等价；类型/范围非法时返回 400。不添加默认大输出预算，网关既有输出截断仍保留。旧 SHM 路径沿用上游请求组装，不因缺少原生 wire 能力而拒绝带有效采样参数的 Gemini 请求；该路径的转换会剥离 `temperature`、`topP`、`topK`，长度和停止序列仍由网关本地约束。请求成功或参数透传到 worker 均不代表已验证所有闭源内核版本的实际采样行为。
 
 工具声明及历史调用的两种命名均执行 `toolSummary` 防碰撞。客户占用 `_client_toolSummary` 时选择未占用的带数字后缀别名，响应按原 schema 还原；历史参数包含与选定别名冲突的未声明字段时明确拒绝，避免覆盖数据。已解析的 `invalid parameter schema` / metaschema / required 重复诊断按请求错误停止重试，不惩罚账号；普通 502 保留原重试与健康处理。
 

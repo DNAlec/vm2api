@@ -1443,14 +1443,24 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
   forceNativeHostFallback = false
   useDirect = false
   realDirectClient.invalidate('env-p-a')
+  // Legacy SHM follows upstream request assembly without rejecting valid controls.
+  // Successful dispatch does not establish whether the closed-source worker applies sampling.
   const beforeLegacy = fallbackBodies.length
   const legacyControls = await send('/v1beta/models/gemini-4-neon:generateContent', {
     contents: [{ role: 'user', parts: [{ text: 'synthetic legacy controls' }] }],
     generationConfig: gen,
   })
-  assert.equal(legacyControls.status, 400, 'legacy SHM cannot honor explicit native sampling controls')
-  assert.equal(fallbackBodies.length, beforeLegacy, 'unsupported sampling must not silently invoke legacy worker')
-  assert.equal(releasedPayloads.at(-1).error_class, 'client4xx')
+  assert.equal(legacyControls.status, 200)
+  assert.equal(fallbackBodies.length, beforeLegacy + 1, 'valid controls must still dispatch to the legacy worker')
+  assert.equal(legacyControls.json().candidates[0].content.parts[0].text, 'ok')
+  assert.ok(
+    fallbackBodies
+      .at(-1)
+      .contents.some((content) => content.parts.some((part) => part.text === 'synthetic legacy controls')),
+  )
+  for (const key of ['temperature', 'topP', 'topK']) {
+    assert.equal(fallbackBodies.at(-1).generationConfig?.[key], undefined)
+  }
 
   // P-03: openai-chat stream_options.include_usage (false vs true)
   udsScenario = 'default'

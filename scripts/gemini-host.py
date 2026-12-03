@@ -111,7 +111,6 @@ def agy_version_meets_min(version, min_version=MIN_AGY_VERSION):
     return cur >= req
 
 
-MAX_NETNS_SLOTS = 8
 MAX_ENVIRONMENTS = 256
 # Network identity is per environment. Keep the legacy UID pool separate so
 # existing OAuth profiles retain their owners and the egress UID stays stable.

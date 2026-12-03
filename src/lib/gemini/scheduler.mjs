@@ -5181,21 +5181,6 @@ export function createGeminiScheduler({
                   })
                 : baseAcpPolicy
 
-            if (
-              target === 'antigravity' &&
-              inboundProtocol === 'gemini' &&
-              !supportsGeminiWire &&
-              ['temperature', 'topP', 'topK'].some((key) => parsedIr?.generationConfig?.[key] !== undefined)
-            ) {
-              const error = fail(
-                400,
-                'gemini_invalid_request',
-                'Gemini sampling controls require a native Gemini wire-capable worker.',
-              )
-              error.localError = true
-              throw error
-            }
-
             let canonicalized = null
             if (
               target === 'antigravity' &&

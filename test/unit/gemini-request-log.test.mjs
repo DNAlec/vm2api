@@ -2468,10 +2468,13 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
     refusalSessions: sessions,
   })
 
-  const sendAnthropic = async (sessionId, text = 'hello') => {
+  const sendAnthropic = async (sessionId, text = 'hello', requestId = null) => {
     const req = makeReq({
       url: '/v1/messages',
-      headers: sessionId ? { 'x-claude-code-session-id': sessionId } : {},
+      headers: {
+        ...(sessionId ? { 'x-claude-code-session-id': sessionId } : {}),
+        ...(requestId ? { 'x-request-id': requestId } : {}),
+      },
       body: { model: 'gemini-4-neon', max_tokens: 64, messages: [{ role: 'user', content: text }] },
     })
     const res = makeRes()
@@ -2572,7 +2575,8 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
     nextAction = async () => {
       throw makeErr()
     }
-    const r1 = await sendAnthropic(sid, `trigger ${label}`)
+    const requestId = `unsupported-trigger-${label}`
+    const r1 = await sendAnthropic(sid, `trigger ${label}`, requestId)
     assert.equal(streamCalls, beforeCalls + 1, label)
     assert.equal(r1.statusCode, 400, label)
     assert.equal(r1.headers['x-should-retry'], 'false', label)
@@ -2583,7 +2587,7 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
     assert.equal(b1.error.details.retryable, false, label)
     assert.equal(b1.error.details.blocked_by, 'session', label)
     // A session ban was written, so the triggering row keeps the session-block labels.
-    const triggerRow = store.queryNormal({ limit: 1 }).items[0]
+    const triggerRow = store.repo.getByRequestId(requestId)
     assert.equal(triggerRow.final_state, 'refusal_session', label)
     assert.equal(triggerRow.error_code, 'refusal_guard', label)
     assert.equal(triggerRow.error_details?.blocked_by, 'session', label)
@@ -2681,7 +2685,8 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
       code: 'gemini_invalid_request',
     })
   }
-  const rNoSess = await sendAnthropic('', 'no session 400')
+  const noSessRequestId = 'unsupported-no-session'
+  const rNoSess = await sendAnthropic('', 'no session 400', noSessRequestId)
   assert.equal(rNoSess.statusCode, 400)
   assert.equal(rNoSess.headers['x-should-retry'], 'false')
   assert.match(rNoSess.jsonBody().error.message, /^上游不支持/)
@@ -2689,7 +2694,7 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
   assert.equal(devices.count(), banCountBefore)
   // Nothing was blocked: the request log keeps the real upstream failure instead of a
   // refusal_guard / refusal_session interception.
-  const noSessRow = store.queryNormal({ limit: 1 }).items[0]
+  const noSessRow = store.repo.getByRequestId(noSessRequestId)
   assert.equal(noSessRow.status, 400)
   assert.equal(noSessRow.final_state, 'failed')
   assert.equal(noSessRow.error_code, 'gemini_invalid_request')
@@ -2710,11 +2715,12 @@ test('Gemini public route blocks session 10m and returns HTTP 400 "上游不支�
       code: 'gemini_invalid_request',
     })
   }
-  const rNoSessModel = await sendAnthropic('', 'no session unknown model')
+  const noSessModelRequestId = 'unsupported-no-session-model'
+  const rNoSessModel = await sendAnthropic('', 'no session unknown model', noSessModelRequestId)
   assert.equal(rNoSessModel.statusCode, 400)
   assert.match(rNoSessModel.jsonBody().error.message, /^上游不支持/)
   assert.equal(devices.count(), banCountBefore)
-  const noSessModelRow = store.queryNormal({ limit: 1 }).items[0]
+  const noSessModelRow = store.repo.getByRequestId(noSessModelRequestId)
   assert.equal(noSessModelRow.final_state, 'failed')
   assert.equal(noSessModelRow.error_code, 'gemini_invalid_request')
   assert.equal(noSessModelRow.error_details?.blocked_by, undefined)
