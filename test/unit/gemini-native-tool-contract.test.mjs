@@ -2249,111 +2249,108 @@ test('native dispatch normalizes caller instructions before sending and records 
   assert.equal(f.logs[0].hop_meta.prompt_normalization.changed, true)
 })
 
-test('native rewrite budget failure is a local 400 without dispatch, retry or node cooldown', async () => {
+test('native admission checks the normalized user turn before dispatch', async () => {
   const releases = []
   const f = fixture({
     native: true,
     getRoutingConfig: () => ({
-      compatibility: {
-        craggemini_prompt_rewrite_rules: [
-          { id: 'expand', pattern: 'x', replacement: 'y'.repeat(2048), scope: 'prompt' },
-        ],
-      },
+      gemini: { acp_overrides: { prompt_overflow_policy: 'reject', max_acp_prompt_text_bytes: 16_384 } },
     }),
     runtime: createMockSchedulerRuntime({ onRelease: ({ payload }) => releases.push(payload) }),
-    poolScheduler: { unitCircuit: { recordFailure: () => assert.fail('local rewrite error must not cool the node') } },
   })
-  const res = await f.call(
-    { model, max_tokens: 128, system: 'x'.repeat(20), messages: [{ role: 'user', content: 'hello' }] },
-    { path: '/v1/messages' },
-  )
+  const instruction = '<system-reminder>You are Codex.</system-reminder>'
+  const content = 'x'.repeat(16_379 - instruction.length) + instruction
+  assert.equal(Buffer.byteLength(content), 16_379)
+  const res = await f.call({ model, max_tokens: 128, messages: [{ role: 'user', content }] }, { path: '/v1/messages' })
   assert.equal(res.status, 400, res.text)
+  assert.match(res.text, /prompt_part_too_long/)
   assert.equal(f.calls, 0)
+  assert.equal(f.directCalls.length, 0)
   assert.equal(releases.length, 1)
   assert.equal(releases[0].error_class, 'client4xx')
   assert.equal(releases[0].http_status, 400)
 })
 
 for (const protocol of ['anthropic', 'openai-responses', 'openai-chat', 'gemini']) {
-  for (const sideload of ['off', 'always'])
-    test(`native ${protocol} sends configured rules and global prompt once (sideload=${sideload})`, async () => {
-      const label = 'old-client'
-      const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
-      const frames =
-        protocol === 'openai-chat'
+  test(`native ${protocol} uses upstream normalization and global prompt once`, async () => {
+    const label = 'Global rule.\n\nYou are Codex. old-client'
+    const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+    const frames =
+      protocol === 'openai-chat'
+        ? [
+            frame({ choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: null }] }),
+            frame({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }),
+            'data: [DONE]\n\n',
+          ]
+        : protocol === 'openai-responses'
           ? [
-              frame({ choices: [{ index: 0, delta: { role: 'assistant', content: 'ok' }, finish_reason: null }] }),
-              frame({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }),
-              'data: [DONE]\n\n',
+              event('response.output_text.delta', {
+                delta: 'ok',
+                output_index: 0,
+                content_index: 0,
+                item_id: 'msg_1',
+              }),
+              event('response.completed', {
+                response: {
+                  id: 'resp_1',
+                  status: 'completed',
+                  output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
+                },
+              }),
             ]
-          : protocol === 'openai-responses'
-            ? [
-                event('response.output_text.delta', {
-                  delta: 'ok',
-                  output_index: 0,
-                  content_index: 0,
-                  item_id: 'msg_1',
-                }),
-                event('response.completed', {
-                  response: {
-                    id: 'resp_1',
-                    status: 'completed',
-                    output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ok' }] }],
-                  },
-                }),
-              ]
-            : nativeFrames(protocol, { text: 'ok' })
-      const f = fixture({
-        native: true,
-        frames,
-        getRoutingConfig: () => ({
-          compatibility: {
-            craggemini_system_prompt: 'Global rule.',
-            craggemini_normalize_identity: false,
-            craggemini_prompt_sideload: sideload,
-            craggemini_prompt_rewrite_rules: [
-              { id: 'rename', pattern: '*OLD-client*', replacement: `${label}-new`, scope: 'prompt', matching: 'glob' },
-            ],
-          },
-        }),
-      })
-      let body, path
-      if (protocol === 'gemini') {
-        body = {
-          contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
-          systemInstruction: { parts: [{ text: label }] },
-        }
-        path = `/v1beta/models/${model}:generateContent`
-      } else if (protocol === 'anthropic') {
-        body = { model, max_tokens: 100, system: label, messages: [{ role: 'user', content: 'hello' }] }
-        path = '/v1/messages'
-      } else if (protocol === 'openai-responses') {
-        body = { model, instructions: label, input: 'hello' }
-        path = '/v1/responses'
-      } else {
-        body = {
-          model,
-          messages: [
-            { role: 'developer', content: label },
-            { role: 'user', content: 'hello' },
+          : nativeFrames(protocol, { text: 'ok' })
+    const f = fixture({
+      native: true,
+      frames,
+      getRoutingConfig: () => ({
+        compatibility: {
+          craggemini_system_prompt: 'Global rule.',
+          craggemini_normalize_identity: false,
+          craggemini_prompt_sideload: 'always',
+          craggemini_prompt_rewrite_rules: [
+            { id: 'rename', pattern: '*OLD-client*', replacement: 'RETIRED_RULE', scope: 'prompt', matching: 'glob' },
           ],
-        }
-        path = '/v1/chat/completions'
-      }
-      const original = structuredClone(body)
-      const response = await f.call(body, { path, headers: { 'user-agent': 'cursor' } })
-      assert.equal(response.status, 200, response.text)
-      const outbound = JSON.stringify(f.directCalls[0].bodyObj)
-      assert.match(outbound, /old-client-new/)
-      assert.doesNotMatch(outbound, /old-client-new-new/)
-      assert.equal(outbound.split('Global rule.').length - 1, 1)
-      assert.deepEqual(body, original)
-      assert.ok(f.logs[0].hop_meta.prompt_normalization.rules_applied.includes('custom:rename'))
-      assert.equal(f.logs[0].hop_meta.prompt_normalization.cli_family, 'cursor')
-      assert.equal(f.logs[0].hop_meta.prompt_normalization.sideload.applied, sideload === 'always')
-      assert.equal(f.logs[0].hop_meta.prompt_normalization.normalize_identity, false)
-      assert.equal(outbound.includes('caller-system-context'), sideload === 'always')
+        },
+      }),
     })
+    let body, path
+    if (protocol === 'gemini') {
+      body = {
+        contents: [{ role: 'user', parts: [{ text: 'hello' }] }],
+        systemInstruction: { parts: [{ text: label }] },
+      }
+      path = `/v1beta/models/${model}:generateContent`
+    } else if (protocol === 'anthropic') {
+      body = { model, max_tokens: 100, system: label, messages: [{ role: 'user', content: 'hello' }] }
+      path = '/v1/messages'
+    } else if (protocol === 'openai-responses') {
+      body = { model, instructions: label, input: 'hello' }
+      path = '/v1/responses'
+    } else {
+      body = {
+        model,
+        messages: [
+          { role: 'developer', content: label },
+          { role: 'user', content: 'hello' },
+        ],
+      }
+      path = '/v1/chat/completions'
+    }
+    const original = structuredClone(body)
+    const response = await f.call(body, { path, headers: { 'user-agent': 'cursor' } })
+    assert.equal(response.status, 200, response.text)
+    const outbound = JSON.stringify(f.directCalls[0].bodyObj)
+    assert.match(outbound, /old-client/)
+    assert.doesNotMatch(outbound, /RETIRED_RULE|You are Codex/)
+    assert.match(outbound, /You are a coding assistant/)
+    assert.equal(outbound.split('Global rule.').length - 1, 1)
+    assert.deepEqual(body, original)
+    assert.ok(f.logs[0].hop_meta.prompt_normalization.rules_applied.includes('cli_identity_codex'))
+    assert.equal(f.logs[0].hop_meta.prompt_normalization.cli_family, 'cursor')
+    assert.equal(f.logs[0].hop_meta.prompt_normalization.sideload, undefined)
+    assert.equal(f.logs[0].hop_meta.prompt_normalization.normalize_identity, undefined)
+    assert.equal(outbound.includes('caller-system-context'), false)
+  })
 }
 
 for (const native of [false, true]) {

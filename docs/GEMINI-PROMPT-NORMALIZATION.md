@@ -1,85 +1,35 @@
-# Google 提示词清理
+# Google 提示词处理
 
-入口：「系统设置 → Google 提示词配置 → 提示词清理」。Google OAuth 节点在发送前统一处理 Anthropic Messages、OpenAI Chat、OpenAI Responses、Gemini 原生请求和转换后的 Gemini 请求。Gemini API Key 通道仍只做原有传输卫生处理。
+Google OAuth 请求使用上游的统一处理流程：四种入站协议先经
+`canonicalizeInboundForAntigravity` 规范化，再检查准入条件，然后发送到支持对应协议的 worker。
+不再叠加 fork 的原生提示词改写入口。
 
-## 配置
+## 保留的上游配置
 
-| 配置项 | 行为与默认值 |
-| --- | --- |
-| 清理模式 | `auto`（默认）、`strict`、`off`。关闭时停用内置语义清理、自定义规则和侧载；系统字段的控制字符及计费元数据清理仍保留。 |
-| 内置身份归一化 | 默认开启；关闭后保留客户端身份，只执行自定义规则与必要的传输清理。 |
-| 工具描述清理 | 默认开启；仅处理描述，不改工具名、参数 schema、调用参数和工具结果。 |
-| 注入区识别范围 | `explicit`（默认）只识别明确指令标签；`leading` 兼容开场注入前缀，见下节。 |
-| 自定义规则执行顺序 | `after_identity`（默认，保留已有规则顺序）或 `before_identity`（AM 兼容）。 |
-| 系统提示词侧载 | `off`（默认）、`auto`、`always`，详见下节。 |
-| 自定义规则 | 默认空。可选择提示词、工具描述或两者；单条规则可启停、编辑、删除。 |
-| AM 兼容预置 | 按钮加入 AM 的 12 条常见客户端兼容规则；升级时不自动加入、不覆盖同名规则，空间不足时按钮不可用。加入时切换为 `before_identity`，新预置启用行内代码匹配；不改变注入区范围。 |
+「系统设置 → Google 提示词配置」继续提供：
 
-```json
-{
-  "craggemini_prompt_normalization": "auto",
-  "craggemini_normalize_identity": true,
-  "craggemini_prompt_injection_scope": "explicit",
-  "craggemini_prompt_rewrite_order": "after_identity",
-  "craggemini_sanitize_tool_descriptions": true,
-  "craggemini_prompt_sideload": "off",
-  "craggemini_prompt_rewrite_rules": [
-    {
-      "id": "client-label",
-      "matching": "glob",
-      "pattern": "You are an agent running in LegacyClient*",
-      "replacement": "You are a coding assistant.",
-      "scope": "prompt",
-      "enabled": true,
-      "inlineCode": false
-    }
-  ]
-}
-```
+- `official_full` / `zero` 提示词方案。
+- 全局系统提示词 `craggemini_system_prompt`。
+- `auto` / `strict` / `off` 清理模式 `craggemini_prompt_normalization`。
 
-这些字段位于 `routing.compatibility`。用户正文的身份替换属于误改，本次修正为默认只清理系统字段及明确注入区；即使没有系统提示词，也不会仅凭 `You are Codex…` 开头猜测整段是指令。其余新增配置默认保持原有规则行为。已有规则省略 `matching` 时按字面匹配；新建规则默认选择通配符，升级不会把旧规则中的星号自动解释为通配符。
+身份与宿主标签处理、控制字符清理、对话中段系统消息折叠、协议字段规范化和长度准入，
+均采用当前上游实现。全局提示词按上游规则幂等合并；调用方系统指令不再由 fork 迁入首条用户消息。
+Gemini API Key 通道保持上游行为。
 
-## 规则匹配
+## 已移除的 fork 扩展
 
-控制字符和计费元数据先清理。默认先归一化内置身份，再按配置顺序执行自定义规则；选择 `before_identity` 后，自定义规则可直接匹配原始客户端身份，随后才归一化。每条规则仅执行一次，后续规则可以匹配前一条产生的文本。
+移除自定义字面/通配符规则、AM 兼容预置、身份与工具描述的独立开关、注入区范围、规则执行顺序和上下文旁加载。
+对应旧配置字段不再参与请求处理：
 
-- `literal`：区分大小写的字面匹配，替换文本也原样使用。
-- `glob`：忽略大小写，`*` 匹配同一行内任意数量字符，不跨换行；`?` 仍是普通字符。支持 `\*`、`\\`、`\n`、`\r`、`\t` 转义。替换文本支持 `\n`、`\r`、`\t`、`\\`、`\*`；`$1`、`$&` 原样保留。
-- 替换留空表示删除。`*关键词*` 可匹配整行，启用删除类预置前应核对其范围。不能配置只有通配符、可匹配空文本的规则。
-- 提示词范围包括 system/developer、instructions，以及用户消息中的已识别指令段；不会对普通用户正文作任意替换。自定义规则始终保护 fenced code（包括未闭合围栏）；行内反引号默认保护，每条规则可用 `inlineCode: true` 启用行内匹配。已有预置不会被覆盖，需要行内匹配时编辑其开关。
+- `craggemini_normalize_identity`
+- `craggemini_sanitize_tool_descriptions`
+- `craggemini_prompt_injection_scope`
+- `craggemini_prompt_rewrite_order`
+- `craggemini_prompt_rewrite_rules`
+- `craggemini_prompt_sideload`
 
-每条规则使用唯一的 1–64 位字母、数字、下划线或连字符 ID。最多 32 条；匹配文本最多 512 字符，不能为空白；替换文本最多 2048 字符。单次请求所有字段共享 10000 次匹配、32768 字符新增量和 6400 万次通配符状态计算预算，超限返回本地 400，不发送、重试或切换账号。通配符采用有界动态规划，不使用可回溯正则。禁用规则不参与处理，但仍需满足配置格式。
+已有配置中的这些字段可保留，但不会生效；本次不修改运行中实例的数据库或设置。
+既有历史消息里的旁加载文本仍是用户消息内容，不自动提升回系统角色。
 
-## 注入区边界
-
-`explicit` 识别闭合的 `system*` / `identity*` 标签，以及已有的 instructions、user_instructions、permissions instructions、environment_details、agent_instructions 等标签和 `[System Instructions]` 段。支持同名嵌套，整体只清理一次；代码示例及未闭合的标签不当成指令。auto 和 strict 都保留这些区域之外的用户正文，包括翻译、引用、安全术语和文本 data URL。
-
-`leading` 额外将首次 assistant/model 之前、最后一段用户文本之前的用户文本识别为注入前缀。最后一段真实问题保留，多轮扩展后边界不移动。仅适合客户端明确用多段文本分隔预置指令与问题的情况；用户上传的文档也可能位于前缀，不能无条件启用。工具结果、签名及绑定缓存的前缀不参与推断。删除整段前缀时，只有同一消息仍有问题文本且待删块无附加元数据才移除；否则保留以避免无效空消息。
-
-系统/注入区中支持精确的 Identity / Role 身份字段、独立 `[SYSTEM_PROMPT_END]` 标记清理及单个文本块内的独立标准身份行去重；相邻业务约束、代码和元数据保持完整。
-
-## 侧载
-
-侧载在清理完成后，将调用方的系统指令作为明确标注的上下文放入首条用户消息。全局系统提示词始终保留在系统字段；不注入伪装的官方身份或“最高权限”声明。侧载后调用方指令按 user 消息权限处理，不保证与原 system/developer 优先级等价。
-
-- `off`：保留原角色和消息位置。
-- `auto`：调用方系统文本超过 300 字符，或包含 rule / instruction / agent / tool / guideline / context 标记时尝试迁移。
-- `always`：非空调用方系统文本符合迁移条件时尝试迁移。
-
-仅迁移首条用户消息之前的纯文本指令；系统块含缓存标记、签名或其他元数据、首条用户消息绑定缓存/签名、只有工具结果、没有首条用户消息、或历史中出现后置 system/developer 时，保留原结构，并在日志中记录原因。不会把指令插入工具调用与工具结果之间。去重扫描首条用户消息的所有受支持文本块，包括客户端合并文本块后的完整 carrier，比较前统一 CRLF/LF；代码示例不算已侧载指令。相同上下文可去重；历史上下文与当前指令不同时不覆盖历史，保留当前系统字段。
-
-历史侧载的边界在清理阶段就按原有内容摘要校验，正文中的结束标签和角色标记示例不会被直接视为边界；即使当前系统指令改变或省略，也不重复清理历史。边界校验有计算上限；摘要不匹配或无法确认边界时保留剩余历史文本，去重也不会据此删除当前系统指令。
-
-助手历史、工具调用与结果、签名推理及图片不参与清理。重试从原始请求重新处理，不累积替换和侧载。
-
-## 诊断
-
-`hop_meta.prompt_normalization` 记录模式、身份开关、注入区范围和规则执行顺序、命中的规则 ID、作用范围、字符变化，以及 `sideload` 是否执行/跳过原因，不包含匹配文本或替换文本。日志的其他正文捕获选项仍由原配置控制。
-
-现有出站预览展示提示词层级；规则与侧载的实际结果以请求日志为准。Go protofront 在当前 Gemini 路由只提供诊断结果，实际发送使用 Node 清理路径，本次不扩展 Go 的影子转换器。
-
-## 与 AM 相邻功能的适用边界
-
-本次修复未将 AM 的单通道工具提示强制套入全部请求。vm2api 按节点能力原生转发各协议，Responses 的结束状态来自 `response.completed` / `response.incomplete`；AM 的具体 CUA completion-commentary 改写不能单凭工具存在就启用。尚未在 vm2api 复现其提前结束问题，需要对应客户端与节点的协议证据后再适配。
-
-文本中的大 base64/data URL 仍按原文发送，结构化图片继续走已有媒体支持。自动折叠会丢失用户可能要求分析的原始数据，自动提升为图片也会改变输入语义；它属于独立的多模态输入策略，不作为身份清理缺陷直接启用。本次不宣称解决长输入体积问题或验证生产 429 改善。
+工具参数别名防碰撞、按历史 schema 还原参数、原生生成参数和用量关联等独立 fork 修复继续保留。
+协议细节见 [PROTOCOL.md](PROTOCOL.md)。

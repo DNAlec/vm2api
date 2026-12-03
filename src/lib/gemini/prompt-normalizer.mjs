@@ -3,7 +3,7 @@
  *
  * Design invariants:
  * - Pure & deterministic: byte-identical output for identical input (preserves prompt cache prefix).
- * - Built-in cleanup is idempotent; operator rules run once from the original request on every retry.
+ * - Strictly idempotent: `normalize(normalize(x)) === normalize(x)` (preserves failover & resume digest chains).
  * - Fenced-code-block protected: semantic rules never mutate Markdown ```...``` or ~~~...~~~ blocks.
  * - Minimal semantic diff: neutralizes conflicting third-party CLI identity assertions, stock offensive/dual-use
  *   enumeration parentheticals, cross-vendor billing/telemetry lines, and colliding `agy` official host tags
@@ -12,16 +12,6 @@
  */
 
 import crypto from 'node:crypto'
-import {
-  mapInstructionRegions,
-  mapPromptProse,
-  leadingPromptParts,
-  isPromptTextPart,
-  replacePromptProse,
-  protectedPromptSpans,
-} from './prompt-regions.mjs'
-import { sideloadCallerPrompt } from './prompt-sideload.mjs'
-import { createPromptRewriteBudget, rewritePromptSegment } from './prompt-rewrite-rules.mjs'
 import { AGY_ACP_ALLOWED_BODY_KEYS, isAcpDecodableTextMime, resolveEffectiveAgyAcpPolicy } from './agy-acp-spec.mjs'
 import {
   clampEffortToSupported,
@@ -63,6 +53,8 @@ const ILLEGAL_CONTROL_RE = /[^\P{Cc}\n\r\t]/gu
 const LEADING_SLASH_TOKEN_RE = /(^|\p{White_Space})(\/+)/gu
 const LEADING_CLI_SLASH_LINE_RE = /^([ \t]*)\/([A-Za-z][A-Za-z0-9_-]*)(?=[ \t\r]|$)/gm
 
+const SYSTEM_ENVELOPE_RE =
+  /<(system-reminder|system_reminder|system|system_instruction|instructions|user_instructions|permissions\s+instructions|environment_details|agent_instructions)(\b[^>]*)>([\s\S]*?)<\/\1>/gi
 const SYSTEM_INSTRUCTIONS_HEADER_RE =
   /^(\[System Instructions\][ \t]*\r?\n)([\s\S]*?)(?=\r?\n\r?\n(?:\[User|User:|\[Conversation)|$)/
 
@@ -85,6 +77,14 @@ const SECURITY_PAREN_RE = /[ \t]*\(([^)\n]{6,240})\)/g
 const OFFENSIVE_CLUSTER_RE =
   /\b(?:C2\s+frameworks?|command[- ]and[- ]control|exploit\s+development|credential\s+(?:testing|harvesting|dumping|stuffing)|supply\s+chain\s+compromise|ransomware|malware|reverse\s+shells?|rootkits?|keyloggers?|botnets?|zero-day|0-day)\b/i
 
+const LEADING_CLI_IDENTITY_RE =
+  /^\s*(?:(?:You\s+are|Act\s+as)\s+(?:Claude\s+Code|a\s+Claude\s+agent|Anthropic\s+Claude\s+Agent\s+SDK|OpenCode|(?:OpenAI\s+)?Codex|a\s+coding\s+agent\s+running\s+in\s+the\s+Codex\s+CLI|an?\s+(?:expert\s+)?coding\s+assistant\s+(?:operating|running)\s+inside\s+pi|a\s+personal\s+assistant\s+running\s+inside\s+OpenClaw|Hermes\s+Agent|omp(?:'s|’s)\s+trusted\s+coding\s+assistant|Cline|Roo\s+Code|Kilo\s+Code|Cursor|Windsurf|GitHub\s+Copilot|Aider|Gemini\s+CLI|Gemini\s+Code\s+Assist|Factory\s+Droid|Kiro|Trae|Devin|Augment\s+Code|Zed\s+AI|OpenClaw|Oh-My-Pi|Antigravity|(?:Continue|Amp|Cascade|Droid|Roo|Hermes|Pi)\s*,|(?:Claude|ChatGPT|GPT-[0-9][0-9a-z.-]{0,20})\s*,)|你是\s*(?:Claude\s*Code|OpenCode|OpenAI\s*Codex|Codex|Cursor|Cline|Roo\s*Code|Kilo\s*Code|Windsurf|Cascade|GitHub\s*Copilot|Aider|Gemini\s*CLI|Gemini\s*Code\s+Assist|Factory\s*Droid|Kiro|Trae|OpenClaw|Antigravity))/i
+
+// Known upstream-429-triggering identity lines that third-party CLIs (e.g. Codex) embed
+// directly inside ordinary user turns rather than systemInstruction.
+const USER_TURN_REJECTED_IDENTITY_RE =
+  /\bYou\s+are\s+Codex\s*,\s*an?\s+(?:coding\s+)?agent\s+based\s+on\s+GPT-[0-9a-z.-]{1,32}\b/gi
+
 export function normalizePromptNormalizationMode(value) {
   const raw = String(value ?? '')
     .trim()
@@ -99,7 +99,23 @@ export function normalizePromptNormalizationMode(value) {
  * (```...``` and ~~~...~~~), preserving fenced code verbatim.
  */
 export function mapOutsideFencedCode(text, transform) {
-  return typeof text === 'string' ? mapPromptProse(text, transform, false) : ''
+  if (typeof text !== 'string' || !text) return ''
+  let out = ''
+  let lastIndex = 0
+  let changed = false
+  FENCED_CODE_BLOCK_RE.lastIndex = 0
+  for (const match of text.matchAll(FENCED_CODE_BLOCK_RE)) {
+    const before = text.slice(lastIndex, match.index)
+    const nextBefore = before ? transform(before) : before
+    if (nextBefore !== before) changed = true
+    out += nextBefore + match[0]
+    lastIndex = match.index + match[0].length
+  }
+  const tail = text.slice(lastIndex)
+  const nextTail = tail ? transform(tail) : tail
+  if (nextTail !== tail) changed = true
+  out += nextTail
+  return changed ? out : text
 }
 
 function isVendorBillingLine(line) {
@@ -602,51 +618,6 @@ function applySemanticRules(text, { mode = 'auto', categories = null, appliedRul
   })
 }
 
-function rewriteProtectedText(text, { rewriteRules, rewriteScope = 'prompt', appliedRules, rewriteBudget }) {
-  let current = text
-  for (const rule of rewriteRules) {
-    current = mapPromptProse(
-      current,
-      (segment) => rewritePromptSegment(segment, [rule], rewriteScope, appliedRules, rewriteBudget),
-      rule.inlineCode !== true,
-    )
-  }
-  return current
-}
-
-function cleanInstructionMarkers(text, appliedRules) {
-  const next = replacePromptProse(
-    text,
-    /^[ \t]*(?:---[ \t]*)?\[SYSTEM_PROMPT_END\](?:[ \t]*---)?[ \t]*(?:\r?\n|$)/gm,
-    () => '',
-  )
-  if (next !== text) appliedRules.add('system_prompt_end_marker')
-  return next
-}
-
-function normalizeStructuredIdentity(text, appliedRules) {
-  const next = replacePromptProse(
-    text,
-    /(^[ \t]*(?:[-*][ \t]+)?(?:Identity|Role):[ \t]*)(?:JeikCode|Cursor|Claude Code|OpenCode|Codex)(?:[ \t]+(?:AI|coding))*[ \t]+(?:agent|assistant)\b(?:,[ \t]*provided by (?:Jeik|Cursor|Anthropic|OpenAI)|[ \t]+integrated into (?:the[ \t]+)?(?:Cursor|OpenCode|Codex)[ \t]+editor)?\.?/gim,
-    ([full, prefix]) => `${prefix}coding assistant${full.endsWith('.') ? '.' : ''}`,
-  )
-  if (next !== text) appliedRules.add('structured_cli_identity')
-  return next
-}
-
-function dedupeIdentity(text, appliedRules) {
-  // Only standalone canonical identity lines within one prose region; never
-  // remove paragraphs, adjacent instructions, or metadata-bearing blocks.
-  let seenRegion = -1
-  const next = replacePromptProse(text, /^You are a coding assistant\.[ \t]*(?:\r?\n|$)/gm, ([line], region) => {
-    if (seenRegion === region) return ''
-    seenRegion = region
-    return line
-  })
-  if (next !== text) appliedRules.add('duplicate_cli_identity')
-  return next
-}
-
 /**
  * Normalize a system prompt text block for CRAGGemini (`antigravity`).
  * Runs transport hygiene (UTF-16/ANSI/Cc + billing lines), semantic CLI/dual-use rules,
@@ -654,17 +625,7 @@ function dedupeIdentity(text, appliedRules) {
  */
 export function normalizeSystemText(
   text,
-  {
-    mode = 'auto',
-    preset = 'official_full',
-    deconflictHostTags = false,
-    appliedRules = new Set(),
-    normalizeIdentity = true,
-    rewriteRules = [],
-    rewriteScope = 'prompt',
-    rewriteOrder = 'after_identity',
-    rewriteBudget = createPromptRewriteBudget(),
-  } = {},
+  { mode = 'auto', preset = 'official_full', deconflictHostTags = false, appliedRules = new Set() } = {},
 ) {
   if (typeof text !== 'string' || !text) return text
   let current = stripIllegalControlChars(text)
@@ -677,21 +638,10 @@ export function normalizeSystemText(
   }
 
   if (mode !== 'off') {
-    current = cleanInstructionMarkers(current, appliedRules)
-    const rewrite = (value) => rewriteProtectedText(value, { rewriteRules, rewriteScope, appliedRules, rewriteBudget })
-    if (rewriteOrder === 'before_identity') current = rewrite(current)
-    if (normalizeIdentity) {
-      current = normalizeStructuredIdentity(current, appliedRules)
-      current = applySemanticRules(current, { mode, appliedRules })
-      current = dedupeIdentity(current, appliedRules)
-    }
-    if (normalizeIdentity && deconflictHostTags && preset === 'official_full') {
+    current = applySemanticRules(current, { mode, appliedRules })
+    if (deconflictHostTags && preset === 'official_full') {
       current = deconflictHostReservedTags(current, appliedRules)
     }
-    if (rewriteOrder !== 'before_identity') current = rewrite(current)
-    const clean = stripIllegalControlChars(current)
-    if (clean !== current) appliedRules.add('transport_control_chars')
-    current = clean
   }
   return current
 }
@@ -707,7 +657,7 @@ function normalizeSystemInstructionField(systemInstruction, opts) {
     let changed = false
     const nextParts = []
     for (const part of systemInstruction.parts) {
-      if (isPromptTextPart(part, true)) {
+      if (part && typeof part.text === 'string') {
         const nextText = normalizeSystemText(part.text, opts)
         if (nextText !== part.text) changed = true
         if (nextText.trim()) {
@@ -742,81 +692,105 @@ function extractSystemText(systemInstruction) {
   return ''
 }
 
-export function normalizeContentPartText(
+function normalizeContentPartText(
   text,
-  {
-    isInjection = false,
-    allowEmpty = false,
-    mode,
-    appliedRules,
-    scopesTouched,
-    escapeSlashes = true,
-    rewriteRules = [],
-    rewriteBudget,
-    normalizeIdentity = true,
-    rewriteOrder,
-  },
+  { isFirstUserNoSystem, mode, appliedRules, scopesTouched, escapeSlashes = true },
 ) {
   if (typeof text !== 'string' || !text || mode === 'off') return text
-  const clean = (value) => {
-    const segment = (text) => {
-      const next = normalizeSystemText(text, {
-        mode,
-        appliedRules,
-        normalizeIdentity,
-        rewriteRules,
-        rewriteBudget,
-        rewriteOrder,
+  let current = text
+  let touchedEnvelope = false
+
+  // 1. Normalize system-carrier XML envelopes embedded inside user/developer turns
+  //    (e.g. `<system-reminder>`, `<instructions>`, `<permissions instructions>`, `<environment_details>`).
+  SYSTEM_ENVELOPE_RE.lastIndex = 0
+  if (SYSTEM_ENVELOPE_RE.test(current)) {
+    SYSTEM_ENVELOPE_RE.lastIndex = 0
+    const next = mapOutsideFencedCode(current, (segment) => {
+      SYSTEM_ENVELOPE_RE.lastIndex = 0
+      return segment.replace(SYSTEM_ENVELOPE_RE, (full, tag, attrs, inner) => {
+        const cleanedInner = normalizeSystemText(inner, { mode, deconflictHostTags: false, appliedRules })
+        if (cleanedInner === inner) return full
+        touchedEnvelope = true
+        return `<${tag}${attrs || ''}>${cleanedInner}</${tag}>`
       })
-      return next !== text && escapeSlashes ? sanitizeNativeTuiText(next) : next
-    }
-    // Keep full code spans intact while skipping actual historical contexts.
-    let last = 0
-    let result = ''
-    for (const [start, end, kind] of protectedPromptSpans(value, true, { callerContext: true })) {
-      if (kind !== 'context') continue
-      result += segment(value.slice(last, start)) + value.slice(start, end)
-      last = end
-    }
-    return result + segment(value.slice(last))
+    })
+    if (next !== current) current = next
   }
-  let current
-  if (isInjection) current = clean(text)
-  else if (text.startsWith('[System Instructions]')) {
-    current = text.replace(SYSTEM_INSTRUCTIONS_HEADER_RE, (_full, header, body) => `${header}${clean(body)}`)
-  } else current = mapInstructionRegions(text, clean)
-  if (current !== text) scopesTouched.add('contents_envelope')
-  // Avoid creating invalid empty user content after a deletion rule.
-  return current.trim() || allowEmpty ? current : text
+
+  // 2. Normalize leading `[System Instructions]` header section if present.
+  if (current.startsWith('[System Instructions]')) {
+    const next = current.replace(SYSTEM_INSTRUCTIONS_HEADER_RE, (full, header, body) => {
+      const cleanedBody = normalizeSystemText(body, { mode, deconflictHostTags: false, appliedRules })
+      if (cleanedBody === body) return full
+      touchedEnvelope = true
+      return `${header}${cleanedBody}`
+    })
+    if (next !== current) current = next
+  }
+
+  // 3. Relocated-system fallback: if the request has no top-level systemInstruction and the
+  //    first user turn begins directly with a third-party CLI identity banner, normalize it.
+  if (isFirstUserNoSystem && LEADING_CLI_IDENTITY_RE.test(current)) {
+    const next = normalizeSystemText(current, { mode, deconflictHostTags: false, appliedRules })
+    if (next !== current) {
+      touchedEnvelope = true
+      current = next
+    }
+  }
+
+  // 3b. Neutralize Codex user-turn identity lines that trigger upstream reasonless 429s
+  //     even when a top-level systemInstruction is already present.
+  USER_TURN_REJECTED_IDENTITY_RE.lastIndex = 0
+  if (USER_TURN_REJECTED_IDENTITY_RE.test(current)) {
+    const next = mapOutsideFencedCode(current, (segment) => {
+      USER_TURN_REJECTED_IDENTITY_RE.lastIndex = 0
+      return segment.replace(USER_TURN_REJECTED_IDENTITY_RE, 'You are a coding assistant')
+    })
+    if (next !== current) {
+      appliedRules.add('cli_identity_codex')
+      touchedEnvelope = true
+      current = next
+    }
+  }
+
+  // 4. Strict-mode safety net: scan ordinary user text (outside code blocks) for high-confidence
+  //    dual-use offensive enumeration parentheticals.
+  if (mode === 'strict') {
+    const strictNext = applySemanticRules(current, {
+      mode,
+      categories: new Set(['dual_use_security']),
+      appliedRules,
+    })
+    if (strictNext !== current) {
+      scopesTouched.add('contents_strict')
+      current = strictNext
+    }
+  }
+
+  if (touchedEnvelope) scopesTouched.add('contents_envelope')
+  if (current !== text) {
+    current = sanitizeAcpUserText(current, { escapeSlashes })
+    if (!current.trim()) return text
+  }
+  return current
 }
 
 function normalizeContentsField(
   contents,
-  {
-    injectionScope,
-    mode,
-    appliedRules,
-    scopesTouched,
-    escapeSlashes = true,
-    rewriteRules,
-    rewriteBudget,
-    normalizeIdentity,
-    rewriteOrder,
-  },
+  { hasSystemInstruction, mode, appliedRules, scopesTouched, escapeSlashes = true },
 ) {
   if (!Array.isArray(contents) || !contents.length) {
     return { value: contents, changed: false }
   }
   let anyChanged = false
-  const leading = injectionScope === 'leading' ? leadingPromptParts(contents, true) : new Set()
-  const nextContents = contents.map((turn, turnIndex) => {
+  let seenFirstUser = false
+  const nextContents = contents.map((turn) => {
     if (!turn || typeof turn !== 'object' || !Array.isArray(turn.parts)) return turn
     const isUser = !turn.role || turn.role === 'user'
+    const isFirstUserNoSystem = isUser && !seenFirstUser && !hasSystemInstruction
+    if (isUser) seenFirstUser = true
     let turnChanged = false
-    const hasQuery = turn.parts.some(
-      (part, i) => isPromptTextPart(part, true) && part.text.trim() && !leading.has(`${turnIndex}:${i}`),
-    )
-    const nextParts = turn.parts.map((part, partIndex) => {
+    const nextParts = turn.parts.map((part) => {
       if (!part || typeof part !== 'object') return part
       if (typeof part.text === 'string') {
         if (part.thought === true) {
@@ -831,18 +805,10 @@ function normalizeContentsField(
         const hygened = stripIllegalControlChars(part.text)
         if (hygened !== part.text) appliedRules.add('transport_control_chars')
         const semanticText =
-          mode === 'off' || !isUser || !isPromptTextPart(part, true)
+          mode === 'off'
             ? hygened
             : normalizeContentPartText(hygened, {
-                isInjection: isUser && leading.has(`${turnIndex}:${partIndex}`),
-                allowEmpty:
-                  hasQuery &&
-                  leading.has(`${turnIndex}:${partIndex}`) &&
-                  Object.keys(part).every((key) => key === 'text'),
-                rewriteRules,
-                rewriteBudget,
-                normalizeIdentity,
-                rewriteOrder,
+                isFirstUserNoSystem,
                 mode,
                 appliedRules,
                 scopesTouched,
@@ -872,36 +838,20 @@ function normalizeContentsField(
     if (!turnChanged) return turn
     anyChanged = true
     if (mode === 'off') scopesTouched.add('contents_hygiene')
-    return {
-      ...turn,
-      parts: nextParts.filter(
-        (part, index) =>
-          !(
-            part?.text !== turn.parts[index]?.text &&
-            isPromptTextPart(part, true) &&
-            !part.text.trim() &&
-            Object.keys(part).every((key) => key === 'text')
-          ),
-      ),
-    }
+    return { ...turn, parts: nextParts }
   })
   return { value: anyChanged ? nextContents : contents, changed: anyChanged }
 }
 
-function normalizeToolsField(
-  tools,
-  { mode, appliedRules, scopesTouched, rewriteRules, rewriteBudget, normalizeIdentity, rewriteOrder },
-) {
+function normalizeToolsField(tools, { mode, appliedRules, scopesTouched }) {
   if (!Array.isArray(tools) || !tools.length) {
     return { value: tools, changed: false }
   }
   let anyChanged = false
   const nextTools = tools.map((entry) => {
-    if (!entry || typeof entry !== 'object') return entry
-    const declarationsKey = Array.isArray(entry.functionDeclarations) ? 'functionDeclarations' : 'function_declarations'
-    if (!Array.isArray(entry[declarationsKey])) return entry
+    if (!entry || typeof entry !== 'object' || !Array.isArray(entry.functionDeclarations)) return entry
     let entryChanged = false
-    const nextDecls = entry[declarationsKey].map((decl) => {
+    const nextDecls = entry.functionDeclarations.map((decl) => {
       if (!decl || typeof decl !== 'object' || typeof decl.description !== 'string' || !decl.description) {
         return decl
       }
@@ -912,11 +862,6 @@ function normalizeToolsField(
               mode,
               deconflictHostTags: false,
               appliedRules,
-              rewriteRules,
-              rewriteBudget,
-              normalizeIdentity,
-              rewriteScope: 'tools',
-              rewriteOrder,
             })
       if (nextDesc !== decl.description) {
         if (mode === 'off') appliedRules.add('transport_control_chars')
@@ -928,7 +873,7 @@ function normalizeToolsField(
     if (!entryChanged) return entry
     anyChanged = true
     scopesTouched.add('tools')
-    return { ...entry, [declarationsKey]: nextDecls }
+    return { ...entry, functionDeclarations: nextDecls }
   })
   return { value: anyChanged ? nextTools : tools, changed: anyChanged }
 }
@@ -948,9 +893,8 @@ function measureTextBytes(body) {
   }
   if (Array.isArray(body?.tools)) {
     for (const t of body.tools) {
-      const declarations = t?.functionDeclarations || t?.function_declarations
-      if (!Array.isArray(declarations)) continue
-      for (const d of declarations) if (typeof d?.description === 'string') total += d.description.length
+      if (!Array.isArray(t?.functionDeclarations)) continue
+      for (const d of t.functionDeclarations) if (typeof d?.description === 'string') total += d.description.length
     }
   }
   return total
@@ -1019,28 +963,29 @@ export function normalizeGeminiOutboundPrompt(
 
   const preset = normalizeCragGeminiPersonaPreset(policy?.preset)
   const mode = normalizePromptNormalizationMode(policy?.normalization)
-  const normalizeIdentity = policy.normalizeIdentity !== false
-  const rewriteRules = policy.rewriteRules || []
-  const rewriteOrder = policy.rewriteOrder
-  const injectionScope = policy.injectionScope
-  const rewriteBudget = createPromptRewriteBudget()
   const globalPrompt =
     typeof policy?.globalPrompt === 'string' ? stripIllegalControlChars(policy.globalPrompt).trim() : ''
 
-  let out = { ...body }
+  const out = { ...body }
   const systemOpts = {
     mode,
     preset,
     deconflictHostTags: preset === 'official_full' || omitSystemPromptMode === true,
     appliedRules,
-    rewriteRules,
-    rewriteBudget,
-    normalizeIdentity,
-    rewriteOrder,
   }
 
   let systemChanged = false
-  if (out.systemInstruction != null) {
+  if (globalPrompt) {
+    const existing = extractSystemText(out.systemInstruction)
+    const merged = prependGlobalPromptIdempotent(existing, globalPrompt, systemOpts)
+    const normalizedMerged = normalizeSystemText(merged, systemOpts)
+    if (normalizedMerged.trim()) {
+      out.systemInstruction = { parts: [{ text: normalizedMerged }] }
+    } else {
+      delete out.systemInstruction
+    }
+    systemChanged = true
+  } else if (out.systemInstruction != null) {
     const si = normalizeSystemInstructionField(out.systemInstruction, systemOpts)
     if (si.changed) {
       if (si.value === undefined) delete out.systemInstruction
@@ -1050,45 +995,22 @@ export function normalizeGeminiOutboundPrompt(
   }
   if (systemChanged) scopesTouched.add('system')
 
-  const normalizedGlobal = globalPrompt ? normalizeSystemText(globalPrompt, systemOpts) : ''
+  const hasSystemInstruction = out.systemInstruction != null
   const nextContents = normalizeContentsField(out.contents, {
-    injectionScope,
+    hasSystemInstruction,
     mode,
     appliedRules,
     scopesTouched,
     escapeSlashes,
-    rewriteRules,
-    rewriteBudget,
-    normalizeIdentity,
-    rewriteOrder,
   })
   if (nextContents.changed) out.contents = nextContents.value
 
-  const nextTools = normalizeToolsField(policy.sanitizeTools === false ? null : out.tools, {
+  const nextTools = normalizeToolsField(out.tools, {
     mode,
     appliedRules,
     scopesTouched,
-    rewriteRules,
-    rewriteBudget,
-    normalizeIdentity,
-    rewriteOrder,
   })
   if (nextTools.changed) out.tools = nextTools.value
-
-  const sideload = sideloadCallerPrompt(out, { protocol: 'gemini', mode: policy.sideloadMode, enabled: mode !== 'off' })
-  out = sideload.body
-  if (sideload.report.applied) scopesTouched.add('sideload')
-  if (globalPrompt) {
-    if (normalizedGlobal.trim()) {
-      const existing = out.systemInstruction
-      const parts = typeof existing === 'string' ? [{ text: existing }] : existing?.parts || []
-      out.systemInstruction = {
-        ...(typeof existing === 'object' ? existing : {}),
-        parts: [{ text: normalizedGlobal }, ...parts],
-      }
-      scopesTouched.add('system')
-    }
-  }
 
   if (omitSystemPromptMode) {
     delete out.system_prompt_mode
@@ -1102,10 +1024,6 @@ export function normalizeGeminiOutboundPrompt(
     report: {
       profile: 'craggemini',
       mode,
-      normalize_identity: normalizeIdentity,
-      injection_scope: injectionScope === 'leading' ? 'leading' : 'explicit',
-      rewrite_order: rewriteOrder === 'before_identity' ? 'before_identity' : 'after_identity',
-      sideload: sideload.report,
       preset,
       cli_family: cliFamily,
       changed: scopesTouched.size > 0,
@@ -1910,15 +1828,7 @@ export function sanitizeWireToolSchema(schema, { isRoot = false, depth = 0 } = {
 
 function cleanTurnUserString(
   text,
-  {
-    isFirstUserNoSystem,
-    mode,
-    hostTagMode = mode,
-    preset = 'official_full',
-    appliedRules,
-    scopesTouched,
-    escapeSlashes,
-  },
+  { isFirstUserNoSystem, mode, preset = 'official_full', appliedRules, scopesTouched, escapeSlashes },
 ) {
   if (typeof text !== 'string' || !text) return text
   let current = stripIllegalControlChars(text)
@@ -1936,7 +1846,7 @@ function cleanTurnUserString(
     scopesTouched,
     escapeSlashes,
   })
-  if (hostTagMode !== 'off' && preset === 'official_full') {
+  if (mode !== 'off' && preset === 'official_full') {
     const deconflicted = deconflictHostReservedTags(norm, appliedRules)
     if (deconflicted !== norm) {
       scopesTouched.add('contents_envelope')
@@ -3014,7 +2924,6 @@ export function canonicalizeInboundForAntigravity(
 
   const preset = normalizeCragGeminiPersonaPreset(policy?.preset)
   const mode = normalizePromptNormalizationMode(policy?.normalization)
-  const hostTagMode = normalizePromptNormalizationMode(policy?.hostTagNormalization ?? policy?.normalization)
   const globalPrompt =
     typeof policy?.globalPrompt === 'string' ? stripIllegalControlChars(policy.globalPrompt).trim() : ''
 
@@ -3422,7 +3331,6 @@ export function canonicalizeInboundForAntigravity(
           ? cleanTurnUserString(rawStr, {
               isFirstUserNoSystem,
               mode,
-              hostTagMode,
               preset,
               appliedRules,
               scopesTouched,
@@ -3727,7 +3635,6 @@ export function canonicalizeInboundForAntigravity(
           ? cleanTurnUserString(rawStr, {
               isFirstUserNoSystem,
               mode,
-              hostTagMode,
               preset,
               appliedRules,
               scopesTouched,
@@ -3946,7 +3853,6 @@ export function canonicalizeInboundForAntigravity(
     if (typeof slicedInput === 'string') {
       firstUserSample = slicedInput.slice(0, 2000)
       out.input = cleanTurnUserString(slicedInput, {
-        hostTagMode,
         isFirstUserNoSystem: !finalStaticSystemText,
         mode,
         preset,
@@ -4074,7 +3980,6 @@ export function canonicalizeInboundForAntigravity(
             const cleanedTop = cleanTurnUserString(decodedTop || '.', {
               isFirstUserNoSystem,
               mode,
-              hostTagMode,
               preset,
               appliedRules,
               scopesTouched,
@@ -4102,7 +4007,6 @@ export function canonicalizeInboundForAntigravity(
             ? cleanTurnUserString(rawStr, {
                 isFirstUserNoSystem,
                 mode,
-                hostTagMode,
                 preset,
                 appliedRules,
                 scopesTouched,
@@ -4444,7 +4348,6 @@ export function canonicalizeInboundForAntigravity(
           ? cleanTurnUserString(rawStr, {
               isFirstUserNoSystem,
               mode,
-              hostTagMode,
               preset,
               appliedRules,
               scopesTouched,

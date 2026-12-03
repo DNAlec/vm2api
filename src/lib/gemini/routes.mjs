@@ -6482,7 +6482,6 @@ export function createGeminiPublicHandler({
         inboundHeaders: req.headers,
         sessionEphemeral,
         promptPolicy,
-        promptHeaders: req.headers,
         wantStream,
         ...(activeLogCtx?.request_id ? { requestId: activeLogCtx.request_id } : {}),
         startedAt,
@@ -6537,7 +6536,6 @@ export function createGeminiPublicHandler({
             built.body.conversation_id !== meta.conversationId
               ? { ...built.body, conversation_id: meta.conversationId }
               : built.body
-          meta?.onPromptNormalized?.(built.report)
           lastOutboundBody = finalBody
           logBag.outbound_summary = built.summary
           if (built.report) {
@@ -6587,12 +6585,10 @@ export function createGeminiPublicHandler({
         onOutboundBody: (finalBody, meta = {}) => {
           lastOutboundBody = finalBody
           logBag.outbound_summary = summarizeBody(finalBody)
-          if (meta?.report || meta?.calibration || meta.promptNormalization) {
+          if (meta?.report || meta?.calibration) {
             logBag.hop_meta = {
               ...(logBag.hop_meta && typeof logBag.hop_meta === 'object' ? logBag.hop_meta : {}),
-              ...(meta.promptNormalization || meta.report
-                ? { prompt_normalization: meta.promptNormalization || meta.report }
-                : {}),
+              ...(meta.report ? { prompt_normalization: meta.report } : {}),
               ...(meta.calibration ? { acp_calibration: meta.calibration } : {}),
             }
           }

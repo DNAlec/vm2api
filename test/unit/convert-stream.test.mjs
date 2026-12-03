@@ -1578,7 +1578,8 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
   assert.equal(turn3Uds.headers['x-craggemini-session-reset'], '1')
   assert.equal(turn3Uds.body?.previous_response_id, undefined)
 
-  // Fork settings must survive V2 canonicalization without duplicate rewrites.
+  // Upstream normalization and global prompting apply once on native and IR paths.
+  // Stale fork-only settings no longer alter requests.
   forceAccountB = false
   udsScenario = 'default'
   promptRouting = {
@@ -1596,19 +1597,20 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
     const result = await send('/v1/messages', {
       model: 'gemini-4-neon',
       max_tokens: 128,
-      system: 'You are Codex. legacy-client.',
+      system: 'GLOBAL_ONCE\n\nYou are Codex. legacy-client.',
       messages: [{ role: 'user', content: 'hi' }],
     })
     assert.equal(result.status, 200)
     const outbound = direct ? udsRequests.at(-1).bodyObj : fallbackBodies.at(-1)
     const serialized = JSON.stringify(outbound)
-    assert.match(serialized, /You are Codex/)
-    assert.match(serialized, /legacy-client-new/)
-    assert.doesNotMatch(serialized, /legacy-client-new-new/)
+    assert.doesNotMatch(serialized, /You are Codex/)
+    assert.match(serialized, /You are a coding assistant/)
+    assert.match(serialized, /legacy-client/)
+    assert.doesNotMatch(serialized, /legacy-client-new/)
     assert.equal(serialized.split('GLOBAL_ONCE').length - 1, 1)
     if (direct) assert.equal(outbound.system_prompt_mode, undefined)
     assert.equal(logEntries.at(-1).hop_meta.prompt_normalization.mode, 'auto')
-    assert.equal(logEntries.at(-1).hop_meta.prompt_normalization.normalize_identity, false)
+    assert.equal(logEntries.at(-1).hop_meta.prompt_normalization.normalize_identity, undefined)
   }
 })
 

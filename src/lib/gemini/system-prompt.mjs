@@ -23,7 +23,6 @@ import {
   normalizePromptNormalizationMode,
   normalizeSystemText,
 } from './prompt-normalizer.mjs'
-import { normalizePromptRewriteRules } from './prompt-rewrite-rules.mjs'
 
 export const CRAGGEMINI_PERSONA_PRESETS = ['official_full', 'zero']
 export const CRAGGEMINI_SYSTEM_PROMPT_MAX = 32_768
@@ -38,14 +37,6 @@ export function resolveCragGeminiPromptPolicy(routing = {}) {
     preset,
     globalPrompt: rawGlobal.slice(0, CRAGGEMINI_SYSTEM_PROMPT_MAX),
     normalization,
-    normalizeIdentity: compat.craggemini_normalize_identity !== false,
-    injectionScope: compat.craggemini_prompt_injection_scope === 'leading' ? 'leading' : 'explicit',
-    rewriteOrder: compat.craggemini_prompt_rewrite_order === 'before_identity' ? 'before_identity' : 'after_identity',
-    sideloadMode: ['auto', 'always'].includes(compat.craggemini_prompt_sideload)
-      ? compat.craggemini_prompt_sideload
-      : 'off',
-    rewriteRules: normalizePromptRewriteRules(compat.craggemini_prompt_rewrite_rules),
-    sanitizeTools: compat.craggemini_sanitize_tool_descriptions !== false,
   }
 }
 

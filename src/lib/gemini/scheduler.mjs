@@ -1,5 +1,4 @@
 import { createResponsesOutputCollector } from './responses-output.mjs'
-import { normalizeCragGeminiNativePrompt } from './native-prompt.mjs'
 import {
   createGeminiInferenceEvidence,
   inferenceEvidenceBinding,
@@ -4348,7 +4347,6 @@ export function createGeminiScheduler({
       inboundProtocol = null,
       rawInboundBody = null,
       promptPolicy = null,
-      promptHeaders = null,
       wantStream = true,
       geminiBody,
       targetBodyFor = null,
@@ -5212,14 +5210,7 @@ export function createGeminiScheduler({
               canonicalized = canonicalCache.get(canonKey) || null
               if (!canonicalized) {
                 canonicalized = canonicalizeInboundForAntigravity(inboundProtocol, rawInboundBody, {
-                  // Structural V2 canonicalization precedes the configurable
-                  // fork cleanup below. Apply identity/rules/global prompt once.
-                  policy: {
-                    ...promptPolicy,
-                    normalization: 'off',
-                    hostTagNormalization: promptPolicy?.normalization || 'auto',
-                    globalPrompt: '',
-                  },
+                  policy: promptPolicy,
                   headers: inboundHeaders,
                   targetSupportsAcpAdmission: supportsAcpAdmission,
                   escapeSlashes: !supportsCleanAcpText,
@@ -5381,29 +5372,6 @@ export function createGeminiScheduler({
               }
             }
 
-            if (outboundBody && passthroughProtocol) {
-              const normalized = normalizeCragGeminiNativePrompt(outboundBody, {
-                protocol: passthroughProtocol,
-                policy: promptPolicy || {},
-                headers: promptHeaders || {},
-              })
-              outboundBody = normalized.body
-              if (canonicalized)
-                canonicalized = { ...canonicalized, report: { ...canonicalized.report, ...normalized.report } }
-              if (supportsAcpAdmission) delete outboundBody.system_prompt_mode
-              outboundBodyMeta = {
-                target,
-                wireProtocol: wireProtocol || 'raw',
-                source:
-                  passthroughProtocol === 'gemini'
-                    ? 'craggemini'
-                    : `craggemini_${passthroughProtocol.replaceAll('-', '_')}`,
-                promptNormalization: normalized.report,
-                report: canonicalized?.report || null,
-                calibration: canonicalized?.calibration || null,
-              }
-            }
-
             if (!outboundBody) {
               if (supportsGeminiWire) wireProtocol = 'gemini'
               // Google / Gemini nodes strictly enforce passthrough (never inject Anthropic prompts).
@@ -5419,10 +5387,6 @@ export function createGeminiScheduler({
                     escapeSlashes: !supportsCleanAcpText,
                     omitSystemPromptMode: supportsAcpAdmission,
                     preserveGenerationConfig: supportsGeminiWire,
-                    onPromptNormalized: (report) => {
-                      if (canonicalized && report)
-                        canonicalized = { ...canonicalized, report: { ...canonicalized.report, ...report } }
-                    },
                   })
                 : fallbackConvId && geminiBody && typeof geminiBody === 'object'
                   ? { ...geminiBody, conversation_id: fallbackConvId }
@@ -5475,42 +5439,6 @@ export function createGeminiScheduler({
                 session_purified: true,
                 switched_account: switchedAccount,
               })
-            }
-
-            if (canonicalized && outboundBody) {
-              const textOf = (value) =>
-                typeof value === 'string'
-                  ? value
-                  : Array.isArray(value)
-                    ? value
-                        .map((part) => (typeof part === 'string' ? part : part?.text || ''))
-                        .filter(Boolean)
-                        .join('\n\n')
-                    : ''
-              let systemText = ''
-              if (passthroughProtocol === 'anthropic') systemText = textOf(outboundBody.system)
-              else if (passthroughProtocol === 'openai-responses') systemText = textOf(outboundBody.instructions)
-              else if (passthroughProtocol === 'openai-chat') {
-                const leading = []
-                for (const msg of outboundBody.messages || []) {
-                  if (!['system', 'developer'].includes(msg?.role)) break
-                  leading.push(textOf(msg.content))
-                }
-                systemText = leading.filter(Boolean).join('\n\n')
-              } else
-                systemText =
-                  typeof outboundBody.systemInstruction === 'string'
-                    ? outboundBody.systemInstruction
-                    : (outboundBody.systemInstruction?.parts || [])
-                        .map((part) => part?.text || '')
-                        .filter(Boolean)
-                        .join('\n')
-              const systemSha = systemText ? crypto.createHash('sha256').update(systemText, 'utf8').digest('hex') : null
-              canonicalized = {
-                ...canonicalized,
-                report: { ...canonicalized.report, system_sha256: systemSha },
-                calibration: { ...canonicalized.calibration, system_sha256: systemSha },
-              }
             }
 
             const sendProviderResult =
