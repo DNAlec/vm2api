@@ -47,11 +47,15 @@ Linux amd64 的 vm2api 一键安装和升级默认准备 Gemini（Antigravity CL
 
 维护服务在更新、回滚及中断事务恢复时，会先停服，再用维护 bundle 中的恢复入口清理残留网络，之后才替换脚本；CLI 安装器在覆盖前使用当前已安装版本执行相同清理。这样旧版脚本无需识别高编号网络。服务锁或网络锁被占用、UID 或命名空间身份不匹配、清理命令失败时会中止替换并保留租约记录，维护事务可在排除问题后重试。CLI 升级仍会停止服务，不提供无中断切换。
 
-CLI 安装器在维护锁内、停服前备份运行文件及服务配置。网络清理成功后，若文件替换、载荷切换或服务重启失败，会恢复旧版本，并只启动此前正在运行的服务；恢复失败时保留备份与暂存目录，按错误输出的位置检查后再启动。服务重启成功后提交替换，后续控制 socket 载荷初始化失败需按提示重试。
+CLI 安装器根据 systemd 实际服务状态和启动命令识别既有安装，在维护锁内、停服前备份运行文件及服务配置；使用发行版 unit、没有 `/etc` 下同名文件的服务也执行相同保护。已加载服务的 unit 文件若已被删除，须先恢复文件，安装器会在停服和覆盖前中止。网络清理成功后，若文件替换、载荷切换或服务重启失败，会恢复旧版本，并只启动此前正在运行的服务；恢复失败时保留备份与暂存目录，按错误输出的位置检查后再启动。服务重启成功后提交替换，后续控制 socket 载荷初始化失败需按提示重试。
+
+停服成功后立即启用恢复保护。如果首次网络清理失败，安装器使用未替换的旧 helper 和原有效启动参数再严格重试一次；重试成功后，只重新启动原先正在运行的服务，并报告本次更新失败。若重试仍因活跃持有者、资源归属冲突或清理错误而失败，则保持停止并保留备份、暂存目录和剩余租约。管理员需要先排除原因，再重新执行 `prepare-gemini`；不能通过直接启动来绕过严格网络恢复检查。停服本身失败时不覆盖文件，也不启动恢复。
 
 隔离网络烟测覆盖槽位 `0、8、63、64、255` 并存和独立清理。透明代理烟测可通过第二个参数指定槽位，例如 `sudo bash test/deploy/gemini-host-egress-relay-smoke.sh /absolute/path/kin-egress 255`；该脚本在一次性网络命名空间内验证转发、宿主端口隔离和规则清理。
 
 `sudo bash test/deploy/gemini-network-recovery-smoke.sh` 在一次性文件系统和网络命名空间内验证真实离线恢复入口：清理槽位 8/255 的残留网络、拒绝活跃服务锁、保留其他状态目录的网络。
+
+`python3 test/deploy/gemini-installer-recovery-systemd-smoke.py` 使用 Docker 构建一次性 Debian systemd 容器，验证首个／部分运行文件复制、unit 写入、候选服务重启失败后的恢复，并用真实锁冲突验证清理重试成功、用命名空间身份不匹配验证持续拒绝后保留恢复资料。覆盖本地和发行版 unit，以及原服务的运行／停止、启用／禁用状态；逐文件校验内容、权限与所有者，并清理真实的旧版和候选网络。下载、依赖安装及长驻服务进程使用测试夹具，systemd、root 所有权检查、文件操作和网络恢复入口均为真实实现。构建需要联网和 Docker 权限；测试容器以 privileged 运行，使用独立 cgroup／网络、只读源码挂载，不连接宿主 systemd。
 
 ## 使用专用密钥调度
 
@@ -59,7 +63,7 @@ CLI 安装器在维护锁内、停服前备份运行文件及服务配置。网�
 
 管理员创建的 Gemini 专用密钥可以通过 `GET /v1/models` 与 `GET /v1beta/models` 查询模型，并使用已授权且已拉取该模型的 Google OAuth 环境。协议入口包括 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages、Google `generateContent` / `streamGenerateContent`，以及兼容旧客户端的 `/v1/gemini/sessions/:id`。其中 Google Gemini 在策略与公开目录中统一抽象为基础模型 ID（不公开 `-(minimal|low|medium|high|xhigh)` 分档后缀；第三方 Antigravity 发现模型如 `ag-*` 仍保留原名独立分组），`/v1/models` 同步附带 Anthropic 对齐的 `capabilities.thinking` / `capabilities.effort` / `supported_efforts` 与上限字段，缺省思考等级为 `low`（若模型无 `low` 档则取其支持的最低档；图像等非思考模型为关闭）。调用方直接传基础模型 ID 与 `thinkingLevel` / `reasoning_effort` / `output_config.effort`（旧分档 ID 仍做兼容解析）。
 
-公开网关的原生适配支持多轮对话历史、`systemInstruction`（系统指令）、函数工具声明与工具结果（`tools` / `toolConfig`）、常用生成参数（`generationConfig`）以及内联多模态输入（请求体上限 64 MiB，SHM 请求缓冲默认 `16 MiB`）；超出 `NATIVE_CAPABILITIES` 范围的字段仍会明确拒绝，不静默丢弃。Anthropic `/v1/messages` 与 `/v1/messages/count_tokens` 同步支持带任意 `<provider>/` 前缀的 Gemini 模型（如 `gemini-vm/gemini-4-neon`，亦兼容旧分档别名 `gemini-vm/gemini-4-hydrogen-high`），放行 `master` 密钥及绑定含 Gemini 成员分组池的受管密钥。CRAGGemini 原生 worker 内部使用 SSE：面向 JSON 请求的公开协议收齐完整回合后再组装对应 JSON，流式端点在预提交缓冲确认可见输出后再提交下游响应头与 SSE 帧（提交后发送保活心跳）。Google API 错误和 OpenAI/Anthropic 错误按各自协议形状映射。
+公开网关的原生适配支持多轮对话历史、`systemInstruction`（系统指令）、函数工具声明与工具结果（`tools` / `toolConfig`）、既有图像和思考控制（`generationConfig`）以及内联多模态输入（请求体上限 64 MiB，SHM 请求缓冲默认 `16 MiB`）；超出 `NATIVE_CAPABILITIES` 范围的字段仍会明确拒绝，不静默丢弃。Anthropic `/v1/messages` 与 `/v1/messages/count_tokens` 同步支持带任意 `<provider>/` 前缀的 Gemini 模型（如 `gemini-vm/gemini-4-neon`，亦兼容旧分档别名 `gemini-vm/gemini-4-hydrogen-high`），放行 `master` 密钥及绑定含 Gemini 成员分组池的受管密钥。CRAGGemini 原生 worker 内部使用 SSE：面向 JSON 请求的公开协议收齐完整回合后再组装对应 JSON，流式端点在预提交缓冲确认可见输出后再提交下游响应头与 SSE 帧（提交后发送保活心跳）。Google API 错误和 OpenAI/Anthropic 错误按各自协议形状映射。
 
 OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进入复用的 `PoolScheduler` 账号平衡、in-flight 并发预留和 unit-circuit 状态。每个环境支持配置 `max_concurrency`（`1–64`，默认跟随 `routing.gemini.pool.max_concurrency_per_account`，缺省为 `20`），默认单回合超时 `timeout_ms=300000`、流式空闲超时 `idle_timeout_ms=180000`；另支持可热重载的 `agy -p /usage --output-format json` 定期额度探测（`routing.gemini.pool.usage_probe_interval_secs` 默认 `60`，`0` 为关闭、非 0 范围 `15–3600` 秒；`usage_probe_concurrency` 默认 `2`，`1–8`；`usage_probe_timeout_ms` 默认 `20000`，`5000–60000`；`usage_probe_account_ids` 默认 `[]` 自动轮询全部已授权 OAuth 环境，非空则仅轮询指定账号）。达到本环境并发上限时在其他符合模型和代理条件的环境中选择。尚未向客户端产出输出前遇到配额限流、空/异常终态输出或上游 `502`/`503`/`504` 等可重试故障时，调度器按 `max_account_switches`（默认 `3` 次）自动切换其他可用环境；遇到 `409` 会话冲突时按规则派生恢复会话并附带 `X-Craggemini-Session-Reset: 1` 重试（并发派生的无头会话隔离到独立随机会话，避免误取消兄弟请求）；一旦回合已产出输出，后续中断或失败不再自动重放到另一账号，客户端应按错误码决定是否重试。每个环境使用自身已绑定 SOCKS5 与独立网络命名空间；模型白名单及 Gemini API key 限额照常执行。
 

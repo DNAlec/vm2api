@@ -1356,9 +1356,30 @@ PY
 
 stop_gemini_before_runtime_replace() {
   local host_dir="$1" unit="$2" existing_exec_start="$3"
-  if [ ! -f "$unit" ]; then
+  local load_state active_state fragment
+  load_state="$(systemctl show --property=LoadState --value vm2api-gemini.service)" &&
+    active_state="$(systemctl show --property=ActiveState --value vm2api-gemini.service)" &&
+    [ -n "$load_state" ] && [ -n "$active_state" ] || {
+      err "无法确认现有 Gemini 服务状态；已保留原宿主脚本"
+      return 1
+    }
+  if [ ! -e "$unit" ] && [ ! -L "$unit" ] && [ -z "$existing_exec_start" ] &&
+    [ "$load_state" = not-found ] && [ "$active_state" = inactive ]; then
     [ -z "${4:-}" ] || "$4" || return 1
     return 0
+  fi
+  # A vendor unit or a unit already loaded by systemd can exist without our
+  # /etc unit. Use the effective command, including drop-ins, before stopping it.
+  existing_exec_start="$(systemctl show --property=ExecStart --value vm2api-gemini.service)" || {
+    err "无法读取现有 Gemini 服务启动命令；已保留原宿主脚本"
+    return 1
+  }
+  if [ ! -f "$unit" ]; then
+    fragment="$(systemctl show --property=FragmentPath --value vm2api-gemini.service)" || return 1
+    if [ -z "$fragment" ] || [ ! -f "$fragment" ]; then
+      err "现有 Gemini 服务的 unit 文件已缺失，无法保证失败后恢复；请先恢复 unit 文件"
+      return 1
+    fi
   fi
   local state_pattern='(^|[[:space:]])--state(=|[[:space:]]+)(/[A-Za-z0-9._/-]+)([[:space:]]|$)'
   local uid_pattern='(^|[[:space:]])--uid-base(=|[[:space:]]+)([0-9]{4,5})([[:space:]]|$)'
@@ -1389,7 +1410,13 @@ PY
   # Snapshot under the same admission lock, before stopping the old service.
   [ -z "${4:-}" ] || "$4" || return 1
   systemctl stop vm2api-gemini.service || { err "无法停止 Gemini，已保留原宿主脚本"; return 1; }
-  recover_gemini_runtime_networks "$host_dir" "$existing_exec_start"
+  # Only a successful stop may arm rollback. Retain the effective old command
+  # so a failed initial cleanup can be retried before restoring service.
+  [ -z "${5:-}" ] || "$5" "$existing_exec_start" || return 1
+  if ! recover_gemini_runtime_networks "$host_dir" "$existing_exec_start"; then
+    err "Gemini 首次网络清理失败，原运行文件未替换；恢复阶段将重试严格清理，成功后才恢复原服务状态"
+    return 1
+  fi
 }
 
 recover_gemini_runtime_networks() {
@@ -1570,7 +1597,8 @@ prepare_gemini_host() (
     want_default=1
   fi
 
-  local runtime_backup="" rollback_pending=0 was_active=0 was_enabled=0 enable_attempted=0
+  local runtime_backup="" rollback_pending=0 was_active=0 was_enabled="" enable_attempted=0
+  local initial_cleanup_pending=0 cleanup_exec_start=""
   local swapped_old="" agy_replaced=0 payload_exchange_uncertain=0 restart_attempted=0
   finish_gemini_prepare() {
     local result=$? restored=1 restore_file payload_backup_kind=原载荷
@@ -1579,7 +1607,13 @@ prepare_gemini_host() (
       # Never overwrite code underneath a service whose stop was unsuccessful.
       if [ "$payload_exchange_uncertain" = 1 ]; then
         restored=0
-      elif [ -f "$unit" ] && ! systemctl stop vm2api-gemini.service; then
+      elif [ "$initial_cleanup_pending" = 1 ] && ! recover_gemini_runtime_networks "$host_dir" "$cleanup_exec_start"; then
+        err "Gemini 严格网络清理重试仍失败；服务保持停止，请排除活跃持有者、归属冲突或清理错误后重新执行 prepare-gemini"
+        restored=0
+      # The original service is already stopped. Before candidate startup a
+      # partial unit write can make systemd unload it, so another stop can fail
+      # with "Unit not loaded" even though restoring the files is safe.
+      elif [ "$restart_attempted" = 1 ] && ! systemctl stop vm2api-gemini.service; then
         restored=0
       elif [ "$restart_attempted" = 1 ] && ! recover_gemini_started_runtime "$host_dir" "$runtime_backup/runtime"; then
         restored=0
@@ -1597,8 +1631,11 @@ prepare_gemini_host() (
         done
         restore_gemini_prepare_file "$runtime_backup/unit" "$unit" || restored=0
         systemctl daemon-reload || restored=0
-        if [ "$enable_attempted" = 1 ] && [ "$was_enabled" = 1 ]; then
-          systemctl enable vm2api-gemini.service || restored=0
+        if [ "$enable_attempted" = 1 ]; then
+          case "$was_enabled" in
+            enabled) systemctl enable vm2api-gemini.service || restored=0 ;;
+            enabled-runtime) systemctl enable --runtime vm2api-gemini.service || restored=0 ;;
+          esac
         fi
         if [ "$restored" = 1 ] && [ "$was_active" = 1 ]; then
           systemctl start vm2api-gemini.service || restored=0
@@ -1615,6 +1652,11 @@ prepare_gemini_host() (
     rm -rf -- "$staging"
     exit "$result"
   }
+  arm_gemini_prepare_rollback() {
+    cleanup_exec_start="$1"
+    initial_cleanup_pending=1
+    rollback_pending=1
+  }
   snapshot_gemini_prepare() {
     local saved_file
     runtime_backup="$(mktemp -d "${host_dir}/.prepare-backup.XXXXXX")" || return 1
@@ -1630,7 +1672,9 @@ prepare_gemini_host() (
       cp -p -- "$unit" "$runtime_backup/unit" || return 1
     fi
     systemctl is-active --quiet vm2api-gemini.service && was_active=1
-    systemctl is-enabled --quiet vm2api-gemini.service && was_enabled=1
+    # Preserve runtime-only enablement; a boolean would promote it to a
+    # persistent boot dependency during rollback.
+    was_enabled="$(systemctl is-enabled vm2api-gemini.service)" || true
     return 0
   }
   staging="$(mktemp -d)" || { err "无法创建 Gemini 临时目录"; return 1; }
@@ -1789,7 +1833,8 @@ PY
 
   getent group vm2api >/dev/null || groupadd --system vm2api || return 1
   install -d -m 755 "${INSTALL_DIR}/share/gemini" || return 1
-  stop_gemini_before_runtime_replace "$host_dir" "$unit" "$existing_exec_start" snapshot_gemini_prepare || return 1
+  stop_gemini_before_runtime_replace "$host_dir" "$unit" "$existing_exec_start" snapshot_gemini_prepare arm_gemini_prepare_rollback || return 1
+  initial_cleanup_pending=0
   rollback_pending=1
   for file in "${files[@]:1}"; do
     install -D -m 644 "${staging}/${file}" "${host_dir}/${file}" || return 1

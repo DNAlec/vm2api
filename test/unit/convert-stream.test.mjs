@@ -1422,8 +1422,8 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
     assert.deepEqual(history, { _client_toolSummary_2: 'history' })
   }
 
-  // Native generation controls survive both UDS and host transport fallback;
-  // the fallback retains wire capabilities, unlike a legacy SHM-only worker.
+  // Gemini wire preserves the existing thinking controls across UDS and host
+  // fallback, but wire support alone must not enable sampling passthrough.
   udsScenario = 'default'
   useDirect = true
   const gen = { maxOutputTokens: 1234, temperature: 0.25, topP: 0.8, topK: 20, stopSequences: ['STOP_SYNTH'] }
@@ -1437,7 +1437,7 @@ test('Step 4 E2E Parity Checklist P-01..P-10 over real Mock UDS kernel.sock (pas
       })
       assert.equal(response.status, 200)
       const sent = hostFallback ? fallbackBodies.at(-1) : udsRequests.at(-1).bodyObj
-      assert.deepEqual(sent.generationConfig, { ...gen, thinkingConfig: { thinkingLevel: 'low' } })
+      assert.deepEqual(sent.generationConfig, { thinkingConfig: { thinkingLevel: 'low' } })
     }
   }
   forceNativeHostFallback = false

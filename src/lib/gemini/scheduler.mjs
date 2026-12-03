@@ -1282,6 +1282,7 @@ async function consumePassthroughStreamResponse(
   const responsesSuppressedOutputIndices = new Set()
   const responsesToolsByIdx = new Map()
   const responsesToolsById = new Map()
+  const responsesToolsByCallId = new Map()
   const responsesArgumentBuffers = new Map()
   // Visible text actually forwarded per output/content index, used to complete done frames that arrive empty.
   const responsesSentText = new Map()
@@ -1488,11 +1489,34 @@ async function consumePassthroughStreamResponse(
   }
 
   const responsesToolFor = (item, outputIndex) => {
-    const known = responsesToolsById.get(item?.id || item?.item_id) || responsesToolsByIdx.get(outputIndex)
+    const id = item?.id ?? item?.item_id
+    const identified = responsesToolsById.get(id)
+    const called = responsesToolsByCallId.get(item?.call_id)
+    const indexed = responsesToolsByIdx.get(outputIndex)
+    // Stream indices are stable within the stream. Terminal output is grouped
+    // independently by CRAGGemini and calls this helper without an index.
+    for (const expected of [identified, called, indexed]) {
+      if (!expected) continue
+      const conflictingId = id !== undefined && expected.id !== undefined && id !== expected.id
+      const conflictingField = ['type', 'call_id', 'name'].some(
+        (key) => item?.[key] !== undefined && expected[key] !== undefined && item[key] !== expected[key],
+      )
+      const conflictingNamespace =
+        item?.namespace !== undefined &&
+        responsesToolIdentity('', item.namespace) !== responsesToolIdentity('', expected.namespace)
+      if (conflictingId || conflictingField || conflictingNamespace) {
+        throw toolFailure('gemini_inference_invalid_output', 'Inconsistent Responses tool identity.')
+      }
+    }
+    const known = identified || called || indexed
     if (!known) return item
     const merged = { ...item }
     let changed = false
-    for (const key of ['type', 'id', 'call_id', 'name', 'namespace']) {
+    const fields = ['type', 'id', 'call_id']
+    // Builtin call types have no function name/namespace on the wire. Their
+    // synthetic contract names are only used for validation and bookkeeping.
+    if (known.type === 'function_call' || known.type === 'custom_tool_call') fields.push('name', 'namespace')
+    for (const key of fields) {
       if (merged[key] === undefined && known[key] !== undefined) {
         merged[key] = known[key]
         changed = true
@@ -1950,6 +1974,7 @@ async function consumePassthroughStreamResponse(
           }
           if (Number.isInteger(fallbackIdx)) responsesToolsByIdx.set(fallbackIdx, identity)
           if (item.id) responsesToolsById.set(item.id, identity)
+          if (item.call_id) responsesToolsByCallId.set(item.call_id, identity)
         }
         let nextItem = item
         let parsedArgs = {}
@@ -2234,8 +2259,11 @@ async function consumePassthroughStreamResponse(
             const nextOut = []
             for (let i = 0; i < resp.output.length; i += 1) {
               const rawIt = resp.output[i]
-              flushResponsesArguments(rawIt, i)
-              const res = sanitizeResponsesItem(rawIt, i)
+              // Final output positions need not equal streamed output_index:
+              // text is grouped before tools, and hidden reasoning can appear
+              // only here. Match stable item/call IDs without reusing indices.
+              flushResponsesArguments(rawIt, null)
+              const res = sanitizeResponsesItem(rawIt)
               if (res.kind === 'suppressed') {
                 respChanged = true
                 continue
@@ -2942,10 +2970,14 @@ async function consumePassthroughStreamResponse(
     throw err
   }
 
-  for (const buffered of responsesArgumentBuffers.values()) flushResponsesArguments(buffered.tool, buffered.outputIndex)
-
-  if (wantStream) {
-    flushCommit()
+  try {
+    for (const buffered of responsesArgumentBuffers.values())
+      flushResponsesArguments(buffered.tool, buffered.outputIndex)
+    if (wantStream) flushCommit()
+  } catch (err) {
+    err.timing = timing.snapshot()
+    err.usage = usage
+    throw err
   }
 
   const synthesizeTerminal = wantStream && !protocolEnded
@@ -3516,8 +3548,13 @@ async function consumeStreamResponse(
     result.toolCalls.length === 0 &&
     result.stopReason === 'stop'
   ) {
+    const requiredWireName = restoreContext?.allowedToolNames?.values().next().value
+    const requiredTool = restoreContext?.toolMap?.get(requiredWireName)
+    const requiredName = requiredTool
+      ? `${requiredTool.namespace ? `${requiredTool.namespace}.` : ''}${requiredTool.origName || requiredTool.name}`
+      : requiredChoice.slice(5)
     const message = requiredChoice.startsWith('name:')
-      ? `Upstream completed without calling required function "${requiredChoice.slice(5)}".`
+      ? `Upstream completed without calling required function "${requiredName}".`
       : FAILURES.gemini_tool_call_required[1]
     const err = fail(502, 'gemini_tool_call_required', message)
     err.localError = true
@@ -5424,7 +5461,6 @@ export function createGeminiScheduler({
               const preparedGemini = prepareDirectNativeTurnBody(resolved.upstreamModel, candidateBody, {
                 preserveThought: !sessionPurified,
                 stripThoughtSignatures: sessionPurified,
-                preserveGenerationConfig: supportsGeminiWire,
               })
               if (preparedGemini) {
                 if (supportsAcpAdmission) delete preparedGemini.system_prompt_mode
@@ -5459,7 +5495,6 @@ export function createGeminiScheduler({
                     switchedAccount,
                     escapeSlashes: !supportsCleanAcpText,
                     omitSystemPromptMode: supportsAcpAdmission,
-                    preserveGenerationConfig: supportsGeminiWire,
                   })
                 : fallbackConvId && geminiBody && typeof geminiBody === 'object'
                   ? { ...geminiBody, conversation_id: fallbackConvId }
@@ -5879,12 +5914,20 @@ export function createGeminiScheduler({
             const nativeFinishFrames = nativeTerminalFrames.get(collected)
             if (nativeFinishFrames) {
               nativeTerminalFrames.delete(collected)
-              signal?.throwIfAborted()
-              onBeforeNativeFinish?.({
-                local_tool_drain: isLocalToolDrain,
-                tool_continuation_parent_request_id: effectiveParentRequestId,
-              })
-              for (const frame of nativeFinishFrames) onRawSseFrame?.(frame)
+              try {
+                signal?.throwIfAborted()
+                onBeforeNativeFinish?.({
+                  local_tool_drain: isLocalToolDrain,
+                  tool_continuation_parent_request_id: effectiveParentRequestId,
+                })
+                for (const frame of nativeFinishFrames) onRawSseFrame?.(frame)
+              } catch (err) {
+                // The reader already returned this attempt's evidence. A
+                // downstream cancellation must not lose it or reuse a prior hop.
+                err.timing = collected.timing
+                err.usage = collected.usage
+                throw err
+              }
             }
 
             // Commit and release lease in Rust `kin-scheduler`.
@@ -6035,7 +6078,8 @@ export function createGeminiScheduler({
             }
 
             if (error?.timing) lastTiming = error.timing
-            if (error?.usage) lastUsage = error.usage
+            // Explicitly absent usage belongs to this attempt, not an earlier hop.
+            if (error?.usage !== undefined) lastUsage = error.usage
             const failedAt = now()
             const attemptLatencyMs = Math.max(0, failedAt - attemptStartedAt)
             const failure = known(error) || error

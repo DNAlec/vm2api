@@ -14,7 +14,6 @@
  */
 import { geminiResponsesReasoningId } from './responses-replay.mjs'
 import crypto from 'node:crypto'
-import { nativeGeminiGenerationControls } from '../gemini/generation-config.mjs'
 import {
   DEFAULT_MAX_ACP_PROMPT_TEXT_BYTES,
   DEFAULT_MAX_ACP_SYSTEM_PROMPT_APPEND_BYTES,
@@ -1733,7 +1732,7 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
   }
 
   const gc = isPlainObject(body.generationConfig) ? body.generationConfig : null
-  const generationConfig = nativeGeminiGenerationControls(body.generationConfig)
+  const generationConfig = {}
   const extraGenConfig = {}
   let thinking = null
   let hideThinking = false
@@ -1766,6 +1765,21 @@ function parseGeminiNativeInbound(rawBody, { routeModel, routeStream, headers = 
         )
       }
       generationConfig.candidateCount = gc.candidateCount
+    }
+    if (Number.isInteger(gc.maxOutputTokens) && gc.maxOutputTokens > 0) {
+      generationConfig.maxOutputTokens = gc.maxOutputTokens
+    }
+    if (typeof gc.temperature === 'number' && Number.isFinite(gc.temperature)) {
+      generationConfig.temperature = gc.temperature
+    }
+    if (typeof gc.topP === 'number' && Number.isFinite(gc.topP)) {
+      generationConfig.topP = gc.topP
+    }
+    if (Number.isInteger(gc.topK) && gc.topK > 0) {
+      generationConfig.topK = gc.topK
+    }
+    if (Array.isArray(gc.stopSequences) && gc.stopSequences.length) {
+      generationConfig.stopSequences = gc.stopSequences.map(String)
     }
     if (isPlainObject(gc.thinkingConfig)) {
       const tc = gc.thinkingConfig
@@ -4316,20 +4330,25 @@ function ensureGeminiContentsValid(contents, { antigravity = false } = {}) {
   return out
 }
 
+// Fallback tools use the existing OpenAPI lowering for composed root schemas.
+// Preserve original field reservations too, so stripped false schemas cannot
+// change the alias shared by declarations, history and response restoration.
+function antigravityBridgeSchema(schema) {
+  if (!isPlainObject(schema)) return schema
+  const lowered = sanitizeGeminiSchema(schema, { plain: true })
+  return {
+    ...lowered,
+    properties: { ...lowered.properties, ...(isPlainObject(schema.properties) ? schema.properties : {}) },
+  }
+}
+
 /**
  * Build a canonical Google Gemini `generateContent` request body from IR.
  * `target`: `'gemini'` (Google Gemini API) or `'antigravity'` (Antigravity / Code Assist).
  */
 export function buildGeminiRequest(
   ir,
-  {
-    target = 'gemini',
-    model = ir.model,
-    defaultEffort,
-    includeThinkingConfig = false,
-    escapeSlashes = true,
-    preserveGenerationConfig = false,
-  } = {},
+  { target = 'gemini', model = ir.model, defaultEffort, includeThinkingConfig = false, escapeSlashes = true } = {},
 ) {
   const ag = target === 'antigravity'
   const sanitizeAgText = (value) => (escapeSlashes ? sanitizeNativeTuiText(value) : stripIllegalControlChars(value))
@@ -4388,7 +4407,7 @@ export function buildGeminiRequest(
             : ir.restoreContext?.toolMap?.get(safeName)?.schema ||
               schemaByToolName.get(safeName) ||
               schemaByToolName.get(p.name)
-          callArgs = forwardAgyBridgeToolArgs(callArgs, toolSchema)
+          callArgs = forwardAgyBridgeToolArgs(callArgs, antigravityBridgeSchema(toolSchema))
         }
         const fnCall = { name: safeName, args: callArgs }
         if (p.id && !(ag && p._autoId)) fnCall.id = ag ? p.id.replace(/[^a-zA-Z0-9_-]/g, '_') : p.id
@@ -4536,7 +4555,7 @@ export function buildGeminiRequest(
           const decl = { name: wireName }
           if (tool.description) decl.description = stripIllegalControlChars(tool.description)
           decl.parameters = avoidAgyBridgeParamCollisions(sanitizeGeminiSchema(tool.schema, { plain: true }), {
-            clientSchema: tool.schema,
+            clientSchema: antigravityBridgeSchema(tool.schema),
           })
           return decl
         })
@@ -4569,10 +4588,10 @@ export function buildGeminiRequest(
       }
     }
 
-    // Legacy SHM only supports image/thinking controls. Native Gemini wire also
-    // accepts explicit sampling and length controls; keep local response guards.
+    // Minimal CRAGGemini generationConfig: strip all sampling/token/thinking/schema fields
+    // ignored by CRAGGemini SHM, retaining ONLY image-generation controls when requested.
     const rawGen = { ...ir.extraGenConfig, ...ir.generationConfig }
-    const agGen = preserveGenerationConfig ? nativeGeminiGenerationControls(rawGen) : {}
+    const agGen = {}
     if (Array.isArray(rawGen.responseModalities)) {
       const mods = rawGen.responseModalities
         .map((m) => String(m || '').toUpperCase())
@@ -5457,7 +5476,7 @@ export function createGeminiRestoreTransform(
         if (ctx.disableParallelTools && emittedToolCalls >= 1) return
         emittedToolCalls += 1
         let args = event.args || {}
-        if (ag) args = restoreAgyBridgeToolArgs(args, entry?.schema)
+        if (ag) args = restoreAgyBridgeToolArgs(args, antigravityBridgeSchema(entry?.schema))
         if (claudeModel && entry?.schema) {
           args = unquoteClaudeEnumArgs(args, entry.schema)
         }

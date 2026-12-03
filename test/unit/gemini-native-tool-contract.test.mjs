@@ -262,6 +262,7 @@ function fixture({
   envIds = ['env-validation'],
   poolScheduler,
   attemptsRepo,
+  apiKeyStore,
   getRoutingConfig,
   native = false,
   providerResultCapability = true,
@@ -292,6 +293,7 @@ function fixture({
   }
   const scheduler = createGeminiScheduler({
     schedulerRuntime: runtime,
+    apiKeyStore,
     directClient: native
       ? {
           resolveTarget: async () => ({
@@ -1746,6 +1748,544 @@ test('unknown upstream reasons stay diagnostic; a committed error stays an SSE e
 })
 
 const responsesEvent = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
+const builtinResponsesCalls = [
+  ['apply_patch', { operation: { type: 'create_file', path: 'test.txt', diff: '+hello' } }],
+  ['local_shell', { action: { type: 'exec', command: ['echo', 'hello'], env: {} } }],
+  ['shell', { action: { commands: ['echo hello'] } }],
+  ['computer', { action: { type: 'click', x: 1, y: 2 }, pending_safety_checks: [] }],
+  ['tool_search', { arguments: { query: 'find tool' } }],
+]
+for (const stream of [false, true]) {
+  for (const completion of ['item-done', 'terminal']) {
+    for (const [kind, fields] of builtinResponsesCalls) {
+      test(`Responses preserves builtin ${kind} output shape (${completion}, stream=${stream})`, async () => {
+        const item = { type: `${kind}_call`, id: `item_${kind}`, call_id: `call_${kind}`, ...fields }
+        const f = fixture({
+          native: true,
+          frames: [
+            responsesEvent('response.output_item.added', { output_index: 0, item }),
+            ...(completion === 'item-done'
+              ? [responsesEvent('response.output_item.done', { output_index: 0, item })]
+              : []),
+            responsesEvent('response.completed', {
+              response: { id: 'resp_builtin', status: 'completed', output: [item] },
+            }),
+          ],
+        })
+        const response = await f.call({ model, input: 'use the tool', stream, tools: [{ type: kind }] })
+        assert.equal(response.status, 200, response.text)
+        assert.doesNotMatch(response.text, /event: error/)
+        if (stream) {
+          const events = response.text
+            .split('\n')
+            .filter((line) => line.startsWith('data: '))
+            .map((line) => JSON.parse(line.slice(6)))
+          assert.deepEqual(events.find((event) => event.type === 'response.output_item.added').item, item)
+          if (completion === 'item-done') {
+            assert.deepEqual(events.find((event) => event.type === 'response.output_item.done').item, item)
+          }
+          assert.deepEqual(events.find((event) => event.type === 'response.completed').response.output, [item])
+        } else {
+          assert.deepEqual(JSON.parse(response.text).output, [item])
+        }
+        assert.equal(f.logs[0].final_state, 'verified')
+      })
+    }
+    for (const kind of ['function', 'custom']) {
+      test(`Responses restores omitted ${kind} type name and namespace (${completion}, stream=${stream})`, async () => {
+        const item = {
+          type: kind === 'function' ? 'function_call' : 'custom_tool_call',
+          id: `item_${kind}`,
+          call_id: `call_${kind}`,
+          name: 'run',
+          namespace: 'safe',
+          ...(kind === 'function' ? { arguments: '{}' } : { input: 'hello' }),
+        }
+        const { type, name, namespace, ...partial } = item
+        const f = fixture({
+          native: true,
+          frames: [
+            responsesEvent('response.output_item.added', { output_index: 0, item }),
+            ...(completion === 'item-done'
+              ? [responsesEvent('response.output_item.done', { output_index: 0, item: partial })]
+              : []),
+            responsesEvent('response.completed', {
+              response: { id: 'resp_partial', status: 'completed', output: [partial] },
+            }),
+          ],
+        })
+        const response = await f.call({
+          model,
+          input: 'use the tool',
+          stream,
+          tools: [
+            {
+              type: 'namespace',
+              name: 'safe',
+              tools: [
+                {
+                  type: kind,
+                  name: 'run',
+                  ...(kind === 'function' ? { parameters: { type: 'object' } } : {}),
+                },
+              ],
+            },
+          ],
+        })
+        assert.equal(response.status, 200, response.text)
+        assert.doesNotMatch(response.text, /event: error/)
+        if (stream) {
+          const events = response.text
+            .split('\n')
+            .filter((line) => line.startsWith('data: '))
+            .map((line) => JSON.parse(line.slice(6)))
+          if (completion === 'item-done') {
+            assert.deepEqual(events.find((event) => event.type === 'response.output_item.done').item, item)
+          }
+          assert.deepEqual(events.find((event) => event.type === 'response.completed').response.output, [item])
+        } else {
+          assert.deepEqual(JSON.parse(response.text).output, [item])
+        }
+        assert.equal(f.logs[0].final_state, 'verified')
+      })
+    }
+  }
+}
+
+for (const stream of [false, true]) {
+  for (const shape of ['tool-before-text', 'hidden-encrypted-reasoning']) {
+    for (const terminalIdentity of ['id', 'call_id']) {
+      test(`Responses accepts CRAG terminal output reordering (${shape}, ${terminalIdentity}, stream=${stream})`, async () => {
+        const tool = {
+          type: 'function_call',
+          id: 'fc_ordered',
+          call_id: 'call_ordered',
+          name: 'run',
+          namespace: 'safe',
+          arguments: '',
+        }
+        const args = '{"_client_toolSummary":"business"}'
+        const terminalTool = { ...tool, arguments: args }
+        delete terminalTool.namespace
+        if (terminalIdentity === 'call_id') delete terminalTool.id
+        const message = {
+          type: 'message',
+          id: 'msg_after_tool',
+          role: 'assistant',
+          status: 'completed',
+          content: [{ type: 'output_text', text: 'after tool', annotations: [] }],
+        }
+        const reasoning = {
+          type: 'reasoning',
+          id: 'rs_hidden',
+          summary: [],
+          encrypted_content: 'opaque-encrypted-reasoning',
+        }
+        // CRAGGemini 0.6.9 emits stream indices in arrival order, but its JSON
+        // renderer groups reasoning, search, message, then function calls.
+        const f = fixture({
+          native: true,
+          frames: [
+            responsesEvent('response.output_item.added', { output_index: 0, item: tool }),
+            responsesEvent('response.function_call_arguments.delta', {
+              output_index: 0,
+              item_id: tool.id,
+              delta: args.slice(0, 12),
+            }),
+            responsesEvent('response.function_call_arguments.delta', {
+              output_index: 0,
+              item_id: tool.id,
+              delta: args.slice(12),
+            }),
+            ...(terminalIdentity === 'id'
+              ? [
+                  responsesEvent('response.function_call_arguments.done', {
+                    output_index: 0,
+                    item_id: tool.id,
+                    arguments: args,
+                  }),
+                  responsesEvent('response.output_item.done', { output_index: 0, item: { ...tool, arguments: args } }),
+                ]
+              : []),
+            ...(shape === 'tool-before-text'
+              ? [
+                  responsesEvent('response.output_item.added', { output_index: 1, item: { ...message, content: [] } }),
+                  responsesEvent('response.output_text.delta', {
+                    output_index: 1,
+                    item_id: message.id,
+                    content_index: 0,
+                    delta: 'after tool',
+                  }),
+                  responsesEvent('response.output_item.done', { output_index: 1, item: message }),
+                ]
+              : []),
+            responsesEvent('response.completed', {
+              response: {
+                id: 'resp_reordered',
+                status: 'completed',
+                output: [shape === 'tool-before-text' ? message : reasoning, terminalTool],
+              },
+            }),
+          ],
+        })
+        const response = await f.call({
+          model,
+          input: 'continue',
+          stream,
+          ...(shape === 'hidden-encrypted-reasoning'
+            ? { reasoning: { summary: 'none' }, include: ['reasoning.encrypted_content'] }
+            : {}),
+          tools: [
+            {
+              type: 'namespace',
+              name: 'safe',
+              tools: [
+                {
+                  type: 'function',
+                  name: 'run',
+                  parameters: { type: 'object', properties: { toolSummary: { type: 'string' } } },
+                },
+              ],
+            },
+          ],
+        })
+        assert.equal(response.status, 200, response.text)
+        assert.doesNotMatch(response.text, /event: error|gemini_inference_invalid_output/)
+        const events = stream
+          ? response.text
+              .split('\n')
+              .filter((line) => line.startsWith('data: '))
+              .map((line) => JSON.parse(line.slice(6)))
+          : []
+        const output = stream
+          ? events.findLast((event) => event.type === 'response.completed').response.output
+          : JSON.parse(response.text).output
+        assert.equal(output[0].type, shape === 'tool-before-text' ? 'message' : 'reasoning')
+        assert.equal(output[1].id, tool.id)
+        assert.equal(output[1].call_id, tool.call_id)
+        assert.equal(output[1].namespace, 'safe')
+        assert.deepEqual(JSON.parse(output[1].arguments), { toolSummary: 'business' })
+        if (stream) {
+          const delta = events
+            .filter((event) => event.type === 'response.function_call_arguments.delta')
+            .map((event) => event.delta)
+            .join('')
+          assert.deepEqual(JSON.parse(delta), { toolSummary: 'business' })
+        }
+        if (shape === 'hidden-encrypted-reasoning')
+          assert.equal(output[0].encrypted_content, reasoning.encrypted_content)
+        assert.equal(f.logs[0].final_state, 'verified')
+      })
+    }
+  }
+}
+
+for (const stream of [false, true]) {
+  test(`Responses reordered terminal tools match stable IDs and reject cross-call identities (stream=${stream})`, async () => {
+    const calls = ['safe', 'other'].map((namespace) => ({
+      type: 'function_call',
+      id: `fc_${namespace}`,
+      call_id: `call_${namespace}`,
+      name: 'run',
+      namespace,
+      arguments: '{}',
+    }))
+    for (const conflict of [false, true]) {
+      const terminal = calls.toReversed().map(({ namespace, ...item }) => item)
+      if (conflict) terminal[0].call_id = calls[0].call_id
+      const f = fixture({
+        native: true,
+        frames: [
+          ...calls.map((item, output_index) => responsesEvent('response.output_item.added', { output_index, item })),
+          responsesEvent('response.completed', {
+            response: { id: 'resp_two_tools', status: 'completed', output: terminal },
+          }),
+        ],
+      })
+      const response = await f.call({
+        model,
+        input: 'continue',
+        stream,
+        tools: calls.map((item) => ({
+          type: 'namespace',
+          name: item.namespace,
+          tools: [{ type: 'function', name: 'run', parameters: { type: 'object' } }],
+        })),
+      })
+      if (conflict) {
+        assert.equal(response.status, stream ? 200 : 502, response.text)
+        assert.match(response.text, /Inconsistent Responses tool identity/)
+        assert.equal(f.logs[0].final_state, 'failed')
+      } else {
+        assert.equal(response.status, 200, response.text)
+        assert.doesNotMatch(response.text, /event: error/)
+        const events = stream
+          ? response.text
+              .split('\n')
+              .filter((line) => line.startsWith('data: '))
+              .map((line) => JSON.parse(line.slice(6)))
+          : []
+        const output = stream
+          ? events.findLast((event) => event.type === 'response.completed').response.output
+          : JSON.parse(response.text).output
+        assert.deepEqual(
+          output.map((item) => item.namespace),
+          ['other', 'safe'],
+        )
+        assert.equal(f.logs[0].final_state, 'verified')
+      }
+    }
+  })
+}
+
+test('Responses missing required function reports its readable namespace and name', async () => {
+  for (const namespace of ['', 'safe']) {
+    const fn = { type: 'function', name: 'known', parameters: { type: 'object', properties: {} } }
+    const f = requiredToolFixture({
+      frames: [
+        frame({
+          candidates: [
+            { content: { role: 'model', parts: [{ text: 'answer without calling' }] }, finishReason: 'STOP' },
+          ],
+        }),
+      ],
+    })
+    const response = await f.call(
+      requestBody({
+        tools: namespace ? [{ type: 'namespace', name: namespace, tools: [fn] }] : [fn],
+        tool_choice: { type: 'function', name: 'known', ...(namespace ? { namespace } : {}) },
+      }),
+    )
+    assert.equal(response.status, 502, response.text)
+    const error = JSON.parse(response.text).error
+    assert.equal(
+      error.message,
+      `Upstream completed without calling required function "${namespace ? 'safe.' : ''}known".`,
+    )
+  }
+})
+
+for (const failureMode of ['abort', 'throw']) {
+  for (const usage of [{ input_tokens: 10, output_tokens: 5 }, null]) {
+    test(`Responses EOF argument flush failure preserves current attempt usage and timing (${failureMode}, usage=${Boolean(usage)})`, async () => {
+      const completed = []
+      const charged = []
+      const item = {
+        type: 'function_call',
+        id: 'fc_buffered',
+        call_id: 'call_buffered',
+        name: 'run',
+        namespace: 'safe',
+      }
+      const previousUsage = { input_tokens: 100, output_tokens: 50 }
+      const f = fixture({
+        native: true,
+        envIds: ['env-1', 'env-2'],
+        getRoutingConfig: () => ({ gemini: { failover: { max_account_switches: 1 } } }),
+        attemptsRepo: { complete: (_id, _attempt, value) => completed.push(value) },
+        apiKeyStore: { recordUsage: (_record, value) => charged.push(value) },
+        responseFactory: (attempt) =>
+          Readable.from(
+            attempt === 1
+              ? [
+                  `event: kin_provider_result\ndata: ${JSON.stringify({ provider_complete: false, usage: previousUsage })}\n\n`,
+                  responsesEvent('response.failed', {
+                    status: 503,
+                    error: { code: 'gemini_upstream_unavailable', message: 'transient upstream failure' },
+                  }),
+                ]
+              : [
+                  responsesEvent('response.output_item.added', { output_index: 0, item: { ...item, arguments: '' } }),
+                  responsesEvent('response.function_call_arguments.delta', {
+                    output_index: 0,
+                    item_id: item.id,
+                    delta: '{"_client_toolS',
+                  }),
+                  responsesEvent('response.function_call_arguments.delta', {
+                    output_index: 0,
+                    item_id: item.id,
+                    delta: 'ummary":"business"}',
+                  }),
+                  `event: kin_provider_result\ndata: ${JSON.stringify({ provider_complete: true, visible_output: true, usage })}\n\n`,
+                ],
+          ),
+      })
+      const response = await f.call(
+        {
+          model,
+          input: 'continue',
+          stream: true,
+          tools: [
+            {
+              type: 'namespace',
+              name: 'safe',
+              tools: [
+                {
+                  type: 'function',
+                  name: 'run',
+                  parameters: { type: 'object', properties: { toolSummary: { type: 'string' } } },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          onWrite: (piece, _text, req) => {
+            if (!piece.includes('response.function_call_arguments.delta')) return
+            if (failureMode === 'throw') throw new Error('downstream write failed')
+            req.emit('aborted')
+          },
+        },
+      )
+      assert.match(response.text, /business/)
+      assert.doesNotMatch(response.text, /response.completed/)
+      assert.equal(f.calls, 2)
+      assert.equal(completed.length, 2)
+      assert.equal(completed[0].terminalState, 'failed_retryable')
+      const counts = (value) => value && { input_tokens: value.input_tokens, output_tokens: value.output_tokens }
+      assert.deepEqual(counts(completed[0].usage), previousUsage)
+      const terminalState = failureMode === 'abort' ? 'cancelled' : 'failed'
+      assert.equal(completed[1].terminalState, terminalState)
+      const attemptUsage = usage || (failureMode === 'abort' ? { input_tokens: 0, output_tokens: 0 } : null)
+      assert.deepEqual(
+        counts(completed[1].usage),
+        attemptUsage,
+        'attempt evidence must not reuse the previous hop’s usage',
+      )
+      assert.ok(Number.isFinite(completed[1].ttftMs))
+      assert.equal(f.logs[0].final_state, terminalState)
+      assert.deepEqual(
+        counts(f.logs[0].usage) ?? null,
+        usage,
+        'request evidence must not reuse the previous hop’s usage',
+      )
+      assert.ok(Number.isFinite(f.logs[0].first_token_ms))
+      assert.deepEqual(
+        charged,
+        failureMode === 'abort' ? [usage || { input_tokens: 0, output_tokens: 0 }] : [],
+        'preserve the existing API key metering order',
+      )
+    })
+  }
+}
+
+for (const stream of [false, true]) {
+  for (const completion of ['item-done', 'terminal']) {
+    test(`Responses rejects conflicting ${completion} tool identities before namespace fallback (stream=${stream})`, async () => {
+      const item = {
+        type: 'function_call',
+        id: 'fc_a',
+        call_id: 'call_a',
+        name: 'run',
+        namespace: 'safe',
+        arguments: '',
+      }
+      for (const changed of [
+        { id: 'fc_b' },
+        { call_id: 'call_b' },
+        { id: 'fc_b', call_id: 'call_b' },
+        { namespace: 'functions' },
+        { name: 'other' },
+      ]) {
+        const { namespace, ...partial } = item
+        const finalItem = { ...partial, ...changed, arguments: '{"_client_toolSummary":"business"}' }
+        const f = fixture({
+          native: true,
+          frames: [
+            responsesEvent('response.output_item.added', { output_index: 0, item }),
+            responsesEvent('response.function_call_arguments.delta', {
+              output_index: 0,
+              item_id: item.id,
+              delta: '{"_client_toolSummary":"business"}',
+            }),
+            ...(completion === 'item-done'
+              ? [responsesEvent('response.output_item.done', { output_index: 0, item: finalItem })]
+              : []),
+            responsesEvent('response.completed', {
+              response: { id: 'resp_conflict', status: 'completed', output: [finalItem] },
+            }),
+          ],
+        })
+        const response = await f.call({
+          model,
+          input: 'continue',
+          stream,
+          tools: [
+            {
+              type: 'namespace',
+              name: 'safe',
+              tools: ['run', 'other'].map((name) => ({
+                type: 'function',
+                name,
+                parameters: { type: 'object', properties: { toolSummary: { type: 'string' } } },
+              })),
+            },
+          ],
+        })
+        assert.equal(response.status, stream ? 200 : 502, JSON.stringify(changed) + response.text)
+        assert.equal(f.logs[0].final_state, 'failed', JSON.stringify(changed))
+        assert.doesNotMatch(
+          response.text,
+          /response.completed|business/,
+          'reject before flushing arguments for the conflicting item',
+        )
+        assert.equal(f.calls, 1, 'the single-account fixture makes only one attempt')
+      }
+    })
+  }
+
+  test(`Responses rejects output index and id pointing to different known tools (stream=${stream})`, async () => {
+    const items = ['a', 'b'].map((suffix) => ({
+      type: 'function_call',
+      id: `fc_${suffix}`,
+      call_id: `call_${suffix}`,
+      name: 'run',
+      namespace: 'safe',
+      arguments: '',
+    }))
+    const f = fixture({
+      native: true,
+      frames: [
+        ...items.map((item, output_index) => responsesEvent('response.output_item.added', { output_index, item })),
+        responsesEvent('response.function_call_arguments.delta', {
+          output_index: 1,
+          item_id: items[1].id,
+          delta: '{"_client_toolSummary":"business"}',
+        }),
+        responsesEvent('response.output_item.done', {
+          output_index: 0,
+          item: { ...items[1], arguments: '{"_client_toolSummary":"business"}' },
+        }),
+      ],
+    })
+    const response = await f.call({
+      model,
+      input: 'continue',
+      stream,
+      tools: [
+        {
+          type: 'namespace',
+          name: 'safe',
+          tools: [
+            {
+              type: 'function',
+              name: 'run',
+              parameters: { type: 'object', properties: { toolSummary: { type: 'string' } } },
+            },
+          ],
+        },
+      ],
+    })
+    assert.equal(response.status, stream ? 200 : 502, response.text)
+    assert.equal(f.logs[0].final_state, 'failed')
+    assert.doesNotMatch(
+      response.text,
+      /response.completed|business/,
+      'reject before flushing the other call’s arguments',
+    )
+  })
+}
+
 for (const stream of [false, true]) {
   test(`Responses bridge aliases retain namespace identity in history and replies (stream=${stream})`, async () => {
     const definitions = [
@@ -1774,7 +2314,7 @@ for (const stream of [false, true]) {
       'terminal-only',
       'fragmented',
       'item-done-without-identity',
-      'terminal-without-identity',
+      'terminal-with-call-id',
       'provider-complete',
     ]) {
       // "functions" is the global namespace even when the declaration is top-level.
@@ -1790,9 +2330,12 @@ for (const stream of [false, true]) {
         { ...call, arguments: JSON.stringify(definitions[index].args) },
         { type: 'function_call_output', call_id: call.call_id, output: 'done' },
       ])
-      const snapshots = completion.endsWith('without-identity')
-        ? calls.map(({ id, call_id, namespace, ...item }) => item)
-        : calls
+      const snapshots =
+        completion === 'item-done-without-identity'
+          ? calls.map(({ id, call_id, namespace, ...item }) => item)
+          : completion === 'terminal-with-call-id'
+            ? calls.map(({ id, namespace, ...item }) => item)
+            : calls
       input.push({ role: 'user', content: 'continue' })
       const frames = []
       if (completion !== 'terminal-only') {
@@ -1836,7 +2379,11 @@ for (const stream of [false, true]) {
         completion === 'provider-complete'
           ? `event: kin_provider_result\ndata: ${JSON.stringify({ provider_complete: true, visible_output: true, finish_reason: 'STOP' })}\n\n`
           : responsesEvent('response.completed', {
-              response: { id: 'resp_aliases', status: 'completed', output: snapshots },
+              response: {
+                id: 'resp_aliases',
+                status: 'completed',
+                output: completion === 'item-done-without-identity' ? calls : snapshots,
+              },
             }),
       )
       const f = fixture({ native: true, frames })
@@ -2017,6 +2564,58 @@ for (const stream of [false, true]) {
           tool_choice: { type: kind, namespace: 'functions', name: 'global' },
         })
         assert.equal(res.status, 200, res.text)
+      }
+    }
+  })
+}
+
+for (const stream of [false, true]) {
+  test(`native Responses preserves namespace in nested forced function choices (stream=${stream})`, async () => {
+    const tool = { type: 'function', name: 'run', parameters: { type: 'object' } }
+    const tools = [tool, ...['safe', 'unsafe'].map((name) => ({ type: 'namespace', name, tools: [tool] }))]
+    const identityNamespace = (namespace) => (namespace && namespace !== 'functions' ? namespace : '')
+    for (const nested of [false, true]) {
+      for (const selectedNamespace of ['safe', 'functions', '', undefined]) {
+        const tool_choice = {
+          ...(nested ? { function: { name: 'run' } } : { type: 'function', name: 'run' }),
+          ...(selectedNamespace !== undefined ? { namespace: selectedNamespace } : {}),
+        }
+        for (const replyNamespace of ['safe', 'unsafe', 'functions', '', undefined]) {
+          const valid = identityNamespace(replyNamespace) === identityNamespace(selectedNamespace)
+          const label = JSON.stringify({ nested, selectedNamespace, replyNamespace })
+          const item = {
+            type: 'function_call',
+            id: 'fc_forced',
+            call_id: 'call_forced',
+            name: 'run',
+            arguments: '{}',
+            ...(replyNamespace !== undefined ? { namespace: replyNamespace } : {}),
+          }
+          const f = fixture({
+            native: true,
+            frames: [
+              responsesEvent('response.output_item.added', { output_index: 0, item }),
+              responsesEvent('response.completed', {
+                response: { id: 'resp_forced', status: 'completed', output: [item] },
+              }),
+            ],
+          })
+          const response = await f.call({ model, input: 'run the selected tool', stream, tools, tool_choice })
+          assert.equal(f.directCalls[0]?.wireProtocol, 'openai-responses', label)
+          assert.equal(response.status, valid ? 200 : 502, `${label}: ${response.text}`)
+          assert.equal(f.logs[0].final_state, valid ? 'verified' : 'failed', label)
+          const forwarded = f.directCalls[0].bodyObj.tool_choice
+          assert.equal(forwarded.type, 'function', label)
+          assert.equal(forwarded.name, 'run', label)
+          assert.equal(identityNamespace(forwarded.namespace), identityNamespace(selectedNamespace), label)
+          if (valid) {
+            if (stream) assert.match(response.text, /response.completed/, label)
+            else assert.deepEqual(JSON.parse(response.text).output, [item], label)
+          } else {
+            assert.match(response.text, /upstream_empty_stream/, label)
+            assert.doesNotMatch(response.text, /response.completed|"call_id":"call_forced"/, label)
+          }
+        }
       }
     }
   })

@@ -351,7 +351,7 @@ class MaintenanceRecoveryTests(unittest.TestCase):
 
 class InstallerRecoveryTests(unittest.TestCase):
     def run_installer(self, failure="", *, active=True, enabled=False, payload=False, patch_agy=False,
-                      recovery_failure="", candidate_recovery=True):
+                      recovery_failure="", candidate_recovery=True, unit_layout="local"):
         temp = tempfile.TemporaryDirectory(prefix="gemini-installer-")
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -367,10 +367,18 @@ class InstallerRecoveryTests(unittest.TestCase):
             "install/share/gemini/current/agy": b"old-agy\n",
             "install/share/gemini/current/manifest.json": b"old-manifest\n",
         }
+        if unit_layout != "local":
+            del originals["unit"]
+        if unit_layout == "vendor":
+            originals["vendor.service"] = b"old-vendor-unit\n"
+        elif unit_layout == "fresh":
+            originals = {}
+            (root / "install/share/gemini/current").rmdir()
+            active = enabled = False
         for relative, data in originals.items():
             (root / relative).write_bytes(data)
         (root / "service-state").write_text("active" if active else "inactive")
-        (root / "enabled").write_text("enabled" if enabled else "disabled")
+        (root / "enabled").write_text(enabled if isinstance(enabled, str) else "enabled" if enabled else "disabled")
         (root / "events").write_text("")
         (root / "descriptor").write_text(json.dumps({
             "geminiDefaultLinuxAmd64": {
@@ -408,24 +416,39 @@ stat() {
 systemctl() {
   case "$1" in
     show)
-      if [[ $2 == --property=ExecStart ]]; then
-        if grep -Fq new-unit "$ROOT/unit"; then
-          echo "python3 --state $ROOT/candidate-state --uid-base 31000"
-        else
-          echo "python3 --state $ROOT/state --uid-base 29000 --public-key $ROOT/host/defaults/old/crag-license-public.pem"
-        fi
-      else echo 255; fi ;;
+      case "$2" in
+        --property=ExecStart)
+          [[ $FAILURE != exec-read ]] || return 1
+          [[ $FAILURE != exec-empty ]] || return 0
+          if [[ -f "$ROOT/unit" ]] && grep -Fq new-unit "$ROOT/unit"; then
+            echo "{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 --state $ROOT/candidate-state --uid-base 31000 ; }"
+          elif [[ $UNIT_LAYOUT != fresh ]]; then
+            echo "{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 --state $ROOT/state --uid-base 29000 --public-key $ROOT/host/defaults/old/crag-license-public.pem ; }"
+          fi ;;
+        --property=LoadState)
+          [[ $FAILURE != state-read ]] || return 1
+          if [[ $UNIT_LAYOUT == fresh && ! -f "$ROOT/unit" ]]; then echo not-found; else echo loaded; fi ;;
+        --property=ActiveState) cat "$ROOT/service-state" ;;
+        --property=FragmentPath)
+          if [[ $UNIT_LAYOUT == vendor ]]; then echo "$ROOT/vendor.service"; else echo "$ROOT/unit"; fi ;;
+        *) echo 255 ;;
+      esac ;;
     is-active)
       [[ ${@: -1} == vm2api-gemini.service && $(cat "$ROOT/service-state") == active ]] ;;
-    is-enabled) [[ $(cat "$ROOT/enabled") == enabled ]] ;;
+    is-enabled)
+      [[ ${2:-} == --quiet ]] || cat "$ROOT/enabled"
+      [[ $(cat "$ROOT/enabled") == enabled* ]] ;;
     stop)
       echo stop >> "$ROOT/events"
       [[ $FAILURE != stop ]] || return 1
+      # Real systemd may unload a stopped disabled unit after a partial write.
+      if [[ -f "$ROOT/unit" ]] && grep -Fxq partial-unit "$ROOT/unit"; then return 5; fi
       if [[ $RECOVERY_FAILURE == stop && $(grep -c '^stop$' "$ROOT/events") != 1 ]]; then return 1; fi
       echo inactive > "$ROOT/service-state" ;;
     start)
       echo start >> "$ROOT/events"
       [[ $RECOVERY_FAILURE != start ]] || return 1
+      [[ -f "$ROOT/unit" || -f "$ROOT/vendor.service" ]] || return 5
       [[ ! -e "$ROOT/candidate-network" ]] || return 99
       echo active > "$ROOT/service-state" ;;
     restart)
@@ -437,7 +460,9 @@ systemctl() {
     daemon-reload)
       echo reload >> "$ROOT/events"
       [[ $RECOVERY_FAILURE != reload ]] ;;
-    enable) echo enabled > "$ROOT/enabled" ;;
+    enable)
+      if [[ ${2:-} == --runtime ]]; then echo enabled-runtime > "$ROOT/enabled";
+      else echo enabled > "$ROOT/enabled"; fi ;;
     disable) echo disabled > "$ROOT/enabled" ;;
     *) echo "unexpected-systemctl:$*" >&2; return 97 ;;
   esac
@@ -448,8 +473,9 @@ python3() {
       */gemini-host.py)
         echo cleanup >> "$ROOT/events"
         echo "cleanup-target:$5:$7:$2" >> "$ROOT/events"
-        if flock -s -n "$ROOT/state/maintenance.lock" true; then return 98; fi
+        if [[ $UNIT_LAYOUT != fresh ]] && flock -s -n "$ROOT/state/maintenance.lock" true; then return 98; fi
         [[ $FAILURE != cleanup ]] || return 1
+        if [[ $FAILURE == cleanup-transient && $(grep -c '^cleanup$' "$ROOT/events") == 1 ]]; then return 1; fi
         if [[ $RECOVERY_FAILURE == cleanup && $(grep -c '^cleanup$' "$ROOT/events") != 1 ]]; then return 1; fi
         rm -f -- "$ROOT/candidate-network" ;;
       */fetch-default-gemini.py)
@@ -491,6 +517,7 @@ install() {
   local target=${@: -1} count
   [[ $target == "$ROOT/"* ]] || return 99
   if [[ $1 == -D ]]; then
+    [[ $(cat "$ROOT/service-state") != active ]] || echo runtime-copy-active >> "$ROOT/events"
     echo install-runtime >> "$ROOT/events"
     count=$(grep -c '^install-runtime$' "$ROOT/events")
     if [[ $FAILURE == first-copy && $count == 1 ]]; then return 1; fi
@@ -530,6 +557,7 @@ curl() {
             "GEMINI_PAYLOAD_SOURCE": "" if payload else "/manual/source", "VM2API_GEMINI_PAYLOAD_SOURCE": "",
             "FAILURE": failure, "RECOVERY_FAILURE": recovery_failure, "PATCH_AGY": str(int(patch_agy)),
             "CANDIDATE_RECOVERY": str(int(candidate_recovery)),
+            "UNIT_LAYOUT": unit_layout,
         }
         with ExitStack() as stack:
             if failure == "lock":
@@ -565,16 +593,117 @@ curl() {
                     self.assertEqual(events.count("cleanup"), 1, "never execute a partially replaced runtime")
                     self.assertFalse(list((root / "host").glob(".prepare-backup.*")))
 
-    def test_preflight_and_cleanup_refusals_do_not_start_or_replace_runtime(self):
-        for failure in ("backup", "lock", "pending", "stop", "cleanup"):
+    def test_loaded_vendor_unit_is_stopped_and_restored_without_an_etc_unit(self):
+        for failure in ("first-copy", "partial-copy", "unit", "restart"):
+            for active in (False, True):
+                with self.subTest(failure=failure, active=active):
+                    root, originals, events, result = self.run_installer(
+                        failure, active=active, unit_layout="vendor",
+                    )
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assert_originals(root, originals)
+                    self.assertFalse((root / "unit").exists())
+                    self.assertTrue((root / "state/maintenance.lock").exists())
+                    self.assertNotIn("runtime-copy-active", events)
+                    self.assertLess(events.index("stop"), events.index("install-runtime"))
+                    self.assertEqual((root / "service-state").read_text().strip(), "active" if active else "inactive")
+                    self.assertEqual(events.count("start"), int(active))
+                    self.assertFalse(list((root / "host").glob(".prepare-backup.*")))
+
+    def test_vendor_upgrade_can_commit_and_release_admission(self):
+        root, originals, events, result = self.run_installer(unit_layout="vendor")
+        self.assertEqual(result.returncode, 0, result.stderr + str(events))
+        self.assertEqual((root / "vendor.service").read_bytes(), originals["vendor.service"])
+        self.assertIn("new-unit", (root / "unit").read_text())
+        self.assertNotIn("runtime-copy-active", events)
+        self.assertEqual(events.count("stop"), 1)
+        self.assertIn("initialize", events)
+
+    def test_unrecoverable_loaded_unit_and_unreadable_state_fail_before_stopping(self):
+        for failure, layout in (("", "deleted"), ("exec-read", "vendor"),
+                                ("exec-empty", "vendor"), ("state-read", "vendor")):
+            with self.subTest(failure=failure, layout=layout):
+                root, originals, events, result = self.run_installer(failure, unit_layout=layout)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assert_originals(root, originals)
+                self.assertEqual((root / "service-state").read_text().strip(), "active")
+                self.assertNotIn("stop", events)
+                self.assertNotIn("install-runtime", events)
+                self.assertFalse((root / "unit").exists())
+
+    def test_vendor_stop_failures_do_not_restore_code_under_a_running_service(self):
+        root, originals, events, result = self.run_installer("stop", unit_layout="vendor")
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assert_originals(root, originals)
+        self.assertNotIn("install-runtime", events)
+        self.assertEqual((root / "service-state").read_text().strip(), "active")
+
+        root, originals, events, result = self.run_installer(
+            "restart", unit_layout="vendor", recovery_failure="stop",
+        )
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((root / "service-state").read_text().strip(), "active")
+        self.assertIn("new-scripts/gemini-host.py", (root / "host/scripts/gemini-host.py").read_text())
+        backups = list((root / "host").glob(".prepare-backup.*"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual((backups[0] / "runtime/scripts/gemini-host.py").read_bytes(), originals["host/scripts/gemini-host.py"])
+        self.assertTrue(list((root / "tmp").iterdir()))
+        self.assertNotIn("start", events)
+
+    def test_fresh_install_does_not_stop_an_absent_service_and_restores_absence_on_failure(self):
+        for failure in ("first-copy", "unit", "restart"):
+            with self.subTest(failure=failure):
+                root, originals, events, result = self.run_installer(failure, unit_layout="fresh")
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assert_originals(root, originals)
+                self.assertFalse((root / "unit").exists())
+                self.assertEqual((root / "service-state").read_text().strip(), "inactive")
+                self.assertEqual(events.count("stop"), int(failure == "restart"))
+                self.assertFalse(list((root / "host").glob(".prepare-backup.*")))
+
+        root, _, events, result = self.run_installer(unit_layout="fresh")
+        self.assertEqual(result.returncode, 0, result.stderr + str(events))
+        self.assertNotIn("stop", events)
+        self.assertNotIn("runtime-copy-active", events)
+        self.assertEqual((root / "service-state").read_text().strip(), "active")
+        self.assertIn("initialize", events)
+
+    def test_preflight_refusals_do_not_start_or_replace_runtime(self):
+        for failure in ("backup", "lock", "pending", "stop"):
             with self.subTest(failure=failure):
                 root, originals, events, result = self.run_installer(failure)
                 self.assertNotEqual(result.returncode, 0, result.stderr)
                 self.assert_originals(root, originals)
                 self.assertNotIn("install-runtime", events)
                 self.assertNotIn("start", events)
-                self.assertEqual(events.count("stop"), int(failure in ("stop", "cleanup")))
-                self.assertEqual((root / "service-state").read_text().strip(), "inactive" if failure == "cleanup" else "active")
+                self.assertEqual(events.count("stop"), int(failure == "stop"))
+                self.assertEqual((root / "service-state").read_text().strip(), "active")
+
+    def test_initial_cleanup_retries_strictly_before_restoring_service(self):
+        for layout in ("local", "vendor"):
+            for active in (False, True):
+                for failure in ("cleanup-transient", "cleanup"):
+                    with self.subTest(layout=layout, active=active, failure=failure):
+                        root, originals, events, result = self.run_installer(
+                            failure, active=active, enabled=not active, unit_layout=layout,
+                        )
+                        self.assertNotEqual(result.returncode, 0, result.stderr)
+                        self.assert_originals(root, originals)
+                        self.assertNotIn("install-runtime", events)
+                        self.assertEqual(events.count("stop"), 1)
+                        self.assertEqual(events.count("cleanup"), 2)
+                        targets = [event for event in events if event.startswith("cleanup-target:")]
+                        self.assertEqual(targets[0], targets[1])
+                        restored_active = active and failure == "cleanup-transient"
+                        self.assertEqual(events.count("start"), int(restored_active))
+                        self.assertEqual((root / "service-state").read_text().strip(), "active" if restored_active else "inactive")
+                        self.assertEqual((root / "enabled").read_text().strip(), "disabled" if active else "enabled")
+                        backups = list((root / "host").glob(".prepare-backup.*"))
+                        self.assertEqual(bool(backups), failure == "cleanup")
+                        self.assertEqual(bool(list((root / "tmp").iterdir())), failure == "cleanup")
+                        if backups:
+                            self.assertEqual((backups[0] / "runtime/scripts/gemini-host.py").read_bytes(), originals["host/scripts/gemini-host.py"])
+                            self.assertTrue(any("严格网络清理重试仍失败" in event for event in events))
 
     def test_untouched_originals_can_restart_without_rewriting_files(self):
         root, originals, events, result = self.run_installer("first-copy", recovery_failure="file")
@@ -621,6 +750,18 @@ curl() {
         self.assertEqual((root / "service-state").read_text().strip(), "inactive")
         self.assertEqual((root / "enabled").read_text().strip(), "enabled")
         self.assertNotIn("start", events)
+
+    def test_rollback_preserves_runtime_only_enablement(self):
+        for active in (False, True):
+            for failure in ("partial-copy", "unit", "restart"):
+                with self.subTest(active=active, failure=failure):
+                    root, originals, events, result = self.run_installer(
+                        failure, active=active, enabled="enabled-runtime", payload=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assert_originals(root, originals)
+                    self.assertEqual((root / "enabled").read_text().strip(), "enabled-runtime")
+                    self.assertEqual((root / "service-state").read_text().strip(), "active" if active else "inactive")
 
     def test_failed_rollback_stop_keeps_candidate_and_all_recovery_artifacts(self):
         root, _, events, result = self.run_installer("restart", payload=True, recovery_failure="stop")
