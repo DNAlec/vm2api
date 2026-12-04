@@ -1192,6 +1192,7 @@ const STRIPPED_CLIENT_CONTROL_KEYS = new Set([
   'previous_response_id',
   'session_id',
   'thread_id',
+  'thread',
   'conversation',
   'prompt_cache_key',
   'prompt_cache_retention',
@@ -3456,6 +3457,13 @@ export function canonicalizeInboundForAntigravity(
                   preservedMediaSubs.push(sub)
                 } else if (isPlainObj(sub) && sub.type === 'image') {
                   preservedMediaSubs.push(sub)
+                } else if (isPlainObj(sub) && sub.type === 'tool_reference' && typeof sub.tool_name === 'string') {
+                  // worker 的 tool_result 不接受 tool_reference 块（400），与 IR 路径（gemini-convert.mjs）一样折成文本。
+                  subChanged = true
+                  const line = `Tool reference: ${sub.tool_name}`
+                  textPieces.push(line)
+                  nextSub.push({ type: 'text', text: line })
+                  continue
                 } else if (isPlainObj(sub) && typeof sub.text === 'string') {
                   const cleanSub = stripIllegalControlChars(sub.text)
                   textPieces.push(cleanSub)
