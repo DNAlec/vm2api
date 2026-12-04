@@ -3359,7 +3359,7 @@ async function consumePassthroughStreamResponse(
     },
     timing: timing.snapshot(),
   }
-  if (wantStream) nativeTerminalFrames.set(result, terminalFrames)
+  if (wantStream) nativeTerminalFrames.set(result, { frames: terminalFrames, usage })
   nativeProtocolCompletion.set(
     result,
     wireProtocol === 'anthropic'
@@ -5860,6 +5860,33 @@ export function createGeminiScheduler({
               ? effectiveContinuationBinding.parentRequestId || null
               : requestId || null
 
+            // Send gateway metadata before terminal frames: downstream readers may
+            // stop at the terminal event without waiting for lease cleanup.
+            // Preserve upstream settlement order: failed writes must not record
+            // a successful conversation, continuation, or API-key usage.
+            const nativeFinish = nativeTerminalFrames.get(collected)
+            if (nativeFinish) {
+              nativeTerminalFrames.delete(collected)
+              try {
+                signal?.throwIfAborted()
+                onBeforeNativeFinish?.({
+                  local_tool_drain: isLocalToolDrain,
+                  tool_continuation_parent_request_id: effectiveParentRequestId,
+                })
+                signal?.throwIfAborted()
+                for (const frame of nativeFinish.frames) {
+                  onRawSseFrame?.(frame)
+                  signal?.throwIfAborted()
+                }
+              } catch (err) {
+                // The reader already returned this attempt's evidence. A
+                // downstream cancellation must not lose it or reuse a prior hop.
+                err.timing = collected.timing
+                err.usage = nativeFinish.usage
+                throw err
+              }
+            }
+
             if (Array.isArray(collected?.toolCalls)) {
               for (const tc of collected.toolCalls) {
                 if (typeof tc?.id === 'string' && tc.id.trim()) {
@@ -5908,27 +5935,6 @@ export function createGeminiScheduler({
             const usageVia = account?.auth_method === 'api_key' ? 'gemini_api_key' : 'craggemini'
             recordAccountUsage(apiKeyRecord, resolved.publicId, collected.usage || {}, { via: usageVia })
             poolScheduler?.lastUsed?.set?.(accountKey, finishedAt)
-
-            // Send gateway metadata before terminal frames: downstream readers may
-            // stop at the terminal event without waiting for lease cleanup.
-            const nativeFinishFrames = nativeTerminalFrames.get(collected)
-            if (nativeFinishFrames) {
-              nativeTerminalFrames.delete(collected)
-              try {
-                signal?.throwIfAborted()
-                onBeforeNativeFinish?.({
-                  local_tool_drain: isLocalToolDrain,
-                  tool_continuation_parent_request_id: effectiveParentRequestId,
-                })
-                for (const frame of nativeFinishFrames) onRawSseFrame?.(frame)
-              } catch (err) {
-                // The reader already returned this attempt's evidence. A
-                // downstream cancellation must not lose it or reuse a prior hop.
-                err.timing = collected.timing
-                err.usage = collected.usage
-                throw err
-              }
-            }
 
             // Commit and release lease in Rust `kin-scheduler`.
             if (activeLeaseId) {
@@ -6078,8 +6084,7 @@ export function createGeminiScheduler({
             }
 
             if (error?.timing) lastTiming = error.timing
-            // Explicitly absent usage belongs to this attempt, not an earlier hop.
-            if (error?.usage !== undefined) lastUsage = error.usage
+            if (error?.usage) lastUsage = error.usage
             const failedAt = now()
             const attemptLatencyMs = Math.max(0, failedAt - attemptStartedAt)
             const failure = known(error) || error
@@ -6389,6 +6394,9 @@ export function createGeminiScheduler({
             lastError = attachAttemptMeta(failure)
 
             if (!willRetryOrFailover) {
+              if (activeCommitted && activeLeaseId) {
+                await (commitPromise || rt.commitLease(activeLeaseId).catch(() => {}))
+              }
               if (adminPinNodeKey) {
                 await releaseActiveLeaseNow({ outcome: 'aborted' })
               } else {
@@ -6581,6 +6589,9 @@ export function createGeminiScheduler({
         throw attachAttemptMeta(lastError)
       } finally {
         if (activeLeaseId) {
+          if (activeCommitted) {
+            await (commitPromise || rt.commitLease(activeLeaseId).catch(() => {}))
+          }
           await releaseActiveLeaseNow({
             outcome: signal?.aborted ? 'aborted' : activeCommitted ? 'ok' : 'error',
           })

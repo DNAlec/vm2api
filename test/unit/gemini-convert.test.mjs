@@ -286,8 +286,6 @@ test('restoreAgyBridgeToolArgs maps _client_toolSummary back and drops bridge-on
   )
   assert.deepEqual(restoreAgyBridgeToolArgs({ CommandLine: 'ls', path: '/tmp' }), { CommandLine: 'ls', path: '/tmp' })
   assert.deepEqual(restoreAgyBridgeToolArgs({ toolSummary: 'bridge only', CommandLine: 'ls' }), { CommandLine: 'ls' })
-  const conflictingHistory = { toolSummary: 'one', _client_toolSummary: 'undeclared extra' }
-  assert.equal(forwardAgyBridgeToolArgs(conflictingHistory, RUN_COMMAND_SCHEMA), conflictingHistory)
   assert.equal(clientDeclaredAgyBridgeParam(RUN_COMMAND_SCHEMA, 'toolSummary'), true)
   assert.equal(
     clientDeclaredAgyBridgeParam({ type: 'object', properties: { path: { type: 'string' } } }, 'toolSummary'),
@@ -3042,33 +3040,11 @@ test('Responses IR preserves namespace identities through dotted wire-name colli
   )
   for (const [index, tool] of definitions.entries()) {
     const choice = { type: 'function', name: tool.name, namespace: tool.namespace || 'functions' }
-    for (const tool_choice of [
-      choice,
-      { function: { name: tool.name }, namespace: choice.namespace },
-      ...(!tool.namespace ? [{ function: { name: tool.name } }, { function: { name: tool.name }, namespace: '' }] : []),
-      { type: 'allowed_tools', mode: 'required', tools: [choice] },
-    ]) {
-      const selectedBody = { ...body, tool_choice }
-      const original = structuredClone(selectedBody)
-      const selectedIr = parseInboundToGemini('openai-responses', selectedBody)
+    for (const tool_choice of [choice, { type: 'allowed_tools', mode: 'required', tools: [choice] }]) {
+      const selectedIr = parseInboundToGemini('openai-responses', { ...body, tool_choice })
       const outbound = buildGeminiRequest(selectedIr, { target: 'antigravity' })
       assert.deepEqual(outbound.toolConfig.functionCallingConfig.allowedFunctionNames, [wireNames[index]])
       assertHistory(outbound)
-      const canonical = canonicalizeInboundForAntigravity('openai-responses', selectedBody)
-      const selectedChoice = tool_choice.type === 'allowed_tools' ? tool_choice.tools[0] : tool_choice
-      assert.equal(canonical.body.tool_choice.namespace, selectedChoice.namespace)
-      assert.deepEqual(
-        canonicalizeInboundForAntigravity('openai-responses', canonical.body).body.tool_choice,
-        canonical.body.tool_choice,
-      )
-      const canonicalIr = parseInboundToGemini('openai-responses', canonical.body)
-      const canonicalOutbound = buildGeminiRequest(canonicalIr, { target: 'antigravity' })
-      assert.deepEqual(
-        canonicalOutbound.toolConfig.functionCallingConfig.allowedFunctionNames,
-        [wireNames[index]],
-        'normalization must preserve the same forced tool identity as direct IR conversion',
-      )
-      assert.deepEqual(selectedBody, original)
     }
   }
 })

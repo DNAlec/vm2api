@@ -40,27 +40,27 @@
     "payload_key_id": "835451e266145220a2e75b1f39ff22a0d7b17be48395553a24666b1946e0333a"
   },
   "geminiDefaultLinuxAmd64": {
-    "tag": "payload-2026.12.03-gemini-0.6.9",
+    "tag": "payload-2026.12.04-gemini-0.6.11",
     "assets": {
       "craggemini": {
-        "size": 1047368,
-        "sha256": "13a270f50375a46bfbd977d884586b1f7ec0eb98922f96a453cba57db6ab6b00"
+        "size": 1043088,
+        "sha256": "24a03a12de97478bb4faecbca59365fd3f1e0c0386bc00dc56c3d3055031c845"
       },
       "craggemini.payload.enc": {
-        "size": 7438596,
-        "sha256": "d77af72bb1e4540a7cf69a675da8cd139f2dd4d4a70c602c9c9651e52ff2bff1"
+        "size": 7695788,
+        "sha256": "a5768045f4d2883d60fd295a3a3ddfe7e95b258735ffd5d96b98b8d17527e539"
       },
       "libagy_bridge.so": {
-        "size": 685088,
-        "sha256": "abc088c75a7b52f87b3fc62870eef4b5c18536e3f565fd7a77d8f0881eb0f49a"
+        "size": 697584,
+        "sha256": "83576e2eccd628c7ca28427056f08c476a5b44c5abe2f1d6eceed518485bdf67"
       },
       "crag-license-public.pem": {
         "size": 113,
         "sha256": "f6e3ef3a50fd49abd4ce3519db512af74fc438b47b1bbec83f6602ebe4b3930a"
       },
       "manifest.json": {
-        "size": 3149,
-        "sha256": "393e285535e12f5431477e8301ae294e4e9cae4935a53fac2ce32da71c47cf27"
+        "size": 3214,
+        "sha256": "4f01bc95fe0153debada960d4c40f4bc533c55c966fcc8472a2cadb63bfd1dec"
       }
     }
   },

@@ -2107,9 +2107,9 @@ test('Responses missing required function reports its readable namespace and nam
   }
 })
 
-for (const failureMode of ['abort', 'throw']) {
+for (const failureMode of ['abort', 'throw', 'terminal-abort', 'terminal-throw']) {
   for (const usage of [{ input_tokens: 10, output_tokens: 5 }, null]) {
-    test(`Responses EOF argument flush failure preserves current attempt usage and timing (${failureMode}, usage=${Boolean(usage)})`, async () => {
+    test(`Responses ${failureMode.startsWith('terminal-') ? 'terminal' : 'EOF argument'} flush failure preserves current attempt usage and timing (${failureMode}, usage=${Boolean(usage)})`, async () => {
       const completed = []
       const charged = []
       const item = {
@@ -2173,22 +2173,27 @@ for (const failureMode of ['abort', 'throw']) {
         },
         {
           onWrite: (piece, _text, req) => {
-            if (!piece.includes('response.function_call_arguments.delta')) return
-            if (failureMode === 'throw') throw new Error('downstream write failed')
+            const event = failureMode.startsWith('terminal-')
+              ? 'response.completed'
+              : 'response.function_call_arguments.delta'
+            if (!piece.includes(event)) return
+            if (failureMode.endsWith('throw')) throw new Error('downstream write failed')
             req.emit('aborted')
           },
         },
       )
       assert.match(response.text, /business/)
-      assert.doesNotMatch(response.text, /response.completed/)
+      if (failureMode.startsWith('terminal-')) {
+        assert.equal((response.text.match(/event: response.completed/g) || []).length, 1)
+      } else assert.doesNotMatch(response.text, /response.completed/)
       assert.equal(f.calls, 2)
       assert.equal(completed.length, 2)
       assert.equal(completed[0].terminalState, 'failed_retryable')
       const counts = (value) => value && { input_tokens: value.input_tokens, output_tokens: value.output_tokens }
       assert.deepEqual(counts(completed[0].usage), previousUsage)
-      const terminalState = failureMode === 'abort' ? 'cancelled' : 'failed'
+      const terminalState = failureMode.endsWith('abort') ? 'cancelled' : 'failed'
       assert.equal(completed[1].terminalState, terminalState)
-      const attemptUsage = usage || (failureMode === 'abort' ? { input_tokens: 0, output_tokens: 0 } : null)
+      const attemptUsage = usage
       assert.deepEqual(
         counts(completed[1].usage),
         attemptUsage,
@@ -2198,15 +2203,11 @@ for (const failureMode of ['abort', 'throw']) {
       assert.equal(f.logs[0].final_state, terminalState)
       assert.deepEqual(
         counts(f.logs[0].usage) ?? null,
-        usage,
-        'request evidence must not reuse the previous hop’s usage',
+        usage || previousUsage,
+        'preserve upstream request-log fallback when the current attempt omits usage',
       )
       assert.ok(Number.isFinite(f.logs[0].first_token_ms))
-      assert.deepEqual(
-        charged,
-        failureMode === 'abort' ? [usage || { input_tokens: 0, output_tokens: 0 }] : [],
-        'preserve the existing API key metering order',
-      )
+      assert.deepEqual(charged, [], 'preserve the existing API key metering order')
     })
   }
 }
@@ -2882,11 +2883,11 @@ for (const stream of [false, true]) {
 
 // Gateways may stop reading at the first terminal event, before lease cleanup.
 for (const protocol of ['anthropic', 'openai-chat', 'openai-responses', 'gemini']) {
-  for (const negotiated of [false, true]) {
-    test(`native ${protocol} usage link precedes terminal (negotiated: ${negotiated})`, async () => {
+  for (const [negotiated, failureMode] of [[false], [true], [true, 'abort'], [true, 'throw']]) {
+    test(`native ${protocol} usage link precedes terminal (negotiated: ${negotiated}${failureMode ? `, ${failureMode}` : ''})`, async () => {
       const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`
       const tool = { name: 'probe', parameters: { type: 'object' } }
-      const callFrames = (id, paid) => {
+      const callFrames = (id, paid, conversationId = 'gc_abcdef0123456789abcdef01') => {
         let result
         if (protocol === 'anthropic') {
           result = [
@@ -2935,7 +2936,7 @@ for (const protocol of ['anthropic', 'openai-chat', 'openai-responses', 'gemini'
         }
         result.push(
           event('kin_provider_result', {
-            conversation_id: 'gc_abcdef0123456789abcdef01',
+            conversation_id: conversationId,
             awaiting_tool_results: true,
             provider_complete: true,
             visible_output: true,
@@ -2944,7 +2945,7 @@ for (const protocol of ['anthropic', 'openai-chat', 'openai-responses', 'gemini'
         )
         return result
       }
-      const request = (continued) => {
+      const request = (continued, callId = 'call_1') => {
         if (protocol === 'anthropic')
           return {
             path: '/v1/messages',
@@ -2957,8 +2958,8 @@ for (const protocol of ['anthropic', 'openai-chat', 'openai-responses', 'gemini'
                 { role: 'user', content: 'check' },
                 ...(continued
                   ? [
-                      { role: 'assistant', content: [{ type: 'tool_use', id: 'call_1', name: 'probe', input: {} }] },
-                      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'done' }] },
+                      { role: 'assistant', content: [{ type: 'tool_use', id: callId, name: 'probe', input: {} }] },
+                      { role: 'user', content: [{ type: 'tool_result', tool_use_id: callId, content: 'done' }] },
                     ]
                   : []),
               ],
@@ -2978,9 +2979,9 @@ for (const protocol of ['anthropic', 'openai-chat', 'openai-responses', 'gemini'
                       {
                         role: 'assistant',
                         content: null,
-                        tool_calls: [{ id: 'call_1', type: 'function', function: { name: 'probe', arguments: '{}' } }],
+                        tool_calls: [{ id: callId, type: 'function', function: { name: 'probe', arguments: '{}' } }],
                       },
-                      { role: 'tool', tool_call_id: 'call_1', content: 'done' },
+                      { role: 'tool', tool_call_id: callId, content: 'done' },
                     ]
                   : []),
               ],
@@ -2997,8 +2998,8 @@ for (const protocol of ['anthropic', 'openai-chat', 'openai-responses', 'gemini'
                 { role: 'user', content: 'check' },
                 ...(continued
                   ? [
-                      { type: 'function_call', call_id: 'call_1', name: 'probe', arguments: '{}' },
-                      { type: 'function_call_output', call_id: 'call_1', output: 'done' },
+                      { type: 'function_call', call_id: callId, name: 'probe', arguments: '{}' },
+                      { type: 'function_call_output', call_id: callId, output: 'done' },
                     ]
                   : []),
               ],
@@ -3012,10 +3013,10 @@ for (const protocol of ['anthropic', 'openai-chat', 'openai-responses', 'gemini'
               { role: 'user', parts: [{ text: 'check' }] },
               ...(continued
                 ? [
-                    { role: 'model', parts: [{ functionCall: { id: 'call_1', name: 'probe', args: {} } }] },
+                    { role: 'model', parts: [{ functionCall: { id: callId, name: 'probe', args: {} } }] },
                     {
                       role: 'user',
-                      parts: [{ functionResponse: { id: 'call_1', name: 'probe', response: { output: 'done' } } }],
+                      parts: [{ functionResponse: { id: callId, name: 'probe', response: { output: 'done' } } }],
                     },
                   ]
                 : []),
@@ -3030,7 +3031,8 @@ for (const protocol of ['anthropic', 'openai-chat', 'openai-responses', 'gemini'
       const paid = await f.call(first.body, { path: first.path, headers })
       assert.equal(paid.status, 200, paid.text)
       assert.ok(!paid.text.includes(': vm2api-usage-link'))
-      frames.splice(0, frames.length, ...callFrames('call_2', false))
+      const nextConversationId = 'gc_abcdef0123456789abcdef02'
+      frames.splice(0, frames.length, ...callFrames('call_2', false, nextConversationId))
       const next = request(true)
       const terminalPattern =
         /event: message_delta|"finish_reason":"tool_calls"|event: response.completed|"finishReason":"STOP"/
@@ -3038,12 +3040,36 @@ for (const protocol of ['anthropic', 'openai-chat', 'openai-responses', 'gemini'
       const drain = await f.call(next.body, {
         path: next.path,
         headers,
-        onWrite(chunk, all) {
+        onWrite(chunk, all, req) {
+          if (failureMode && chunk.includes(': vm2api-usage-link ')) {
+            if (failureMode === 'throw') throw new Error('usage-link write failed')
+            req.emit('aborted')
+          }
           if (atTerminal === null && terminalPattern.test(chunk)) atTerminal = all
         },
       })
       assert.equal(drain.status, 200, drain.text)
       assert.equal(f.directCalls.length, 2)
+      if (failureMode) {
+        assert.equal(atTerminal, null, 'a failed usage-link write must not send a success terminal')
+        assert.equal(f.logs.at(-1).final_state, failureMode === 'abort' ? 'cancelled' : 'failed')
+        assert.equal(f.logs.at(-1).merge_into_request_id, undefined)
+        frames.splice(0, frames.length, ...callFrames('call_3', false, nextConversationId))
+        const retry = request(true, 'call_2')
+        // Isolate the probe from the previous successful session: its valid
+        // conversation fallback must not mask a leaked call_2 binding.
+        const afterFailure = await f.call(retry.body, {
+          path: retry.path,
+          headers: { ...headers, 'x-session-id': 'fresh-continuation-probe' },
+        })
+        assert.doesNotMatch(
+          afterFailure.text,
+          /: vm2api-usage-link /,
+          'failed turns must not register a new continuation binding',
+        )
+        assert.equal(f.logs.at(-1).final_state, 'verified')
+        return
+      }
       assert.ok(atTerminal, drain.text)
       assert.equal((drain.text.match(/: vm2api-usage-link /g) || []).length, negotiated ? 1 : 0, drain.text)
       if (negotiated) {
