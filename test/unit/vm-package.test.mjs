@@ -86,12 +86,11 @@ function makeHandler(project, body, { pool, role = 'admin', panelUsers = null, c
 }
 
 async function makePool(t) {
-  const testDb = await openTestDatabase({ prefix: 'vm_package_pool' })
-  const { db } = testDb
+  const { db, close } = await openTestDatabase({ prefix: 'vm_pkg_pool' })
   const pool = new ProxyPool({ db })
   t.after(async () => {
     pool.stopScheduler()
-    await testDb.close()
+    await close()
   })
   return pool
 }
@@ -442,9 +441,8 @@ test('commitVmPackage persists slot_code/slot_seq and migrates legacy default na
   const pool = await makePool(t)
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
   const { commitVmPackage } = await import('../../src/lib/vm/vm-package.mjs')
-  const testDb = await openTestDatabase({ prefix: 'vm_package_slots' })
-  const { db } = testDb
-  t.after(() => testDb.close())
+  const { db, close } = await openTestDatabase({ prefix: 'vm_pkg_slot_reg' })
+  t.after(async () => await close())
   const slotRegistry = createSlotIdentityRegistry({ db })
 
   const legacyDoc = claudePackage('vm-01')
@@ -478,6 +476,37 @@ test('commitVmPackage persists slot_code/slot_seq and migrates legacy default na
   assert.equal(disk2.slot_code, 'vm-a-02')
   assert.equal(disk2.slot_seq, 2)
   assert.equal(disk2.name, '包内主号')
+
+  // #2987: custom non-auto slot ID (`gpt-demo`) keeps explicit `name === id` across create and credential re-import
+  const sameIdDoc = claudePackage('gpt-demo')
+  sameIdDoc.vm.name = 'gpt-demo'
+  sameIdDoc.proxy = { kind: 'local' }
+  const r3 = await commitVmPackage({
+    projectRoot: root,
+    parsed: parseVmPackage(sameIdDoc),
+    mode: 'create',
+    proxyPool: pool,
+    slotRegistry,
+  })
+  assert.equal(r3.ok, true, JSON.stringify(r3))
+  const disk3 = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'gpt-demo.json'), 'utf8'))
+  assert.equal(disk3.slot_code, 'vm-a-03')
+  assert.equal(disk3.name, 'gpt-demo')
+
+  const reimportDoc = claudePackage('gpt-demo')
+  delete reimportDoc.vm.name
+  reimportDoc.proxy = { kind: 'local' }
+  const r4 = await commitVmPackage({
+    projectRoot: root,
+    parsed: parseVmPackage(reimportDoc),
+    mode: 'update',
+    targetId: 'gpt-demo',
+    proxyPool: pool,
+    slotRegistry,
+  })
+  assert.equal(r4.ok, true, JSON.stringify(r4))
+  const disk4 = JSON.parse(fs.readFileSync(path.join(root, 'vms', 'gpt-demo.json'), 'utf8'))
+  assert.equal(disk4.name, 'gpt-demo')
 })
 
 test('codex package supports host service mode by default, allows explicit docker/kvm override, exports runtime_type, and rejects host for anthropic', async (t) => {

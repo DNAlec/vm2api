@@ -67,6 +67,29 @@ class RollbackSafety(unittest.TestCase):
         (self.backup() / "snapshot-incomplete").touch()
         self.assert_untouched(self.run_script())
 
+    def test_incomplete_latest_backup_never_falls_back_to_older_migration(self):
+        self.backup("20260101")
+        newest = self.backup()
+        (newest / "snapshot-incomplete").touch()
+        self.assert_untouched(self.run_script())
+
+    def test_failed_plain_migration_preserves_config_when_source_database_changes(self):
+        backup = self.backup()
+        database = self.root / "data/kin.db"
+        trap = SCRIPT.read_text().split("# Rollback trap if migration or restart fails\n")[1].split("# Flush WAL cleanly")[0]
+        body = f'''
+MODE=docker BG_ACTIVE="" SRC_SQLITE="{database}" MIGRATION_BACKUP_DIR="{backup}"
+record_sqlite_identity "$SRC_SQLITE" "$MIGRATION_BACKUP_DIR"
+{trap}
+printf changed > "$SRC_SQLITE"
+exit 23
+'''
+        result = self.run_script(body)
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "events").read_text(), "stop\n")
+        self.assertEqual(self.envfile.read_text(), "VM2API_DB_DRIVER=postgres\n")
+        self.assertEqual(database.read_bytes(), b"changed")
+
     def test_plain_migration_never_starts_an_empty_or_replaced_sqlite(self):
         saved = self.backup()
         db = self.root / "data/kin.db"

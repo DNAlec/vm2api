@@ -34,6 +34,7 @@ import {
   refusalGuardError,
   refusalGuardPolicy,
   refusalSessionId,
+  resolveAuditSessionIdentity,
   resolveSessionBlockCopy,
   upstream400CategoryFromReason,
   upstream400ReasonFor,
@@ -66,12 +67,11 @@ function req(text, extra = {}) {
 }
 
 async function withDb(fn) {
-  const fixture = await openTestDatabase()
-  const { db } = fixture
+  const { db, close } = await openTestDatabase({ prefix: 'refusal_sess' })
   try {
     return await fn(db)
   } finally {
-    await fixture.close()
+    await close()
   }
 }
 
@@ -875,6 +875,10 @@ test('classifyUpstream400 separates non-session exclusions from session-blocking
     ['state_reference_invalid', mk('previous_response_id expired')],
     ['state_reference_invalid', mk('Invalid `previous_response_id`.')],
     ['state_reference_invalid', mk("Previous response with id 'resp_abc123' not found.")],
+    // #3146: context overflow recovers in-place via `/compact` or history trimming in the same session.
+    ['context_too_long', mk('prompt is too long: 215000 tokens > 200000 maximum')],
+    ['context_too_long', mk('This model maximum context length is 128000 tokens', { code: 'context_length_exceeded' })],
+    ['context_too_long', mk('The input token count exceeds the maximum number of tokens allowed 1048576.')],
   ]
   for (const [expectedCategory, result] of skippedCases) {
     const verdict = classifyUpstream400(result)
@@ -893,9 +897,6 @@ test('classifyUpstream400 separates non-session exclusions from session-blocking
       ),
     ],
     ['policy_refusal', mk('API Error: unable to respond to this request under our Usage Policy')],
-    ['context_too_long', mk('prompt is too long: 215000 tokens > 200000 maximum')],
-    ['context_too_long', mk('This model maximum context length is 128000 tokens', { code: 'context_length_exceeded' })],
-    ['context_too_long', mk('The input token count exceeds the maximum number of tokens allowed 1048576.')],
     ['tool_pair_broken', mk('messages.4.content.0: unexpected `tool_use_id` found in `tool_result` blocks')],
     ['tool_pair_broken', mk('No tool output found for function call call_abc123')],
     ['tool_pair_broken', mk('Please ensure that function response turn comes immediately after a function call turn.')],
@@ -972,6 +973,15 @@ test('recordUpstream400SessionBlock skips non-session 400s without banning and l
           },
         },
       ],
+      [
+        'context_too_long',
+        {
+          error: {
+            type: 'invalid_request_error',
+            message: 'prompt is too long: 1008693 tokens > 1000000 maximum',
+          },
+        },
+      ],
     ]) {
       const logBag = {}
       const ban = recordUpstream400SessionBlock({
@@ -995,20 +1005,39 @@ test('recordUpstream400SessionBlock skips non-session 400s without banning and l
       assert.equal(sanitized.upstream_400_action, 'skipped')
     }
 
+    // #3146: immediate `/compact` follow-up in the same session after Anthropic `prompt is too long`
+    // must NOT be rejected by pre-dispatch `refusal_guard`.
+    const compactInbound = req('Summarize this conversation for /compact continuation.')
+    const compactDecision = await evaluateProtocolIntercept({
+      inbound: compactInbound,
+      body: compactInbound,
+      headers,
+      identity,
+      policy,
+      devices,
+      requestId: 'req-compact-after-overflow',
+      now: start + 1_000,
+    })
+    assert.equal(compactDecision.action, 'pass')
+
     // Missing session id logs upstream_400_action = 'no_session' without failing.
     const noSessBag = {}
     const noSessBan = recordUpstream400SessionBlock({
       inbound: req('hello'),
       headers: {},
       identity: { principal: 'user:clean' },
-      result: { ok: false, status: 400, body: { error: { message: 'prompt is too long: 210000 > 200000' } } },
+      result: {
+        ok: false,
+        status: 400,
+        body: { error: { message: 'messages.2.content: text content blocks must be non-empty' } },
+      },
       logBag: noSessBag,
       policy,
       devices,
       now: start,
     })
     assert.equal(noSessBan, null)
-    assert.equal(noSessBag.error_details.upstream_400_category, 'context_too_long')
+    assert.equal(noSessBag.error_details.upstream_400_category, 'message_structure_invalid')
     assert.equal(noSessBag.error_details.upstream_400_action, 'no_session')
 
     // Risk audit diagnostic fields survive log sanitization without dropping or leaking arbitrary keys.
@@ -1448,12 +1477,11 @@ test('removeSessionByValue and clearSessions remove session rows across cache wi
 })
 
 test('DELETE /api/panel/refusal-session-blocks unbans both tables + clears caches, and PUT /api/panel/onboarding syncs scheduler', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-refusal-panel-'))
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-panel-unban-'))
   fs.mkdirSync(path.join(dir, 'config'), { recursive: true })
   await closeCacheRuntime()
   await initCacheRuntime({ redisConfig: null })
-  const fixture = await openTestDatabase({ global: true })
-  const { db } = fixture
+  const { db, close: closePg } = await openTestDatabase({ prefix: 'panel_unban', global: true })
   try {
     const syncReasons = []
     const panelHandler = createPanelHandler({
@@ -1617,8 +1645,8 @@ test('DELETE /api/panel/refusal-session-blocks unbans both tables + clears cache
       `expected PUT:/api/panel/onboarding sync, got ${JSON.stringify(syncReasons)}`,
     )
   } finally {
+    await closePg()
     await closeCacheRuntime()
-    await fixture.close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -2963,4 +2991,169 @@ test('Google/Gemini upstream 429 never fails over, marks session as Gemini-only 
   } finally {
     await closeCacheRuntime()
   }
+})
+
+test('deriveGeminiStatelessSessionId isolates shared [0..1] system/developer prefixes while preserving stateless turn continuation (#3252)', () => {
+  const model = 'gemini-4-neon'
+  const apiKeyId = 'shared-test-proxy-key'
+  const commonSystems = [
+    { role: 'system', content: 'You are a helpful coding assistant.' },
+    { role: 'system', content: 'Shared tool and workspace instructions.' },
+  ]
+
+  // 1. OpenAI chat messages: 2 shared system turns + distinct user turns must NOT collide.
+  const msgA = {
+    model,
+    messages: [...commonSystems, { role: 'user', content: 'Independent conversation A: explain a loop.' }],
+  }
+  const msgB = { model, messages: [...commonSystems, { role: 'user', content: 'hi' }] }
+  const sidA = deriveGeminiStatelessSessionId({ inbound: msgA, apiKeyId, model })
+  const sidB = deriveGeminiStatelessSessionId({ inbound: msgB, apiKeyId, model })
+  assert.match(sidA, /^gemfp_[0-9a-f]{24}$/)
+  assert.match(sidB, /^gemfp_[0-9a-f]{24}$/)
+  assert.notEqual(sidA, sidB, 'shared [0..1] system messages must not collide distinct user turns')
+
+  // 2. Developer role + long (>8KB) shared system prompts must still keep user turns in the seed.
+  const hugeSys = 'S'.repeat(6000)
+  const devA = {
+    model,
+    messages: [
+      { role: 'developer', content: hugeSys },
+      { role: 'system', content: hugeSys },
+      { role: 'user', content: 'Question alpha' },
+    ],
+  }
+  const devB = {
+    model,
+    messages: [
+      { role: 'developer', content: hugeSys },
+      { role: 'system', content: hugeSys },
+      { role: 'user', content: 'Question beta' },
+    ],
+  }
+  assert.notEqual(
+    deriveGeminiStatelessSessionId({ inbound: devA, apiKeyId, model }),
+    deriveGeminiStatelessSessionId({ inbound: devB, apiKeyId, model }),
+    'long shared developer/system prompts must not truncate out distinct user turns',
+  )
+
+  // 3. Responses `input` and Gemini `contents` arrays with leading system turns also isolate distinct user turns.
+  assert.notEqual(
+    deriveGeminiStatelessSessionId({
+      inbound: { model, input: [...commonSystems, { role: 'user', content: 'Input A' }] },
+      apiKeyId,
+      model,
+    }),
+    deriveGeminiStatelessSessionId({
+      inbound: { model, input: [...commonSystems, { role: 'user', content: 'Input B' }] },
+      apiKeyId,
+      model,
+    }),
+  )
+  assert.notEqual(
+    deriveGeminiStatelessSessionId({
+      inbound: {
+        contents: [
+          { role: 'system', parts: [{ text: 'Sys 1' }] },
+          { role: 'system', parts: [{ text: 'Sys 2' }] },
+          { role: 'user', parts: [{ text: 'Gemini A' }] },
+        ],
+      },
+      apiKeyId,
+      model,
+    }),
+    deriveGeminiStatelessSessionId({
+      inbound: {
+        contents: [
+          { role: 'system', parts: [{ text: 'Sys 1' }] },
+          { role: 'system', parts: [{ text: 'Sys 2' }] },
+          { role: 'user', parts: [{ text: 'Gemini B' }] },
+        ],
+      },
+      apiKeyId,
+      model,
+    }),
+  )
+
+  // 4. Legitimate stateless turn continuation (same leading system + first 2 non-system turns) stays stable.
+  const turn2 = {
+    model,
+    messages: [
+      ...commonSystems,
+      { role: 'user', content: 'Explain quicksort' },
+      { role: 'assistant', content: 'Quicksort partitions around a pivot.' },
+      { role: 'user', content: 'Now show Python code' },
+    ],
+  }
+  const turn2MutatedTail = {
+    model,
+    messages: [...turn2.messages.slice(0, 4), { role: 'user', content: 'Rewritten tail ask' }],
+  }
+  const turn3Continuation = {
+    model,
+    messages: [
+      ...turn2.messages,
+      { role: 'assistant', content: 'Here is Python code.' },
+      { role: 'user', content: 'Add type hints' },
+    ],
+  }
+  const sidTurn2 = deriveGeminiStatelessSessionId({ inbound: turn2, apiKeyId, model })
+  assert.equal(
+    deriveGeminiStatelessSessionId({ inbound: turn2MutatedTail, apiKeyId, model }),
+    sidTurn2,
+    'mutating tail turn must keep the same stateless session ID',
+  )
+  assert.equal(
+    deriveGeminiStatelessSessionId({ inbound: turn3Continuation, apiKeyId, model }),
+    sidTurn2,
+    'appending subsequent turns must keep the same stateless session ID',
+  )
+})
+
+// 5. Pre-dispatch integration: a 429 block on session A must not block session B sharing [0..1] system prompts.
+test('pre-dispatch isolates stateless Gemini 429 session blocks across shared [0..1] system prompts (#3252)', async () => {
+  const model = 'gemini-4-neon'
+  const apiKeyId = 'shared-test-proxy-key'
+  const commonSystems = [
+    { role: 'system', content: 'You are a helpful coding assistant.' },
+    { role: 'system', content: 'Shared tool and workspace instructions.' },
+  ]
+  const msgA = {
+    model,
+    messages: [...commonSystems, { role: 'user', content: 'Independent conversation A: explain a loop.' }],
+  }
+  const msgB = { model, messages: [...commonSystems, { role: 'user', content: 'hi' }] }
+  const sidA = deriveGeminiStatelessSessionId({ inbound: msgA, apiKeyId, model })
+
+  await withDb(async (db) => {
+    const devices = new RefusalDeviceBlocksRepo(db)
+    const guards = new RefusalGuardsRepo(db)
+    const sessions = new RefusalSessionBlocksRepo(db)
+    const policy = refusalGuardPolicy(() => undefined)
+    const identityA = resolveAuditSessionIdentity({
+      inbound: msgA,
+      principal: `key:${apiKeyId}`,
+      channel: 'gemini',
+      apiKeyId,
+      model,
+    })
+    assert.equal(identityA.sessionId, sidA)
+    devices.blockSession(identityA, {
+      requestId: 'req-3252-a',
+      reason: GEMINI_429_REFUSAL_REASON,
+      ttlMs: 10 * 60_000,
+    })
+    const preB = await runUnifiedPreDispatch({
+      req: { apiKeyRecord: { id: apiKeyId } },
+      inbound: msgB,
+      policy,
+      jev: { enabled: false, hard_regex_enabled: false },
+      repo: guards,
+      devices,
+      sessions,
+      requestId: 'req-3252-b',
+      channel: 'gemini',
+    })
+    assert.equal(preB.action, 'allow', 'unrelated session B with shared system prompts must not be blocked by A')
+  })
 })

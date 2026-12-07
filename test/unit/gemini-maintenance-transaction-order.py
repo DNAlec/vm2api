@@ -233,10 +233,16 @@ class NormalTransactionOrderTests(unittest.TestCase):
         broker, events, _, _ = self.run_transaction("update_native", installer_hook=True)
         self.assertIn("start", events)
         hook = Path(str(broker.unit) + ".d/90-vm2api-prepare-uid.conf")
-        with patch.object(maintenance, "open_regular", side_effect=lambda p, *a, **kw: p.open("rb")):
+        with (patch.object(maintenance, "open_regular", side_effect=lambda p, *a, **kw: p.open("rb")),
+              patch.object(maintenance, "require_root", side_effect=lambda p, *a: p.stat())):
+            site = hook.parent / "10-site.conf"
+            site.write_text("[Service]\nLimitNOFILE=65535\n")
+            broker.check_service_dropins({"DropInPaths": f"{hook} {site}"})
             self.assertFalse(broker.installer_dropin_only(str(hook) + " /etc/site.conf"))
             (broker.runtime/".prepare-uid-recovery").touch()
             self.assertFalse(broker.installer_dropin_only(str(hook)))
+            with self.assertRaises(maintenance.Failure):
+                broker.check_service_dropins({"DropInPaths": f"{hook} {site}"})
             (broker.runtime/".prepare-uid-recovery").unlink()
             hook.write_text("[Service]\nExecStartPre=/operator/custom-script\n")
             self.assertFalse(broker.installer_dropin_only(str(hook)))

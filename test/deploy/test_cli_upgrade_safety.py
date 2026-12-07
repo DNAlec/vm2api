@@ -409,5 +409,120 @@ wait_local_service_ready "$SVC"
                                      ["exec:own-service"] if has_owner else [])
 
 
+class SourceBuildRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="source build ")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.git("init", "-qb", "running")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@invalid")
+        for name, content in {".gitignore": ".env\n", ".dockerignore": "*.md\n",
+                              "Dockerfile": "FROM scratch\n", "VERSION": "2.0.15\n",
+                              "CHANGELOG.md": "releases\n", "docker-compose.yml": "compose\n",
+                              "routing.json": "default\n", "release.txt": "old\n"}.items():
+            (self.root / name).write_text(content)
+        self.git("add", ".")
+        self.git("commit", "-qm", "old")
+        self.original = self.git("rev-parse", "HEAD")
+        (self.root / "VERSION").write_text("2.0.16\n")
+        (self.root / "release.txt").write_text("new\n")
+        self.git("commit", "-qam", "new")
+        self.target = self.git("rev-parse", "HEAD")
+        self.git("tag", "v2.0.16")
+        self.git("checkout", "-q", self.original, "--detach")
+        self.git("branch", "-f", "running", self.original)
+        self.git("checkout", "-q", "running")
+        (self.root / ".env").write_text("KEEP=operator\n")
+        (self.root / "routing.json").write_text("operator\n")
+        self.git("add", "routing.json")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.root), *args], text=True, stderr=subprocess.DEVNULL).strip()
+
+    def run_upgrade(self, *, fail_build=False, full_stack=False, fail_recreate=False,
+                    stage_during_build=False, change_env_during_build=False):
+        body = r'''
+HOST_ARCH=amd64
+ensure_git_safe() { :; }
+prepare_crag_host() { :; }; prepare_docker_crag_apparmor() { :; }
+resolve_local_db_ports() { :; }; wait_local_service_ready() { :; }
+wait_health() { :; }; verify_db_runtime() { :; }; refresh_slot_services() { :; }
+need_local_pg() { [ "$FULL_STACK" = 1 ]; }; need_local_redis() { [ "$FULL_STACK" = 1 ]; }
+upgrade_container_identity() { if [ -f "$INSTALL_DIR/recreated" ]; then echo new; else echo old; fi; }
+compose() {
+  echo "$*" >> "$INSTALL_DIR/calls"
+  if [ "$1" = build ] || [[ "$*" == *--build* ]]; then
+    if [ "$CHANGE_ENV_DURING_BUILD" = 1 ]; then
+      rm "$INSTALL_DIR/.env"
+      ln -s release.txt "$INSTALL_DIR/.env"
+      return 1
+    fi
+    if [ "$STAGE_DURING_BUILD" = 1 ]; then
+      echo old > "$INSTALL_DIR/release.txt"
+      git -C "$INSTALL_DIR" add release.txt
+      return 1
+    fi
+    [ "$FAIL_BUILD" != 1 ] || return 1
+  fi
+  if [ "$1" = up ]; then
+    touch "$INSTALL_DIR/recreated"
+    [ "$FAIL_RECREATE" != 1 ]
+  fi
+}
+trap finish_upgrade_snapshot EXIT
+snapshot_upgrade_state v2.0.16
+checkout_tag v2.0.16
+env_set KEEP prepared
+start_stack
+commit_upgrade_snapshot
+'''
+        return run_defs(body, {"VM2API_DIR": str(self.root), "VM2API_GITHUB_REPO": "fixture/source",
+            "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"url.{self.root.as_uri()}.insteadOf",
+            "GIT_CONFIG_VALUE_0": "https://github.com/fixture/source.git",
+            "FAIL_BUILD": str(int(fail_build)), "FULL_STACK": str(int(full_stack)),
+            "FAIL_RECREATE": str(int(fail_recreate)), "STAGE_DURING_BUILD": str(int(stage_during_build)),
+            "CHANGE_ENV_DURING_BUILD": str(int(change_env_during_build))})
+
+    def test_build_failure_restores_source_env_and_preserves_staging_without_recreating(self):
+        result = self.run_upgrade(fail_build=True)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.original)
+        self.assertEqual(self.git("branch", "--show-current"), "running")
+        self.assertEqual((self.root / ".env").read_text(), "KEEP=operator\n")
+        self.assertEqual(self.git("diff", "--cached", "--name-only"), "routing.json")
+        self.assertEqual((self.root / ".dockerignore").read_text(), "*.md\n")
+        self.assertFalse((self.root / "Dockerfile.dockerignore").exists())
+        self.assertFalse((self.root / "recreated").exists())
+        self.assertEqual((self.root / "calls").read_text(), "build vm2api\n")
+
+    def test_successful_full_local_stack_preserves_project_scope_and_ignore_file(self):
+        result = self.run_upgrade(full_stack=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "calls").read_text(), "build\nup -d --no-build\n")
+        self.assertEqual((self.root / ".dockerignore").read_text(), "*.md\n")
+        self.assertFalse((self.root / "Dockerfile.dockerignore").exists())
+
+    def test_failed_recreation_keeps_source_matching_the_new_container(self):
+        result = self.run_upgrade(fail_recreate=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.target)
+        self.assertEqual((self.root / "calls").read_text(), "build vm2api\nup -d --no-build --no-deps vm2api\n")
+
+    def test_changed_environment_link_prevents_recovery_from_overwriting_its_target(self):
+        result = self.run_upgrade(change_env_during_build=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.target)
+        self.assertTrue((self.root / ".env").is_symlink())
+        self.assertEqual((self.root / "release.txt").read_text(), "new\n")
+
+    def test_newly_staged_build_edit_is_not_consumed_by_recovery(self):
+        result = self.run_upgrade(stage_during_build=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.target)
+        self.assertIn("release.txt", self.git("diff", "--cached", "--name-only"))
+        self.assertFalse((self.root / "recreated").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

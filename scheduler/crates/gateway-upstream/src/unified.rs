@@ -27,11 +27,15 @@ use crate::crag_uds::{
 };
 use crate::error::{GatewayError, UpstreamStreamError};
 use crate::failover::{
-    FailoverRunner, GatewayStreamResponse, extract_rejected_betas_from_error_body,
+    FailoverRunner, GatewayStreamResponse, emit_sideband_observability,
+    extract_rejected_betas_from_error_body,
 };
 use crate::lease_guard::LeaseGuard;
 use crate::media_materialize::{RemoteImageMaterializeOptions, materialize_remote_image_sources};
-use crate::pricing::{AnthropicPricingInput, calculate_anthropic_cost, should_force_sync_flush};
+use crate::pricing::{
+    AdvisorIterationUsage, ImageUsageInput, PriceCatalog, PricingChannelContext,
+    UnifiedPricingInput, advisor_usage_from_iterations_json, should_force_sync_flush,
+};
 use crate::quota_headers::{
     apply_upstream_response_telemetry, classify_upstream_http_response, to_scheduler_quota_headers,
 };
@@ -71,6 +75,7 @@ use gateway_proto::wire::openai_chat::{
 };
 use gateway_proto::wire::openai_responses::{
     OpenAiResponsesResponseRenderer, OpenAiResponsesStreamEncoder, OpenAiResponsesWireParser,
+    has_compact_header, is_compact_flat_request, render_responses_compaction,
     render_responses_input_tokens,
 };
 use gateway_proto::wire::{
@@ -87,7 +92,8 @@ use gateway_proto::{
 use gateway_risk::{
     GEMINI_429_BLOCK_MESSAGE, PreDispatchDecision, PreDispatchInput,
     derive_gemini_prefix_seed_from_json, derive_gemini_stateless_session_id,
-    is_gemini_resource_exhausted_429, is_gemini_scope_model, is_gemini_upstream_429,
+    is_gemini_ban_eligible_429, is_gemini_ban_eligible_429_message,
+    is_gemini_individual_quota_text, is_gemini_resource_exhausted_429, is_gemini_scope_model,
 };
 use gateway_sanitize::PlatformPreSanitizer;
 use gateway_sanitize::anthropic::{AnthropicSanitizerConfig, ConfiguredAnthropicPreSanitizer};
@@ -178,6 +184,7 @@ pub enum InboundEndpointKind {
     AnthropicCountTokens,
     OpenAiChatCompletions,
     OpenAiResponsesHttp,
+    OpenAiResponsesCompact,
     OpenAiResponsesWs,
     OpenAiResponsesInputTokens,
     Gemini { path_and_query: String },
@@ -189,6 +196,7 @@ impl InboundEndpointKind {
             Self::AnthropicMessages | Self::AnthropicCountTokens => WireProtocol::Anthropic,
             Self::OpenAiChatCompletions => WireProtocol::OpenAiChat,
             Self::OpenAiResponsesHttp
+            | Self::OpenAiResponsesCompact
             | Self::OpenAiResponsesWs
             | Self::OpenAiResponsesInputTokens => WireProtocol::OpenAiResponses,
             Self::Gemini { .. } => WireProtocol::Gemini,
@@ -1055,6 +1063,7 @@ fn extract_facts_for_endpoint(
             OpenAiChatWireParser.extract_facts(raw, headers)
         }
         InboundEndpointKind::OpenAiResponsesHttp
+        | InboundEndpointKind::OpenAiResponsesCompact
         | InboundEndpointKind::OpenAiResponsesWs
         | InboundEndpointKind::OpenAiResponsesInputTokens => {
             OpenAiResponsesWireParser.extract_facts(raw, headers)
@@ -1082,6 +1091,7 @@ fn parse_normalized_for_endpoint(
             OpenAiChatWireParser.parse_normalized(raw, headers)
         }
         InboundEndpointKind::OpenAiResponsesHttp
+        | InboundEndpointKind::OpenAiResponsesCompact
         | InboundEndpointKind::OpenAiResponsesWs
         | InboundEndpointKind::OpenAiResponsesInputTokens => {
             OpenAiResponsesWireParser.parse_normalized(raw, headers)
@@ -1100,6 +1110,7 @@ fn make_client_stream_encoder(kind: &InboundEndpointKind) -> Box<dyn ClientStrea
         }
         InboundEndpointKind::OpenAiChatCompletions => Box::new(OpenAiChatStreamEncoder::default()),
         InboundEndpointKind::OpenAiResponsesHttp
+        | InboundEndpointKind::OpenAiResponsesCompact
         | InboundEndpointKind::OpenAiResponsesInputTokens => {
             Box::new(OpenAiResponsesStreamEncoder::new_sse())
         }
@@ -1228,6 +1239,7 @@ fn render_nonstream_for_endpoint(
             AnthropicResponseRenderer.render_with_service_tier(collected, service_tier)
         }
         InboundEndpointKind::OpenAiChatCompletions => OpenAiChatResponseRenderer.render(collected),
+        InboundEndpointKind::OpenAiResponsesCompact => render_responses_compaction(collected),
         InboundEndpointKind::OpenAiResponsesHttp
         | InboundEndpointKind::OpenAiResponsesWs
         | InboundEndpointKind::OpenAiResponsesInputTokens => {
@@ -1719,7 +1731,129 @@ fn run_sanitizer_with_prefix_cache(
 // `FailoverRunner::execute_unified` Implementation
 // ============================================================================
 
+/// Format a compact structured log summary and serialized JSON `error_details` from [`scheduler_proto::ScheduleError`].
+pub fn summarize_schedule_error(
+    sched_err: &scheduler_proto::ScheduleError,
+) -> (String, Option<String>) {
+    if let Some(explain) = sched_err.explain() {
+        let preview: Vec<String> = explain
+            .excluded
+            .iter()
+            .take(8)
+            .map(|e| {
+                let reason = serde_json::to_value(e.reason)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| format!("{:?}", e.reason).to_ascii_lowercase());
+                if e.detail.is_empty() {
+                    format!("{}:{reason}", e.node)
+                } else {
+                    format!("{}:{reason}({})", e.node, e.detail)
+                }
+            })
+            .collect();
+        let more = if explain.excluded.len() > 8 {
+            format!(" +{} more", explain.excluded.len() - 8)
+        } else {
+            String::new()
+        };
+        let summary = format!(
+            "resolved_pool={} cfg_v={} order={} excluded={} [{}{more}]",
+            explain.resolved_pool_id,
+            explain.config_version,
+            explain.order.len(),
+            explain.excluded.len(),
+            preview.join(", ")
+        );
+        let details = serde_json::to_string(explain).ok();
+        (summary, details)
+    } else {
+        (sched_err.to_string(), None)
+    }
+}
+
 impl FailoverRunner {
+    #[allow(clippy::too_many_arguments)]
+    fn record_schedule_rejection(
+        &self,
+        ctx: &UnifiedRequestContext,
+        facts: &gateway_ir::RoutingFacts,
+        origin_pool_id: &PoolId,
+        session_id: Option<&CompactString>,
+        device_id: Option<&CompactString>,
+        started_at: Instant,
+        sched_err: &scheduler_proto::ScheduleError,
+    ) {
+        let status = sched_err.http_status_code();
+        let code_str = sched_err.code().as_str();
+        let inbound_proto = ctx.endpoint_kind.wire_protocol();
+        let (excluded_summary, details_json) = summarize_schedule_error(sched_err);
+
+        tracing::warn!(
+            request_id = %ctx.request_id,
+            method = %ctx.method,
+            path = %ctx.path,
+            protocol = inbound_proto.as_str(),
+            model = %facts.requested_model,
+            api_key_id = %ctx.api_key.id,
+            origin_pool_id = %origin_pool_id,
+            status = status,
+            error_code = code_str,
+            excluded_summary = %excluded_summary,
+            "scheduler rejected unified inference request"
+        );
+
+        let now_ms = self.engine().now_ms();
+        let api_key_kind = if ctx.api_key.id.as_str() == "__master__" {
+            "master"
+        } else if ctx.api_key.id.starts_with("__panel:") {
+            "panel"
+        } else {
+            "managed"
+        };
+        let user_agent = ctx
+            .headers
+            .get(http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let row = UsageLogRow {
+            id: uuid::Uuid::new_v4().to_string(),
+            request_id: ctx.request_id.to_string(),
+            created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+            log_mode: Some("rust_dataplane".to_owned()),
+            method: Some(ctx.method.clone()),
+            path: Some(ctx.path.clone()),
+            protocol: Some(inbound_proto.as_str().to_owned()),
+            model: (!facts.requested_model.is_empty()).then(|| facts.requested_model.clone()),
+            requested_model: (!facts.requested_model.is_empty())
+                .then(|| facts.requested_model.clone()),
+            stream: Some(i32::from(facts.stream)),
+            status: Some(status as i32),
+            duration_ms: Some(started_at.elapsed().as_millis() as i64),
+            api_key_kind: Some(api_key_kind.to_owned()),
+            api_key_id: Some(ctx.api_key.id.to_string()),
+            user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+            rate_multiplier: Some(ctx.api_key.rate_multiplier),
+            via: Some("rust-scheduler".to_owned()),
+            upstream_type: Some("rust-scheduler".to_owned()),
+            attempt_count: Some(0),
+            final_state: Some("rejected".to_owned()),
+            error_code: Some(code_str.to_owned()),
+            error_message: Some(sched_err.to_string()),
+            error_details: details_json,
+            session_id: session_id.map(|s| s.to_string()),
+            scheduler_session_id: session_id.map(|s| s.to_string()),
+            inbound_device_id: device_id.map(|s| s.to_string()),
+            ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+            user_agent,
+            ..UsageLogRow::default()
+        };
+        if let Some(obs) = self.observability() {
+            emit_sideband_observability(obs, &row, now_ms, None);
+        }
+        self.log_sink().enqueue_usage(row);
+    }
+
     pub async fn execute_unified(
         &self,
         ctx: UnifiedRequestContext,
@@ -1753,18 +1887,29 @@ impl FailoverRunner {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
+        let key_default_pool = ctx
+            .api_key
+            .policy_str("default_pool_id")
+            .map(CompactString::from)
+            .or_else(|| ctx.api_key.allowed_pool_ids.first().cloned());
+        let key_is_strict_pool = ctx
+            .api_key
+            .policy_str("pool_binding_mode")
+            .is_some_and(|m| m.eq_ignore_ascii_case("strict_pool"));
+
         let explicit_pool = match requested_pool_hdr {
             Some(p)
-                if ctx.api_key.allowed_pool_ids.is_empty()
+                if (!key_is_strict_pool && ctx.api_key.allowed_pool_ids.is_empty())
                     || ctx
                         .api_key
                         .allowed_pool_ids
                         .iter()
-                        .any(|ap| ap.as_str() == p) =>
+                        .any(|ap| ap.as_str() == p)
+                    || key_default_pool.as_deref() == Some(p) =>
             {
                 Some(CompactString::from(p))
             }
-            _ => ctx.api_key.allowed_pool_ids.first().cloned(),
+            _ => key_default_pool,
         };
 
         let (model_family, default_virtual_pool) = match classify_model_family_for_request(
@@ -1808,6 +1953,27 @@ impl FailoverRunner {
             .allows_family_or_api(model_family, ctx.enabled_platforms.api)
         {
             return Ok(UnifiedExecutionOutcome::FallbackToNode);
+        }
+
+        // Step 1c0: `/v1/responses/compact` & `/responses/compact` are strictly Gemini-only.
+        // Reject non-Gemini models (`claude-*`, `gpt-*`, etc.) even on `group_type == "gemini"` keys.
+        if ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesCompact
+            && !matches!(
+                classify_model_family_and_virtual_pool(&ctx.endpoint_kind, &facts.requested_model),
+                Some((ModelFamily::Gemini, _))
+            )
+        {
+            let err = CanonicalStreamError {
+                code: CompactString::const_new("unsupported_endpoint"),
+                message: format!("{} is only supported for Gemini models", ctx.path),
+                status: 404,
+                retryable: false,
+                is_context_length_exceeded: false,
+            };
+            return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                inbound_proto,
+                &err,
+            )));
         }
 
         // Step 1c1: Anthropic `/v1/messages/count_tokens` feature gate (`src/server.mjs:2946`).
@@ -2093,7 +2259,7 @@ impl FailoverRunner {
             .get("compatibility")
             .and_then(|c| c.get("materialize_remote_images"))
             .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .unwrap_or(true);
 
         let mut shared_flat_opt: Option<Arc<NormalizedFlatRequest>> = None;
         let session_id = facts
@@ -2110,6 +2276,7 @@ impl FailoverRunner {
         let mut exclude_nodes: Vec<NodeKey> = Vec::new();
         let mut active_lease: Option<(LeaseGuard, scheduler_proto::AcquireResponse)> = None;
         let mut last_canonical_err: Option<CanonicalStreamError> = None;
+        let mut last_http_error_class: Option<ErrorClass> = None;
 
         let is_anthropic_count_tokens =
             ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens;
@@ -2120,52 +2287,82 @@ impl FailoverRunner {
         };
 
         let build_acq_req = |attempt_no: u32, excluded: Vec<NodeKey>| -> AcquireRequest {
-            let has_pool_bindings = !ctx.api_key.allowed_pool_ids.is_empty();
-            let pool_binding_mode = if has_pool_bindings {
-                PoolBindingMode::StrictPool
-            } else {
-                PoolBindingMode::LegacyScope
-            };
-            let allowed_node_keys: Vec<NodeKey> = ctx
-                .api_key
-                .allowed_vms
-                .iter()
-                .map(|vm| {
-                    if vm.contains(':') {
-                        return vm.clone();
-                    }
-                    if let Some(rec) = self.fleet_store().get_vm(vm.as_str()) {
-                        if !rec.node_key.is_empty() {
-                            return rec.node_key.clone();
+            let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
+                ctx.api_key.resolve_scheduler_pool_scope(&origin_pool_id);
+            let allowed_node_keys: Vec<NodeKey> =
+                if pool_binding_mode == PoolBindingMode::StrictPool || !allowed_pool_ids.is_empty()
+                {
+                    // Pool-bound keys authorize membership via the resolved pool; never intersect stale allowed_vms.
+                    Vec::new()
+                } else if model_family == ModelFamily::Gemini {
+                    // Gemini routes use `allowed_gemini_envs` (`gemini_env:<id>`), never VM pins (`allowed_vms`).
+                    let gem_envs = ctx.api_key.policy_string_list("allowed_gemini_envs");
+                    let ep_pins = ctx.api_key.policy_string_list("allowed_endpoints");
+                    let mut keys: Vec<NodeKey> = gem_envs
+                        .into_iter()
+                        .map(|env_id| {
+                            if env_id.contains(':') {
+                                env_id
+                            } else {
+                                CompactString::from(format!("gemini_env:{env_id}"))
+                            }
+                        })
+                        .collect();
+                    for ep_id in ep_pins {
+                        let nk = if ep_id.contains(':') {
+                            ep_id
+                        } else {
+                            CompactString::from(format!("api_endpoint:{ep_id}"))
+                        };
+                        if !keys.contains(&nk) {
+                            keys.push(nk);
                         }
                     }
-                    if let Some(ep) = self.fleet_store().get_api_endpoint(vm.as_str()) {
-                        if !ep.node_key.is_empty() {
-                            return ep.node_key.clone();
+                    keys
+                } else {
+                    let mut keys: Vec<NodeKey> = ctx
+                        .api_key
+                        .allowed_vms
+                        .iter()
+                        .map(|vm| {
+                            if vm.contains(':') {
+                                return vm.clone();
+                            }
+                            if let Some(rec) = self.fleet_store().get_vm(vm.as_str()) {
+                                if !rec.node_key.is_empty() {
+                                    return rec.node_key.clone();
+                                }
+                            }
+                            if let Some(ep) = self.fleet_store().get_api_endpoint(vm.as_str()) {
+                                if !ep.node_key.is_empty() {
+                                    return ep.node_key.clone();
+                                }
+                            }
+                            let prefix = match model_family {
+                                ModelFamily::Openai => "codex_vm",
+                                ModelFamily::Gemini => "gemini_env",
+                                ModelFamily::Claude | ModelFamily::Other => "claude_vm",
+                            };
+                            CompactString::from(format!("{prefix}:{vm}"))
+                        })
+                        .collect();
+                    for ep_id in ctx.api_key.policy_string_list("allowed_endpoints") {
+                        let nk = if ep_id.contains(':') {
+                            ep_id
+                        } else {
+                            CompactString::from(format!("api_endpoint:{ep_id}"))
+                        };
+                        if !keys.contains(&nk) {
+                            keys.push(nk);
                         }
                     }
-                    let prefix = match model_family {
-                        ModelFamily::Openai => "codex_vm",
-                        ModelFamily::Gemini => "gemini_env",
-                        ModelFamily::Claude | ModelFamily::Other => "claude_vm",
-                    };
-                    CompactString::from(format!("{prefix}:{vm}"))
-                })
-                .collect();
-            let strict_tenant_only = ctx
+                    keys
+                };
+            let (sched_owner_id, strict_tenant_only) =
+                ctx.api_key.resolve_scheduler_owner_scope(panel_diagnostics);
+            let allowed_models = ctx
                 .api_key
-                .tier_policy
-                .as_ref()
-                .and_then(|v| v.as_object())
-                .is_some_and(|obj| {
-                    obj.get("strict_tenant_only")
-                        .and_then(|b| b.as_bool())
-                        .unwrap_or(false)
-                        || obj
-                            .get("permission_tier")
-                            .and_then(|s| s.as_str())
-                            .is_some_and(|t| t.eq_ignore_ascii_case("own"))
-                });
+                .effective_scheduler_allowed_models(&facts.requested_model);
             let lower_model = facts.requested_model.to_ascii_lowercase();
             AcquireRequest {
                 request_id: ctx.request_id.clone(),
@@ -2177,10 +2374,10 @@ impl FailoverRunner {
                 api_key_scope: ApiKeyScope {
                     api_key_id: ctx.api_key.id.clone(),
                     pool_binding_mode,
-                    default_pool_id: ctx.api_key.allowed_pool_ids.first().cloned(),
-                    allowed_pool_ids: ctx.api_key.allowed_pool_ids.clone(),
-                    allowed_models: ctx.api_key.allowed_models.clone(),
-                    owner_id: ctx.api_key.owner_id.clone(),
+                    default_pool_id,
+                    allowed_pool_ids,
+                    allowed_models,
+                    owner_id: sched_owner_id,
                     strict_tenant_only,
                     allowed_node_keys,
                 },
@@ -2215,7 +2412,9 @@ impl FailoverRunner {
                 quota_group: None,
                 is_large_cold: false,
                 estimated_uncached_tokens: None,
-                is_fable_model: lower_model.contains("opus") || lower_model.contains("fable"),
+                // Matches `isFableModel` in `src/lib/pool/upstream-error-policy.mjs:208` (`cc_native.rs:939`):
+                // never misclassify `claude-opus-*` as Max-only Fable!
+                is_fable_model: lower_model.contains("fable") || lower_model.contains("mythos"),
                 model_group: None,
                 bypass_model_group_quota: false,
             }
@@ -2225,21 +2424,32 @@ impl FailoverRunner {
             // Acquire on attempt 1, or switch on subsequent failover attempts.
             let acquired = if let Some((prev_guard, _)) = active_lease.take() {
                 let status_code = last_canonical_err.as_ref().map_or(502, |e| e.status);
-                let error_class = match status_code {
+                let err_msg_opt = last_canonical_err.as_ref().map(|e| e.message.clone());
+                let is_individual_quota = err_msg_opt
+                    .as_deref()
+                    .is_some_and(is_gemini_individual_quota_text);
+                // Keep the HTTP classifier's result across account switches; status alone
+                // cannot distinguish a busy kernel from a failing upstream.
+                let error_class = last_http_error_class.take().unwrap_or(match status_code {
+                    429 if is_individual_quota => ErrorClass::QuotaExhausted,
                     429 => ErrorClass::RateLimit429,
                     529 => ErrorClass::Overloaded529,
                     401 | 403 => ErrorClass::AuthError,
                     400..=499 => ErrorClass::Client4xx,
                     _ => ErrorClass::Server5xx,
-                };
+                });
                 let fail_report = FailureReport {
                     http_status: status_code,
                     error_class,
                     error_signature: last_canonical_err.as_ref().map(|e| e.code.to_string()),
-                    error_message: last_canonical_err.as_ref().map(|e| e.message.clone()),
+                    error_message: err_msg_opt,
                     retry_after_sec: None,
                     quota_headers: None,
-                    cooldown_scope: None,
+                    cooldown_scope: if is_individual_quota {
+                        Some(CompactString::const_new("*"))
+                    } else {
+                        None
+                    },
                 };
                 let next_acq = build_acq_req(attempt_idx as u32, exclude_nodes.clone());
                 match prev_guard.switch_to(fail_report, next_acq).await {
@@ -2254,6 +2464,15 @@ impl FailoverRunner {
                                 &err,
                             )));
                         }
+                        self.record_schedule_rejection(
+                            &ctx,
+                            &facts,
+                            &origin_pool_id,
+                            effective_pre_session_id.as_ref(),
+                            effective_device_id.as_ref(),
+                            started_at,
+                            &sched_err,
+                        );
                         return Err(GatewayError::Schedule(sched_err));
                     }
                 }
@@ -2269,7 +2488,18 @@ impl FailoverRunner {
                         active_lease = Some((guard, acq.clone()));
                         acq
                     }
-                    Err(sched_err) => return Err(GatewayError::Schedule(sched_err)),
+                    Err(sched_err) => {
+                        self.record_schedule_rejection(
+                            &ctx,
+                            &facts,
+                            &origin_pool_id,
+                            effective_pre_session_id.as_ref(),
+                            effective_device_id.as_ref(),
+                            started_at,
+                            &sched_err,
+                        );
+                        return Err(GatewayError::Schedule(sched_err));
+                    }
                 }
             };
 
@@ -2294,6 +2524,25 @@ impl FailoverRunner {
             if attempt_idx == 1 && !ctx.enabled_platforms.allows_target_channel(target_channel) {
                 drop(active_lease);
                 return Ok(UnifiedExecutionOutcome::FallbackToNode);
+            }
+            if ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesCompact
+                && target_channel != TargetChannel::GeminiCrag
+            {
+                drop(active_lease);
+                let err = CanonicalStreamError {
+                    code: CompactString::const_new("unsupported_endpoint"),
+                    message: format!(
+                        "{} is only supported for Gemini models routed to craggemini",
+                        ctx.path
+                    ),
+                    status: 404,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                    inbound_proto,
+                    &err,
+                )));
             }
 
             distinct_nodes.insert(node.node_key.clone());
@@ -2499,11 +2748,36 @@ impl FailoverRunner {
                     );
                 }
 
-                let prefix_session_seed = facts
-                    .session_key
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .or(effective_pre_session_id.as_deref());
+                let is_responses_compact_route =
+                    ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesCompact;
+                let body_is_compact = if target_channel == TargetChannel::GeminiCrag {
+                    is_compact_flat_request(&shared_flat.directives, &shared_flat.items)
+                } else {
+                    false
+                };
+                let is_gemini_compact = target_channel == TargetChannel::GeminiCrag
+                    && (is_responses_compact_route
+                        || has_compact_header(&ctx.headers)
+                        || body_is_compact);
+                if is_gemini_compact {
+                    let extra = &mut draft.passthrough_mut().extra_fields;
+                    extra.insert("is_compact".to_owned(), Value::Bool(true));
+                    extra.insert(
+                        "is_responses_compact_route".to_owned(),
+                        Value::Bool(is_responses_compact_route),
+                    );
+                    extra.insert("body_is_compact".to_owned(), Value::Bool(body_is_compact));
+                }
+
+                let prefix_session_seed = if is_gemini_compact {
+                    None
+                } else {
+                    facts
+                        .session_key
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .or(effective_pre_session_id.as_deref())
+                };
                 let mut pending_sanitizer_commit = match run_sanitizer_with_prefix_cache(
                     self.sanitizer_prefix_cache(),
                     target_channel,
@@ -2702,12 +2976,43 @@ impl FailoverRunner {
                         Some(&err_text),
                         self.engine().now_ms(),
                     );
+                    let gemini_ban_eligible_429 = target_channel == TargetChannel::GeminiCrag
+                        && is_gemini_ban_eligible_429(
+                            up_status.as_u16(),
+                            Some(class.reason.as_str()),
+                            &err_text,
+                        );
+                    let exempt_gemini_429_attempt_err = target_channel == TargetChannel::GeminiCrag
+                        && up_status == StatusCode::TOO_MANY_REQUESTS
+                        && !gemini_ban_eligible_429;
+                    if !exempt_gemini_429_attempt_err {
+                        if let Some(obs) = self.observability() {
+                            let prov = match target_channel {
+                                TargetChannel::CodexOAuth
+                                | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
+                                | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => {
+                                    "openai"
+                                }
+                                TargetChannel::GeminiCrag
+                                | TargetChannel::ApiDirect(WireProtocol::Gemini) => "gemini",
+                                _ => "anthropic",
+                            };
+                            if let Some(delta) =
+                                gateway_store::CredentialLifecycleDelta::attempt_error(
+                                    node.node_id.as_str(),
+                                    prov,
+                                    up_status.as_u16(),
+                                    None,
+                                )
+                            {
+                                obs.record_lifecycle_delta(delta);
+                            }
+                        }
+                    }
 
                     // `#3101` + `#3111` Google 429 immediate stop-loss + 10m channel-isolated session ban!
                     // NEVER cross-account switch on `TargetChannel::GeminiCrag` 429!
-                    if target_channel == TargetChannel::GeminiCrag
-                        && is_gemini_upstream_429(up_status.as_u16(), Some(class.reason.as_str()))
-                    {
+                    if gemini_ban_eligible_429 {
                         if let Some((guard, _)) = active_lease.take() {
                             let _ = guard.release_failure(
                                 ReleaseOutcome::Error,
@@ -2778,8 +3083,49 @@ impl FailoverRunner {
                     }
 
                     if canonical.retryable && distinct_nodes.len() < account_cap {
+                        last_http_error_class = Some(class.error_class);
                         last_canonical_err = Some(canonical);
                         break;
+                    }
+                    let now_ms = self.engine().now_ms();
+                    let via_str = target_channel_via(target_channel);
+                    let err_row = UsageLogRow {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        request_id: ctx.request_id.to_string(),
+                        created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+                        method: Some(ctx.method.clone()),
+                        path: Some(ctx.path.clone()),
+                        protocol: Some(ctx.endpoint_kind.wire_protocol().as_str().to_owned()),
+                        model: Some(facts.requested_model.clone()),
+                        requested_model: Some(facts.requested_model.clone()),
+                        upstream_model: Some(upstream_model.clone()),
+                        stream: Some(i32::from(facts.stream)),
+                        status: Some(canonical.status as i32),
+                        upstream_status: Some(up_status.as_u16() as i32),
+                        duration_ms: Some(started_at.elapsed().as_millis() as i64),
+                        api_key_id: Some(ctx.api_key.id.to_string()),
+                        user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+                        vm_id: Some(node.node_id.to_string()),
+                        account_id: Some(slot_ctx.account_id.to_string()),
+                        final_account_id: Some(slot_ctx.account_id.to_string()),
+                        usage_account_id: Some(slot_ctx.account_id.to_string()),
+                        via: Some(via_str.to_owned()),
+                        upstream_type: Some(via_str.to_owned()),
+                        final_state: Some(
+                            if class.refusal { "refusal" } else { "rejected" }.to_owned(),
+                        ),
+                        stop_reason: class.refusal.then(|| "refusal".to_owned()),
+                        error_code: Some(canonical.code.to_string()),
+                        error_message: Some(canonical.message.clone()),
+                        session_id: effective_pre_session_id.as_ref().map(|s| s.to_string()),
+                        inbound_device_id: effective_device_id.as_ref().map(|s| s.to_string()),
+                        ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+                        ..UsageLogRow::default()
+                    };
+                    self.log_sink().record_live_recent(&err_row, now_ms);
+                    if let Some(obs) = self.observability() {
+                        let inbound_val = serde_json::from_slice::<Value>(&ctx.raw_body).ok();
+                        emit_sideband_observability(obs, &err_row, now_ms, inbound_val.as_ref());
                     }
                     return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
                         inbound_proto,
@@ -2857,7 +3203,7 @@ impl FailoverRunner {
                     .await;
 
                     match collected_res {
-                        Ok((collected, up_service_tier)) => {
+                        Ok((collected, up_service_tier, extra_billing)) => {
                             if let Some((ch, mut commit)) = pending_sanitizer_commit.take() {
                                 self.sanitizer_prefix_cache()
                                     .lock()
@@ -2874,7 +3220,9 @@ impl FailoverRunner {
                                 let _ = guard.release_ok(None, None, quota_hdrs);
                             }
 
-                            if inbound_proto == WireProtocol::OpenAiResponses {
+                            if inbound_proto == WireProtocol::OpenAiResponses
+                                && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesCompact
+                            {
                                 let mut full_items = shared_flat.items.clone();
                                 append_collected_blocks_to_items(
                                     &mut full_items,
@@ -2912,16 +3260,31 @@ impl FailoverRunner {
                                     .await;
                             }
 
+                            let req_service_tier = serde_json::from_slice::<Value>(&ctx.raw_body)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("service_tier")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                });
+                            let eff_service_tier = up_service_tier
+                                .as_deref()
+                                .map(str::to_owned)
+                                .or(req_service_tier);
                             self.record_unified_usage_and_billing(
                                 &ctx,
                                 &facts.requested_model,
                                 &upstream_model,
                                 &node.node_id,
                                 &slot_ctx.account_id,
+                                target_channel,
                                 &collected.usage,
+                                &extra_billing,
                                 false,
                                 effective_cache_ttl,
                                 effective_fast_mode,
+                                eff_service_tier.as_deref(),
+                                effective_pre_session_id.as_deref(),
                                 started_at.elapsed().as_millis() as i64,
                                 jev_state.as_deref(),
                             )
@@ -2941,7 +3304,11 @@ impl FailoverRunner {
                         }
                         Err(err)
                             if target_channel == TargetChannel::GeminiCrag
-                                && is_gemini_upstream_429(err.status, Some(err.code.as_str())) =>
+                                && is_gemini_ban_eligible_429_message(
+                                    err.status,
+                                    Some(err.code.as_str()),
+                                    &err.message,
+                                ) =>
                         {
                             if let Some((guard, _)) = active_lease.take() {
                                 let _ = guard.release_failure(
@@ -3135,12 +3502,22 @@ impl FailoverRunner {
                         let auth_store = Arc::clone(self.auth_store());
                         let log_sink = Arc::clone(self.log_sink());
                         let pre_dispatch = Arc::clone(self.pre_dispatch());
+                        let price_catalog = Arc::clone(self.price_catalog());
+                        let observability = self.observability().cloned();
                         let ctx_clone = ctx.clone();
                         let req_model_str = facts.requested_model.clone();
                         let up_model_str = upstream_model.clone();
                         let slot_id_str = node.node_id.to_string();
                         let acct_id_str = slot_ctx.account_id.to_string();
                         let jev_state_clone = jev_state.clone();
+                        let session_id_clone = effective_pre_session_id.clone();
+                        let req_service_tier_clone = serde_json::from_slice::<Value>(&ctx.raw_body)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("service_tier")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            });
                         let selected_node_key = node.node_key.clone();
                         let risk_principal = RiskPrincipal {
                             api_key_id: Some(ctx.api_key.id.clone()),
@@ -3305,18 +3682,25 @@ impl FailoverRunner {
                                 let _ = lease_guard.release_ok(None, None, quota_hdrs);
                             }
 
+                            let extra_billing = ExtraBillingUsage::default();
                             record_usage_and_billing_standalone(
                                 &auth_store,
                                 &log_sink,
+                                &price_catalog,
+                                observability.as_ref(),
                                 &ctx_clone,
                                 &req_model_str,
                                 &up_model_str,
                                 &slot_id_str,
                                 &acct_id_str,
+                                target_channel,
                                 &usage,
+                                &extra_billing,
                                 true,
                                 effective_cache_ttl,
                                 effective_fast_mode,
+                                req_service_tier_clone.as_deref(),
+                                session_id_clone.as_deref(),
                                 started_at.elapsed().as_millis() as i64,
                                 jev_state_clone.as_deref(),
                             )
@@ -3346,9 +3730,10 @@ impl FailoverRunner {
                             Ok(v) => v,
                             Err(err)
                                 if target_channel == TargetChannel::GeminiCrag
-                                    && is_gemini_upstream_429(
+                                    && is_gemini_ban_eligible_429_message(
                                         err.status,
                                         Some(err.code.as_str()),
+                                        &err.message,
                                     ) =>
                             {
                                 if let Some((guard, _)) = active_lease.take() {
@@ -3421,18 +3806,34 @@ impl FailoverRunner {
                     let (tx, rx) = mpsc::channel::<Bytes>(self.config().stream_channel_capacity);
                     let id_map = draft.id_map.clone();
                     let prev_store = Arc::clone(self.previous_responses());
-                    let record_prev = inbound_proto == WireProtocol::OpenAiResponses;
+                    let record_prev = inbound_proto == WireProtocol::OpenAiResponses
+                        && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesCompact;
                     let base_dirs = shared_flat.directives.clone();
                     let base_items = shared_flat.items.clone();
                     let auth_store = Arc::clone(self.auth_store());
                     let log_sink = Arc::clone(self.log_sink());
                     let pre_dispatch = Arc::clone(self.pre_dispatch());
+                    let price_catalog = Arc::clone(self.price_catalog());
+                    let observability = self.observability().cloned();
                     let ctx_clone = ctx.clone();
                     let req_model_str = facts.requested_model.clone();
                     let up_model_str = upstream_model.clone();
                     let slot_id_str = node.node_id.to_string();
                     let acct_id_str = slot_ctx.account_id.to_string();
                     let jev_state_clone = jev_state.clone();
+                    let session_id_clone = effective_pre_session_id.clone();
+                    let initial_service_tier = decoder
+                        .upstream_service_tier()
+                        .map(|s| s.to_string())
+                        .or_else(|| {
+                            serde_json::from_slice::<Value>(&ctx.raw_body)
+                                .ok()
+                                .and_then(|v| {
+                                    v.get("service_tier")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                })
+                        });
                     let selected_node_key = node.node_key.clone();
                     let risk_principal = RiskPrincipal {
                         api_key_id: Some(ctx.api_key.id.clone()),
@@ -3447,6 +3848,7 @@ impl FailoverRunner {
                     tokio::spawn(async move {
                         let mut restorer = SseRedactionRestorer::new();
                         let mut usage = FlatUsage::default();
+                        let mut extra_billing = ExtraBillingUsage::default();
                         let mut collector = record_prev.then(FlatResultCollector::new);
                         let mut truncated = false;
                         let mut saw_error_event = false;
@@ -3490,6 +3892,7 @@ impl FailoverRunner {
                                                 let mut raw_evs = Vec::new();
                                                 if upstream_is_sse {
                                                     for (ev_name, data) in framer.push_bytes(&chunk) {
+                                                        extra_billing.maybe_merge_raw_str(&data);
                                                         if decoder.decode_chunk(ev_name.as_deref(), &data, &mut raw_evs).is_err() {
                                                             truncated = true;
                                                             break;
@@ -3544,6 +3947,7 @@ impl FailoverRunner {
                             let mut tail_evs = Vec::new();
                             if upstream_is_sse {
                                 for (ev_name, data) in framer.finish_eof() {
+                                    extra_billing.maybe_merge_raw_str(&data);
                                     if decoder
                                         .decode_chunk(ev_name.as_deref(), &data, &mut tail_evs)
                                         .is_err()
@@ -3621,18 +4025,28 @@ impl FailoverRunner {
                             let _ = lease_guard.release_ok(None, None, quota_hdrs);
                         }
 
+                        let final_service_tier = decoder
+                            .upstream_service_tier()
+                            .map(|s| s.to_string())
+                            .or(initial_service_tier);
                         record_usage_and_billing_standalone(
                             &auth_store,
                             &log_sink,
+                            &price_catalog,
+                            observability.as_ref(),
                             &ctx_clone,
                             &req_model_str,
                             &up_model_str,
                             &slot_id_str,
                             &acct_id_str,
+                            target_channel,
                             &usage,
+                            &extra_billing,
                             true,
                             effective_cache_ttl,
                             effective_fast_mode,
+                            final_service_tier.as_deref(),
+                            session_id_clone.as_deref(),
                             started_at.elapsed().as_millis() as i64,
                             jev_state_clone.as_deref(),
                         )
@@ -3863,10 +4277,26 @@ impl FailoverRunner {
                     .model
                     .clone()
                     .unwrap_or_else(|| draft.effective_model().to_owned());
-                let resp = self
+                let mut resp = self
                     .gemini_client()
                     .dispatch_gemini(vm_rec, &outbound, fb_timeout, idle_timeout)
                     .await?;
+                if resp.status == StatusCode::NOT_FOUND
+                    && outbound.endpoint_path.ends_with("/responses/compact")
+                {
+                    // Rolling-upgrade fallback for older craggemini kernels lacking `/responses/compact`:
+                    // `outbound` already carries `x-craggemini-compact: 1`, `x-craggemini-session-ephemeral: 1`,
+                    // cleared tools, and the default compaction prompt.
+                    let mut fallback = outbound;
+                    let prefix = fallback
+                        .endpoint_path
+                        .trim_end_matches("/responses/compact");
+                    fallback.endpoint_path = CompactString::new(format!("{prefix}/messages"));
+                    resp = self
+                        .gemini_client()
+                        .dispatch_gemini(vm_rec, &fallback, fb_timeout, idle_timeout)
+                        .await?;
+                }
                 let dec = GeminiUpstreamEventDecoder::new(
                     Some(slot_ctx.account_id.clone()),
                     upstream_model.clone(),
@@ -4119,25 +4549,35 @@ impl FailoverRunner {
         up_model: &str,
         slot_id: &str,
         account_id: &str,
+        target_channel: TargetChannel,
         usage: &FlatUsage,
+        extra_billing: &ExtraBillingUsage,
         stream: bool,
         cache_ttl: Option<ProtoCacheTtl>,
         fast_mode: bool,
+        service_tier: Option<&str>,
+        session_id: Option<&str>,
         duration_ms: i64,
         jev_state: Option<&str>,
     ) {
         record_usage_and_billing_standalone(
             self.auth_store(),
             self.log_sink(),
+            self.price_catalog(),
+            self.observability(),
             ctx,
             req_model,
             up_model,
             slot_id,
             account_id,
+            target_channel,
             usage,
+            extra_billing,
             stream,
             cache_ttl,
             fast_mode,
+            service_tier,
+            session_id,
             duration_ms,
             jev_state,
         )
@@ -4313,6 +4753,21 @@ async fn hold_until_first_stream_commit(
                         retryable: true,
                         is_context_length_exceeded: false,
                     })?;
+                if let Some(FlatStreamEvent::Error(err)) = buffered
+                    .iter()
+                    .find(|e| matches!(e, FlatStreamEvent::Error(_)))
+                {
+                    if buffered.iter().all(|e| {
+                        matches!(
+                            e,
+                            FlatStreamEvent::MessageStart { .. }
+                                | FlatStreamEvent::KeepAlive
+                                | FlatStreamEvent::Error(_)
+                        )
+                    }) {
+                        return Err(err.clone());
+                    }
+                }
                 if buffered.is_empty() {
                     return Err(CanonicalStreamError {
                         code: CompactString::const_new("upstream_empty_stream"),
@@ -4328,6 +4783,55 @@ async fn hold_until_first_stream_commit(
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct ExtraBillingUsage {
+    web_search_requests: u32,
+    advisor_usage: Vec<AdvisorIterationUsage>,
+    advisor_usage_json: Option<String>,
+    image: Option<ImageUsageInput>,
+    image_usage_json: Option<String>,
+}
+
+impl ExtraBillingUsage {
+    fn maybe_merge_raw_str(&mut self, data: &str) {
+        if !data.contains("web_search_requests")
+            && !data.contains("iterations")
+            && !data.contains("image_gen")
+        {
+            return;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(data) {
+            self.merge_from_json(&val);
+        }
+    }
+
+    fn merge_from_json(&mut self, val: &Value) {
+        let usage_obj = val
+            .get("usage")
+            .or_else(|| val.get("message").and_then(|m| m.get("usage")))
+            .or_else(|| val.get("response").and_then(|r| r.get("usage")));
+        if let Some(u) = usage_obj {
+            if let Some(ws) = u
+                .get("server_tool_use")
+                .and_then(|s| s.get("web_search_requests"))
+                .and_then(Value::as_u64)
+            {
+                self.web_search_requests =
+                    self.web_search_requests.max(ws.min(u32::MAX as u64) as u32);
+            }
+            let adv = advisor_usage_from_iterations_json(u);
+            if !adv.is_empty() {
+                self.advisor_usage_json = serde_json::to_string(&adv).ok();
+                self.advisor_usage = adv;
+            }
+        }
+        if let Some(ig) = val.get("tool_usage").and_then(|t| t.get("image_gen")) {
+            self.image_usage_json = serde_json::to_string(ig).ok();
+            self.image = Some(ImageUsageInput::from_usage_json(ig, None, false));
+        }
+    }
+}
+
 async fn collect_full_response_from_upstream(
     up_stream: &mut UnifiedRawStream,
     decoder: &mut AnyUpstreamDecoder,
@@ -4335,7 +4839,15 @@ async fn collect_full_response_from_upstream(
     origin_account_id: &CompactString,
     upstream_model: &str,
     id_map: &AttemptIdMap,
-) -> Result<(CollectedFlatResponse, Option<CompactString>), CanonicalStreamError> {
+) -> Result<
+    (
+        CollectedFlatResponse,
+        Option<CompactString>,
+        ExtraBillingUsage,
+    ),
+    CanonicalStreamError,
+> {
+    let mut extra_billing = ExtraBillingUsage::default();
     let (raw_events, json_service_tier) = if !upstream_is_sse && !decoder.is_gemini() {
         let bytes = up_stream
             .collect_bounded(MAX_UPSTREAM_JSON_BYTES)
@@ -4347,6 +4859,9 @@ async fn collect_full_response_from_upstream(
                 retryable: true,
                 is_context_length_exceeded: false,
             })?;
+        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+            extra_billing.merge_from_json(&val);
+        }
         decode_nonstreaming_upstream_json(
             decoder.vendor_wire_protocol(),
             Some(origin_account_id),
@@ -4374,6 +4889,7 @@ async fn collect_full_response_from_upstream(
             })?;
             if upstream_is_sse {
                 for (ev_name, data) in framer.push_bytes(&chunk) {
+                    extra_billing.maybe_merge_raw_str(&data);
                     decoder
                         .decode_chunk(ev_name.as_deref(), &data, &mut evs)
                         .map_err(|e| CanonicalStreamError {
@@ -4406,6 +4922,7 @@ async fn collect_full_response_from_upstream(
         }
         if upstream_is_sse {
             for (ev_name, data) in framer.finish_eof() {
+                extra_billing.maybe_merge_raw_str(&data);
                 decoder
                     .decode_chunk(ev_name.as_deref(), &data, &mut evs)
                     .map_err(|e| CanonicalStreamError {
@@ -4472,7 +4989,7 @@ async fn collect_full_response_from_upstream(
             },
         }
     })?;
-    Ok((collected, json_service_tier))
+    Ok((collected, json_service_tier, extra_billing))
 }
 
 fn valid_utf8_prefix_len(buf: &[u8]) -> usize {
@@ -4504,19 +5021,45 @@ fn extract_readable_upstream_error(raw: &str, status: StatusCode) -> String {
     }
 }
 
+fn target_channel_via(ch: TargetChannel) -> &'static str {
+    match ch {
+        TargetChannel::CcNativeCrag => "crag-uds",
+        TargetChannel::CcNativeShm => "shm",
+        TargetChannel::CodexOAuth => "codex-uds",
+        TargetChannel::GeminiCrag => "craggemini",
+        TargetChannel::ApiDirect(_) => "api-direct",
+    }
+}
+
+fn target_channel_auth_method(ch: TargetChannel) -> Option<&'static str> {
+    match ch {
+        TargetChannel::GeminiCrag
+        | TargetChannel::CodexOAuth
+        | TargetChannel::CcNativeCrag
+        | TargetChannel::CcNativeShm => Some("oauth"),
+        TargetChannel::ApiDirect(_) => Some("apikey"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn record_usage_and_billing_standalone(
     auth_store: &Arc<dyn gateway_store::AuthStore>,
     log_sink: &Arc<dyn gateway_store::LogSink>,
+    price_catalog: &Arc<PriceCatalog>,
+    observability: Option<&Arc<dyn gateway_store::SidebandObservabilitySink>>,
     ctx: &UnifiedRequestContext,
     req_model: &str,
     up_model: &str,
     slot_id: &str,
     account_id: &str,
+    target_channel: TargetChannel,
     usage: &FlatUsage,
+    extra_billing: &ExtraBillingUsage,
     stream: bool,
     cache_ttl: Option<ProtoCacheTtl>,
     fast_mode: bool,
+    service_tier: Option<&str>,
+    session_id: Option<&str>,
     duration_ms: i64,
     jev_state: Option<&str>,
 ) {
@@ -4533,7 +5076,8 @@ async fn record_usage_and_billing_standalone(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    let pricing_in = AnthropicPricingInput {
+    let via_str = target_channel_via(target_channel);
+    let pricing_in = UnifiedPricingInput {
         input_tokens: in_tok,
         output_tokens: out_tok,
         cache_read_tokens: cache_read,
@@ -4541,9 +5085,22 @@ async fn record_usage_and_billing_standalone(
         cache_creation_5m_tokens: cache_5m,
         cache_creation_1h_tokens: cache_1h,
         cache_ttl,
-        fast_mode,
+        web_search_requests: extra_billing.web_search_requests,
+        speed: fast_mode.then(|| "fast".to_owned()),
+        service_tier: service_tier.map(str::to_owned),
+        advisor_usage: extra_billing.advisor_usage.clone(),
+        image: extra_billing.image.clone(),
+        channel: PricingChannelContext {
+            via: Some(via_str.to_owned()),
+            auth_method: target_channel_auth_method(target_channel).map(str::to_owned),
+        },
     };
-    let cost = calculate_anthropic_cost(up_model, &pricing_in, ctx.api_key.rate_multiplier);
+    let cost = price_catalog.calculate_cost(
+        up_model,
+        &pricing_in,
+        ctx.api_key.rate_multiplier,
+        now_ms as i64,
+    );
 
     if cost.actual_cost > 0.0 || in_tok > 0 || out_tok > 0 {
         let force_sync = should_force_sync_flush(&ctx.api_key, cost.actual_cost, now_ms);
@@ -4562,7 +5119,7 @@ async fn record_usage_and_billing_standalone(
             .await;
     }
 
-    log_sink.enqueue_usage(UsageLogRow {
+    let usage_row = UsageLogRow {
         id: uuid::Uuid::new_v4().to_string(),
         request_id: ctx.request_id.to_string(),
         created_at: crate::error::format_utc_rfc3339_ms(now_ms),
@@ -4574,25 +5131,55 @@ async fn record_usage_and_billing_standalone(
         upstream_model: Some(up_model.to_owned()),
         stream: Some(i32::from(stream)),
         status: Some(200),
+        upstream_status: Some(200),
         duration_ms: Some(duration_ms),
+        api_key_kind: Some("managed".to_owned()),
         api_key_id: Some(ctx.api_key.id.to_string()),
+        user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
         vm_id: Some(slot_id.to_owned()),
         account_id: Some(account_id.to_owned()),
+        final_account_id: Some(account_id.to_owned()),
+        usage_account_id: Some(account_id.to_owned()),
+        via: Some(via_str.to_owned()),
+        upstream_type: Some(via_str.to_owned()),
+        final_state: Some("completed".to_owned()),
         input_tokens: in_tok as i64,
         output_tokens: out_tok as i64,
         cache_read_tokens: cache_read as i64,
         cache_creation_tokens: Some(cache_total as i64),
         cache_creation_5m_tokens: cost.cache_creation_5m_tokens as i64,
         cache_creation_1h_tokens: cost.cache_creation_1h_tokens as i64,
-        total_cost: Some(cost.total_cost),
-        actual_cost: Some(cost.actual_cost),
-        pricing_model: cost.pricing_model.map(str::to_owned),
-        price_source: cost.price_source.map(str::to_owned),
-        price_version: cost.price_version.map(str::to_owned),
-        rate_multiplier: Some(ctx.api_key.rate_multiplier),
+        web_search_requests: cost.web_search_requests as i32,
+        input_cost: cost.known.then_some(cost.input_cost),
+        output_cost: cost.known.then_some(cost.output_cost),
+        cache_read_cost: cost.known.then_some(cost.cache_read_cost),
+        cache_creation_cost: cost.known.then_some(cost.cache_creation_cost),
+        web_search_cost: cost.known.then_some(cost.web_search_cost),
+        image_cost: cost.known.then_some(cost.image_cost).flatten(),
+        image_usage: extra_billing.image_usage_json.clone(),
+        advisor_cost: cost.known.then_some(cost.advisor_cost).flatten(),
+        advisor_usage: extra_billing.advisor_usage_json.clone(),
+        total_cost: cost.known.then_some(cost.total_cost),
+        actual_cost: cost.known.then_some(cost.actual_cost),
+        pricing_model: Some(cost.db_pricing_model().to_owned()),
+        price_source: cost.known.then_some(cost.price_source).flatten(),
+        price_version: cost.known.then_some(cost.price_version).flatten(),
+        rate_multiplier: Some(cost.effective_rate_multiplier),
+        service_tier: cost.service_tier.clone(),
+        speed: Some(cost.speed.clone()),
+        long_context: Some(i32::from(cost.long_context)),
+        session_id: session_id.map(str::to_owned),
+        scheduler_session_id: session_id.map(str::to_owned),
+        inbound_device_id: ctx.device_id.as_ref().map(|s| s.to_string()),
+        ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
         jev_state: jev_state.map(str::to_owned),
         ..UsageLogRow::default()
-    });
+    };
+    if let Some(obs) = observability {
+        let inbound_val = serde_json::from_slice::<Value>(&ctx.raw_body).ok();
+        emit_sideband_observability(obs, &usage_row, now_ms, inbound_val.as_ref());
+    }
+    log_sink.enqueue_usage(usage_row);
 }
 
 #[cfg(test)]

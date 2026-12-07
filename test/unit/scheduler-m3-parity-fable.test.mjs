@@ -50,8 +50,7 @@ function claudeVm(id, tier, priority) {
 
 async function setup(t, { vms, routing, accounts = {} }) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m3-fable-'))
-  const testDb = await openTestDatabase({ prefix: 'scheduler_fable' })
-  const db = testDb.db
+  const { db, close } = await openTestDatabase({ prefix: 'm3_fable' })
   const state = { vms, routing }
   const accountQuota = {
     repo: { get: (id) => accounts[id] || null, list: () => Object.values(accounts) },
@@ -73,7 +72,7 @@ async function setup(t, { vms, routing, accounts = {} }) {
   })
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    await testDb.close()
+    await close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
   return { runtime, state, accountQuota }

@@ -2192,11 +2192,16 @@ select_rollback_backup() {
   local i
   for ((i=${#candidates[@]}-1; i>=0; i--)); do
     candidate="${candidates[i]}"
-    [ -d "$candidate" ] && [ ! -L "$candidate" ] && [ ! -e "$candidate/snapshot-incomplete" ] || continue
-    if [ -f "$candidate/pre-migrate-meta.env" ] || [ -f "$candidate/.env.bak" ]; then
-      latest="$(realpath -e -- "$candidate")" || return 1
-      break
+    [ -d "$candidate" ] || continue
+    # A newer incomplete attempt may concern a different database. Never
+    # silently fall back to the configuration from an older migration.
+    if [ -L "$candidate" ] || [ -e "$candidate/snapshot-incomplete" ] ||
+       { [ ! -f "$candidate/pre-migrate-meta.env" ] && [ ! -f "$candidate/.env.bak" ]; }; then
+      err "最近一次迁移备份不完整，未回滚；请检查 ${candidate}"
+      return 1
     fi
+    latest="$(realpath -e -- "$candidate")" || return 1
+    break
   done
   [ -n "$latest" ] || { err "没有完整的迁移备份，控制面和配置保持不变"; return 1; }
   if [ -n "$bound" ] && [ "$(realpath -m -- "$bound")" != "$latest" ]; then
@@ -2730,6 +2735,11 @@ cleanup_on_failure() {
   # Never restore a SQLite snapshot while a control plane may still write it.
   if ! stop_control_plane "$MODE" "$BG_ACTIVE"; then
     err "无法停止控制面，未恢复 SQLite；请检查备份目录 ${MIGRATION_BACKUP_DIR}"
+    return 1
+  fi
+  if [ ! -f "$MIGRATION_BACKUP_DIR/catchup-started" ] &&
+     ! verify_plain_rollback_sqlite "$MIGRATION_BACKUP_DIR" "$SRC_SQLITE"; then
+    err "无法核实原 SQLite，控制面保持停止；请检查备份目录 ${MIGRATION_BACKUP_DIR}"
     return 1
   fi
   if ! restore_pre_catchup_sqlite "$SRC_SQLITE" "$MIGRATION_BACKUP_DIR"; then

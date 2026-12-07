@@ -190,6 +190,7 @@ fn is_plan_limit_text(text_lower: &str) -> bool {
         || text_lower.contains("hit your weekly limit")
         || text_lower.contains("hit your 5-hour limit")
         || text_lower.contains("out of extra usage")
+        || text_lower.contains("individual quota reached")
 }
 
 fn is_refusal_text(text_lower: &str) -> bool {
@@ -212,6 +213,10 @@ fn is_license_error_text(text_lower: &str) -> bool {
 
 fn is_overloaded_text(text_lower: &str) -> bool {
     text_lower.contains("overloaded_error") || text_lower.contains("overloaded")
+}
+
+fn is_runtime_queue_full_text(text_lower: &str) -> bool {
+    text_lower.contains("runtime_queue_full") || text_lower.contains("runtime queue is full")
 }
 
 fn has_short_window_zero(headers: &HeaderMap) -> bool {
@@ -431,6 +436,15 @@ pub fn classify_upstream_http_response(
             auth_dead: false,
             refusal: false,
             reason: CompactString::const_new("provider_overloaded"),
+            retry_after_sec: signals.retry_after_sec,
+        },
+        503 if is_runtime_queue_full_text(&text_lower) => UpstreamHttpClassification {
+            error_class: ErrorClass::KernelBusy,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("runtime_queue_full"),
             retry_after_sec: signals.retry_after_sec,
         },
         500..=599 => {

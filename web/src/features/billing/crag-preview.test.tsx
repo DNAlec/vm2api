@@ -253,7 +253,7 @@ describe('access-pass quote preview', () => {
 
   function quoteFrom(html: string) {
     const quote = html.match(
-      /<div aria-label="使用权与扩展槽位报价预览"[\s\S]*?<\/div>/
+      /<div aria-label="一次性授权与扩展槽位报价预览"[\s\S]*?<\/div>/
     )?.[0]
     expect(quote).toBeDefined()
     return quote!
@@ -329,7 +329,7 @@ describe('access-pass quote preview', () => {
       expect(html).toContain(`data-sku="${sku}" data-active="true"`)
       expect(html).not.toContain('data-sku="access_pass"')
       expect(quoteFrom(html)).toContain(`<dd>${amount}</dd>`)
-      expect(quoteFrom(html)).not.toContain('新用户应付（预览）')
+      expect(quoteFrom(html)).not.toContain('新用户首次开通应付（预览）')
     }
   )
 
@@ -396,7 +396,7 @@ describe('access-pass quote preview', () => {
         />
       )
     )
-    expect(quote).toContain('新用户应付（预览）')
+    expect(quote).toContain('新用户首次开通应付（预览）')
     expect(quote).toContain('¥100')
     expect(quote).not.toContain('¥600')
     expect(quote).not.toContain('老用户仅买')
@@ -764,13 +764,17 @@ describe('draft canvas shared presentation', () => {
         onPick={vi.fn()}
       />
     )
-    expect(combinedHtml).toContain('首次开通使用权（一次性门槛）')
+    expect(combinedHtml).toContain('新用户首次必选 · 一次性永久授权')
+    expect(combinedHtml).toContain('一次买断 · 永久有效')
+    expect(combinedHtml).toContain('一次付费 · 永不续费')
+    expect(combinedHtml).toContain('待开通 · 需购买一次性授权')
     expect(combinedHtml).toContain('CRAGGemini 使用权')
     expect(combinedHtml).toContain('¥100')
     expect(combinedHtml).toContain('赠送 2 个槽位 · 30 天有效')
+    expect(combinedHtml).toContain('开通即解锁云端专线一键安装与离线包下载')
     expect(combinedHtml).toContain('¥20')
     expect(combinedHtml).toContain('¥120')
-    expect(combinedHtml).toContain('老用户（豁免门槛）')
+    expect(combinedHtml).toContain('老用户（已享授权豁免）')
     expect(combinedHtml).toContain('支持整单抵扣')
     expect(combinedHtml).toContain('后续续费仅按扩展槽位锁定原价（¥20）计算')
     expect(combinedHtml).toContain('一键切机')
@@ -790,9 +794,10 @@ describe('draft canvas shared presentation', () => {
     )
     expect(passOnlyHtml).toContain('data-sku="access_pass"')
     expect(passOnlyHtml).toContain('data-active="true"')
-    expect(passOnlyHtml).toContain('新用户应付（预览）')
-    expect(passOnlyHtml).toContain('未解锁 · 需先开通使用权门槛（预览）')
-    expect(passOnlyHtml).toContain('前往开通使用权门槛（¥100）')
+    expect(passOnlyHtml).toContain('已选：单独开通一次性授权（¥100）')
+    expect(passOnlyHtml).toContain('新用户首次开通应付（预览）')
+    expect(passOnlyHtml).toContain('未解锁 · 需先开通永久授权（预览）')
+    expect(passOnlyHtml).toContain('立即开通一次性授权（¥100）')
     expect(passOnlyHtml).not.toContain('暂无可购买的套餐')
     expect(passOnlyHtml).not.toMatch(/<button[^>]*>创建订单<\/button>/)
 
@@ -806,13 +811,14 @@ describe('draft canvas shared presentation', () => {
         onPick={vi.fn()}
       />
     )
+    expect(grandfatheredHtml).toContain('已享永久授权（老用户豁免）')
     expect(grandfatheredHtml).toContain('老用户豁免（¥0）')
     expect(grandfatheredHtml).toContain('老用户仅买扩展应付（预览）')
     expect(grandfatheredHtml).toContain('¥20')
     expect(grandfatheredHtml).not.toContain('¥120')
     expect(grandfatheredHtml).toContain('已解锁 · CF 专线（预览）')
-    expect(grandfatheredHtml).not.toContain('首次开通使用权（一次性门槛）')
-    expect(grandfatheredHtml).not.toContain('前往开通使用权门槛')
+    expect(grandfatheredHtml).not.toContain('新用户首次必选 · 一次性永久授权')
+    expect(grandfatheredHtml).not.toContain('立即开通一次性授权')
 
     // Edit mode exposes inline access-pass fields and price focus trigger.
     const editHtml = renderToStaticMarkup(

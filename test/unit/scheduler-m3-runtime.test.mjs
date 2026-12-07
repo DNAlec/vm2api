@@ -154,188 +154,182 @@ function makeApiKeyStore(db) {
   }
 }
 
-async function makeFixtureState() {
-  const testDb = await openTestDatabase({ prefix: 'scheduler_m3' })
-  const db = testDb.db
-  try {
-    const repo = new SchedulerPoolsRepo(db)
+async function makeFixtureState(_tmp) {
+  const { db, pgPool, close } = await openTestDatabase({ prefix: 'm3_rt' })
+  const repo = new SchedulerPoolsRepo(db)
 
-    const vms = [
-      {
-        id: 'vm-c1',
-        name: 'Claude High',
-        kind: 'claude',
-        status: 'running',
-        schedulable: true,
-        policy: { priority: 9, weight: 10, max_concurrency: 2, session_slots: 2 },
-      },
-      {
-        id: 'vm-c2',
-        name: 'Claude Low',
-        kind: 'claude',
-        status: 'running',
-        schedulable: true,
-        policy: { priority: 5, weight: 10, max_concurrency: 2, session_slots: 2 },
-      },
-      {
-        id: 'vm-c-tenant',
-        name: 'Tenant Claude',
-        kind: 'claude',
-        status: 'running',
-        schedulable: true,
-        owner_user_id: 'tenant-1',
-        policy: { priority: 10, weight: 10, max_concurrency: 2, session_slots: 2 },
-      },
-      {
-        id: 'vm-x1',
-        name: 'Codex One',
-        kind: 'codex',
-        status: 'running',
-        schedulable: true,
-        policy: { priority: 7, weight: 10, max_concurrency: 4, session_slots: 4 },
-      },
-      {
-        id: 'vm-c-auto',
-        name: 'Claude Auto 7d Reset',
-        kind: 'claude',
-        status: 'running',
-        schedulable: true,
-        unified: { '7d': { resets_at: new Date(Date.now() + 3 * 86400_000).toISOString() } },
-        policy: { weight: 10, max_concurrency: 2, session_slots: 2 },
-      },
-      {
-        id: 'vm-flat-summary',
-        name: 'Summarized Flat VM',
-        kind: 'claude',
-        status: 'running',
-        schedulable: true,
-        schedule_level_manual: 8,
-        weight: 25,
-        max_concurrency: 6,
-        session_slots: 5,
-        max_rpm: 90,
-        allowed_models: ['claude-opus-4-6'],
-        plan_type: 'max',
-      },
-    ]
+  const vms = [
+    {
+      id: 'vm-c1',
+      name: 'Claude High',
+      kind: 'claude',
+      status: 'running',
+      schedulable: true,
+      policy: { priority: 9, weight: 10, max_concurrency: 2, session_slots: 2 },
+    },
+    {
+      id: 'vm-c2',
+      name: 'Claude Low',
+      kind: 'claude',
+      status: 'running',
+      schedulable: true,
+      policy: { priority: 5, weight: 10, max_concurrency: 2, session_slots: 2 },
+    },
+    {
+      id: 'vm-c-tenant',
+      name: 'Tenant Claude',
+      kind: 'claude',
+      status: 'running',
+      schedulable: true,
+      owner_user_id: 'tenant-1',
+      policy: { priority: 10, weight: 10, max_concurrency: 2, session_slots: 2 },
+    },
+    {
+      id: 'vm-x1',
+      name: 'Codex One',
+      kind: 'codex',
+      status: 'running',
+      schedulable: true,
+      policy: { priority: 7, weight: 10, max_concurrency: 4, session_slots: 4 },
+    },
+    {
+      id: 'vm-c-auto',
+      name: 'Claude Auto 7d Reset',
+      kind: 'claude',
+      status: 'running',
+      schedulable: true,
+      unified: { '7d': { resets_at: new Date(Date.now() + 3 * 86400_000).toISOString() } },
+      policy: { weight: 10, max_concurrency: 2, session_slots: 2 },
+    },
+    {
+      id: 'vm-flat-summary',
+      name: 'Summarized Flat VM',
+      kind: 'claude',
+      status: 'running',
+      schedulable: true,
+      schedule_level_manual: 8,
+      weight: 25,
+      max_concurrency: 6,
+      session_slots: 5,
+      max_rpm: 90,
+      allowed_models: ['claude-opus-4-6'],
+      plan_type: 'max',
+    },
+  ]
 
-    const geminiEnvs = [
-      {
-        id: 'gem-1',
-        name: 'Gemini Env 1',
-        enabled: true,
-        healthy: true,
-        schedulable: true,
-        max_concurrency: 8,
-        max_sessions: 8,
-        models: ['gemini-2.5-pro', 'claude-sonnet-4-5'],
-      },
-    ]
+  const geminiEnvs = [
+    {
+      id: 'gem-1',
+      name: 'Gemini Env 1',
+      enabled: true,
+      healthy: true,
+      schedulable: true,
+      max_concurrency: 8,
+      max_sessions: 8,
+      models: ['gemini-2.5-pro', 'claude-sonnet-4-5'],
+    },
+  ]
 
-    const endpoints = [
-      {
-        id: 'ep-1',
-        name: 'Anthropic Direct',
-        protocol: 'anthropic',
-        kind: 'claude',
-        disabled: false,
-        priority: 6,
-        weight: 10,
-        max_concurrency: 10,
-        api_key_entries: [{ id: 'k1', disabled: false }],
-      },
-    ]
+  const endpoints = [
+    {
+      id: 'ep-1',
+      name: 'Anthropic Direct',
+      protocol: 'anthropic',
+      kind: 'claude',
+      disabled: false,
+      priority: 6,
+      weight: 10,
+      max_concurrency: 10,
+      api_key_entries: [{ id: 'k1', disabled: false }],
+    },
+  ]
 
-    const poolAnth = repo.insert({
-      id: 'pool_anth0001',
-      name: 'Anthropic Zero Inject',
-      slug: 'anth-zero',
-      provider_scope: 'anthropic',
-      system_prompt_mode: 'zero_inject',
-    })
-    repo.setMembers(poolAnth.id, [
-      { node_type: 'claude_vm', node_id: 'vm-c1', enabled: true, member_role: 'active', member_order: 0 },
-      { node_type: 'claude_vm', node_id: 'vm-c2', enabled: true, member_role: 'active', member_order: 1 },
-      { node_type: 'claude_vm', node_id: 'vm-c-tenant', enabled: true, member_role: 'active', member_order: 2 },
-    ])
+  const poolAnth = repo.insert({
+    id: 'pool_anth0001',
+    name: 'Anthropic Zero Inject',
+    slug: 'anth-zero',
+    provider_scope: 'anthropic',
+    system_prompt_mode: 'zero_inject',
+  })
+  repo.setMembers(poolAnth.id, [
+    { node_type: 'claude_vm', node_id: 'vm-c1', enabled: true, member_role: 'active', member_order: 0 },
+    { node_type: 'claude_vm', node_id: 'vm-c2', enabled: true, member_role: 'active', member_order: 1 },
+    { node_type: 'claude_vm', node_id: 'vm-c-tenant', enabled: true, member_role: 'active', member_order: 2 },
+  ])
 
-    const poolDowngrade = repo.insert({
-      id: 'pool_down0001',
-      name: 'JEV Downgrade Pool',
-      slug: 'jev-downgrade',
-      provider_scope: 'api',
-      pool_role: 'downgrade',
-      system_prompt_mode: 'passthrough',
-    })
-    repo.setMembers(poolDowngrade.id, [
-      { node_type: 'api_endpoint', node_id: 'ep-1', enabled: true, member_role: 'active', member_order: 0 },
-    ])
+  const poolDowngrade = repo.insert({
+    id: 'pool_down0001',
+    name: 'JEV Downgrade Pool',
+    slug: 'jev-downgrade',
+    provider_scope: 'api',
+    pool_role: 'downgrade',
+    system_prompt_mode: 'passthrough',
+  })
+  repo.setMembers(poolDowngrade.id, [
+    { node_type: 'api_endpoint', node_id: 'ep-1', enabled: true, member_role: 'active', member_order: 0 },
+  ])
 
-    const poolOpenai = repo.insert({
-      id: 'pool_codex001',
-      name: 'OpenAI Codex Pool',
-      slug: 'openai-codex',
-      provider_scope: 'openai',
-      system_prompt_mode: 'passthrough',
-    })
-    repo.setMembers(poolOpenai.id, [
-      { node_type: 'codex_vm', node_id: 'vm-x1', enabled: true, member_role: 'active', member_order: 0 },
-    ])
+  const poolOpenai = repo.insert({
+    id: 'pool_codex001',
+    name: 'OpenAI Codex Pool',
+    slug: 'openai-codex',
+    provider_scope: 'openai',
+    system_prompt_mode: 'passthrough',
+  })
+  repo.setMembers(poolOpenai.id, [
+    { node_type: 'codex_vm', node_id: 'vm-x1', enabled: true, member_role: 'active', member_order: 0 },
+  ])
 
-    const poolGoogle = repo.insert({
-      id: 'pool_goog0001',
-      name: 'Google Gemini Pool',
-      slug: 'google-gemini',
-      provider_scope: 'google',
-      system_prompt_mode: 'passthrough',
-    })
-    repo.setMembers(poolGoogle.id, [
-      { node_type: 'gemini_env', node_id: 'gem-1', enabled: true, member_role: 'active', member_order: 0 },
-    ])
+  const poolGoogle = repo.insert({
+    id: 'pool_goog0001',
+    name: 'Google Gemini Pool',
+    slug: 'google-gemini',
+    provider_scope: 'google',
+    system_prompt_mode: 'passthrough',
+  })
+  repo.setMembers(poolGoogle.id, [
+    { node_type: 'gemini_env', node_id: 'gem-1', enabled: true, member_role: 'active', member_order: 0 },
+  ])
 
-    const strictKey = seedKey(db, 'key-strict', {
-      pool_binding_mode: 'strict_pool',
-      default_pool_id: poolAnth.id,
-    })
-    repo.setKeyBindings(strictKey.id, [poolAnth.id], { defaultPoolId: poolAnth.id, bindingMode: 'strict_pool' })
+  const strictKey = seedKey(db, 'key-strict', {
+    pool_binding_mode: 'strict_pool',
+    default_pool_id: poolAnth.id,
+  })
+  repo.setKeyBindings(strictKey.id, [poolAnth.id], { defaultPoolId: poolAnth.id, bindingMode: 'strict_pool' })
 
-    const tenantKey = seedKey(db, 'key-tenant', {
-      owner_id: 'tenant-1',
-      permission_tier: 'tenant',
-      pool_binding_mode: 'strict_pool',
-      default_pool_id: poolAnth.id,
-    })
-    repo.setKeyBindings(tenantKey.id, [poolAnth.id], { defaultPoolId: poolAnth.id, bindingMode: 'strict_pool' })
+  const tenantKey = seedKey(db, 'key-tenant', {
+    owner_id: 'tenant-1',
+    permission_tier: 'tenant',
+    pool_binding_mode: 'strict_pool',
+    default_pool_id: poolAnth.id,
+  })
+  repo.setKeyBindings(tenantKey.id, [poolAnth.id], { defaultPoolId: poolAnth.id, bindingMode: 'strict_pool' })
 
-    const legacyKey = seedKey(db, 'key-legacy', {
-      pool_binding_mode: 'legacy_scope',
-    })
+  const legacyKey = seedKey(db, 'key-legacy', {
+    pool_binding_mode: 'legacy_scope',
+  })
 
-    return {
-      db,
-      close: () => testDb.close(),
-      pgPool: testDb.pgPool,
-      repo,
-      vms,
-      geminiEnvs,
-      endpoints,
-      poolAnth,
-      poolDowngrade,
-      poolOpenai,
-      poolGoogle,
-      strictKey,
-      tenantKey,
-      legacyKey,
-    }
-  } catch (error) {
-    await testDb.close()
-    throw error
+  return {
+    db,
+    pgPool,
+    close,
+    repo,
+    vms,
+    geminiEnvs,
+    endpoints,
+    poolAnth,
+    poolDowngrade,
+    poolOpenai,
+    poolGoogle,
+    strictKey,
+    tenantKey,
+    legacyKey,
   }
 }
 
 test('M3 runtime: snapshot compilation, virtual legacy pools, tenant isolation, JEV downgrade & hot syncConfigNow', async (t) => {
   const tmp = makeTempDir('vm2api-m3-snap-')
-  const fx = await makeFixtureState()
+  const fx = await makeFixtureState(tmp)
   const runtime = createSchedulerRuntime({
     getDb: () => fx.db,
     getVms: () => fx.vms,
@@ -547,7 +541,7 @@ test('M3 runtime: snapshot compilation, virtual legacy pools, tenant isolation, 
 
 test('M3 runtime: telemetry updates do NOT bump config_version and respect quota/external_in_flight/active_hours', async (t) => {
   const tmp = makeTempDir('vm2api-m3-telem-')
-  const fx = await makeFixtureState()
+  const fx = await makeFixtureState(tmp)
   let extLoad = {}
   const runtime = createSchedulerRuntime({
     getDb: () => fx.db,
@@ -621,7 +615,7 @@ test('M3 runtime: telemetry updates do NOT bump config_version and respect quota
 
 test('M3 runtime: Leader 1s drain & shutdown flush vs Standby zero-write + promoteToLeader', async (t) => {
   const tmp = makeTempDir('vm2api-m3-drain-')
-  const fx = await makeFixtureState()
+  const fx = await makeFixtureState(tmp)
 
   // 1. Standby mode MUST forbid /persistence/drain and perform zero DB writes
   const standbyRt = createSchedulerRuntime({
@@ -705,7 +699,7 @@ test('M3 runtime: Leader 1s drain & shutdown flush vs Standby zero-write + promo
 
 test('M3 runtime + Panel routes: Explain (non-blocking SessionGate), Unrest, Reset Sticky, Sticky CRUD, SSE events & 409', async (t) => {
   const tmp = makeTempDir('vm2api-m3-panel-')
-  const fx = await makeFixtureState()
+  const fx = await makeFixtureState(tmp)
   const runtime = createSchedulerRuntime({
     getDb: () => fx.db,
     getVms: () => fx.vms,
@@ -966,7 +960,7 @@ test('M3 runtime + Panel routes: Explain (non-blocking SessionGate), Unrest, Res
 
 test('M3 runtime: sidecar SIGKILL recovers <300ms and hard-down returns strict 503 scheduler_unavailable', async (t) => {
   const tmp = makeTempDir('vm2api-m3-crash-')
-  const fx = await makeFixtureState()
+  const fx = await makeFixtureState(tmp)
 
   // 1. Crash recovery <300ms
   const runtime = createSchedulerRuntime({
@@ -1056,9 +1050,7 @@ test('M3 runtime: sidecar SIGKILL recovers <300ms and hard-down returns strict 5
 })
 
 test('M3 zombie cleanup: AccountsRepo & AccountRuntimeRepo stop writing account_groups while groups 2-row table stays intact', async () => {
-  const tmp = makeTempDir('vm2api-m3-zombie-')
-  const testDb = await openTestDatabase({ prefix: 'scheduler_m3' })
-  const db = testDb.db
+  const { db, close } = await openTestDatabase({ prefix: 'm3_zombie' })
   try {
     const groupsRepo = new GroupsRepo(db)
     const groups = groupsRepo.list()
@@ -1076,8 +1068,7 @@ test('M3 zombie cleanup: AccountsRepo & AccountRuntimeRepo stop writing account_
     assert.equal(runtimeRepo.get('acc-2')?.vm_id, 'vm-2')
     assert.equal(accountsRepo.remove('acc-1'), true)
   } finally {
-    await testDb.close()
-    fs.rmSync(tmp, { recursive: true, force: true })
+    await close()
   }
 })
 
@@ -1090,10 +1081,9 @@ test('M3 review fixes: dotted protocol inferModelFamily, panel JEV/refusal-guard
 
   // M1: PUT /api/panel/refusal-guards & PUT /api/panel/jev-intercept trigger schedulerRuntime.syncConfigNow
   const tmp = makeTempDir('vm2api-m3-jev-sync-')
-  const testDb = await openTestDatabase({ prefix: 'scheduler_panel_sync', global: true })
-  const db = testDb.db
+  const { db, close } = await openTestDatabase({ prefix: 'm3_jev_sync', global: true })
   t.after(async () => {
-    await testDb.close()
+    await close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
 
@@ -1269,7 +1259,7 @@ test('M3 security: data-plane error mapping strips DecisionExplain from public c
 
   // 3. Admin-authenticated POST /api/panel/scheduler/explain STILL returns full order/excluded/prompt_policy
   const tmp = makeTempDir('vm2api-m3-sec-panel-')
-  const fx = await makeFixtureState()
+  const fx = await makeFixtureState(tmp)
   t.after(async () => {
     await fx.close()
     fs.rmSync(tmp, { recursive: true, force: true })
@@ -1315,7 +1305,7 @@ test('M3 security: request_id is isolated by authorization scope and data planes
   // 1. Real Rust kin-scheduler: colliding requestId across tenants / scopes MUST NOT share lease_id or node_key,
   //    while identical caller + scope + requestId still hits Rust 60s idempotency cache.
   const tmp = makeTempDir('vm2api-m3-reqid-')
-  const fx = await makeFixtureState()
+  const fx = await makeFixtureState(tmp)
   const runtime = createSchedulerRuntime({
     getDb: () => fx.db,
     getVms: () => fx.vms,
@@ -1536,7 +1526,7 @@ test('resolveGlobalPromptPolicy maps persona_preset, crag_persona_preset, and pe
 
 test('M3 runtime: default Anthropic pool inherits global official policy and snapshot fallback is provider-aware', async (t) => {
   const tmp = makeTempDir('vm2api-m3-inherit-')
-  const fx = await makeFixtureState()
+  const fx = await makeFixtureState(tmp)
 
   // Default-created Anthropic pool (no explicit system_prompt_mode) -> inherit_global
   const defaultAnth = fx.repo.insert({
@@ -1550,7 +1540,7 @@ test('M3 runtime: default Anthropic pool inherits global official policy and sna
     { node_type: 'claude_vm', node_id: 'vm-c1', enabled: true, member_role: 'active', member_order: 0 },
   ])
 
-  // Simulate empty system_prompt_mode rows directly in the database to exercise snapshot fallback
+  // Simulate empty system_prompt_mode rows directly in SQLite to exercise snapshot fallback
   const now = new Date().toISOString()
   fx.db
     .prepare(
@@ -1611,14 +1601,14 @@ test('M3 runtime: default Anthropic pool inherits global official policy and sna
 
 test('M3 runtime + DailySessionGate: telemetry new_sessions_blocked, race retry to 2nd VM, commit vs release, bypasses, and 429 FailoverRunner mapping', async (t) => {
   const tmp = makeTempDir('vm2api-m3-dsg-')
-  const fx = await makeFixtureState()
+  const fx = await makeFixtureState(tmp)
   const gateConfig = {
     enabled: true,
     reset_timezone: 'UTC',
     tier_limits: { default: 1, pro: 1, max_5x: 1, max_20x: 1, team: 1, enterprise: 1 },
   }
-  const dailySessionGate = createDailySessionGate({ config: gateConfig, db: fx.db, pgPool: fx.pgPool })
-  await dailySessionGate.hydrateAsync()
+  const dailySessionGate = createDailySessionGate({ config: gateConfig, db: fx.db })
+  dailySessionGate.hydrate()
 
   const runtime = createSchedulerRuntime({
     getDb: () => fx.db,
@@ -1834,7 +1824,7 @@ test('M3 runtime + DailySessionGate: telemetry new_sessions_blocked, race retry 
 
 test('M3 runtime + DailySessionGate M4: failed hydration returns 503 daily_session_gate_unavailable and auto-recovers once DB returns', async (t) => {
   const tmp = makeTempDir('vm2api-m3-dsg-m4-')
-  const fx = await makeFixtureState()
+  const fx = await makeFixtureState(tmp)
   let dbDown = true
   const committedRows = []
   const fakePgPool = {
@@ -1950,7 +1940,7 @@ test('M3 runtime + DailySessionGate M4: failed hydration returns 503 daily_sessi
 
 test('M3 runtime + DailySessionGate: concurrent duplicate-session pre-commit release has zero leak & shared-account sibling telemetry pushes together', async (t) => {
   const tmp = makeTempDir('vm2api-m3-dsg-sib-')
-  const fx = await makeFixtureState()
+  const fx = await makeFixtureState(tmp)
   // Share account_uuid between vm-c1 and vm-c2 to verify sibling telemetry push
   fx.vms[0].claude = { ...(fx.vms[0].claude || {}), account_uuid: 'acc-shared-sib', subscription_type: 'pro' }
   fx.vms[1].claude = { ...(fx.vms[1].claude || {}), account_uuid: 'acc-shared-sib', subscription_type: 'pro' }
@@ -1960,8 +1950,8 @@ test('M3 runtime + DailySessionGate: concurrent duplicate-session pre-commit rel
     reset_timezone: 'UTC',
     tier_limits: { default: 1, pro: 1, max_5x: 1, max_20x: 1, team: 1, enterprise: 1 },
   }
-  const dailySessionGate = createDailySessionGate({ config: gateConfig, db: fx.db, pgPool: fx.pgPool })
-  await dailySessionGate.hydrateAsync()
+  const dailySessionGate = createDailySessionGate({ config: gateConfig, db: fx.db })
+  dailySessionGate.hydrate()
 
   const enqueuedTelemetry = []
   let leaseSeq = 0
@@ -2042,7 +2032,7 @@ test('M3 runtime + DailySessionGate: releasing daily reservation preserves activ
   // Part A (Major 7): active 5h/7d quota guard in `continuing` band must NOT be cleared on daily reservation release
   {
     const tmp = makeTempDir('vm2api-m3-dsg-qguard-')
-    const fx = await makeFixtureState()
+    const fx = await makeFixtureState(tmp)
     fx.vms[0].claude = { ...(fx.vms[0].claude || {}), account_uuid: 'acc-qguard-1', subscription_type: 'pro' }
     const gateConfig = { enabled: true, reset_timezone: 'UTC', tier_limits: { default: 1, pro: 1 } }
     const dailySessionGate = createDailySessionGate({ config: gateConfig, db: fx.db, pgPool: fx.pgPool })
@@ -2129,7 +2119,7 @@ test('M3 runtime + DailySessionGate: releasing daily reservation preserves activ
   // Part B (Major 5): cross-day committed session resumes through real kin-scheduler even when today is capped
   {
     const tmp = makeTempDir('vm2api-m3-dsg-xday-')
-    const fx = await makeFixtureState()
+    const fx = await makeFixtureState(tmp)
     const gateConfig = {
       enabled: true,
       reset_timezone: 'UTC',
@@ -2141,14 +2131,7 @@ test('M3 runtime + DailySessionGate: releasing daily reservation preserves activ
       .prepare(
         'INSERT INTO vm_daily_session_creations (platform, account_key, day_key, session_id, vm_id, created_at) VALUES (?, ?, ?, ?, ?, ?)',
       )
-      .run(
-        'anthropic',
-        accKey,
-        new Date(yesterdayMs).toISOString().slice(0, 10),
-        '550e8400-e29b-41d4-a716-446655440401',
-        fx.vms[0].id,
-        yesterdayMs,
-      )
+      .run('anthropic', accKey, '2026-11-30', '550e8400-e29b-41d4-a716-446655440401', fx.vms[0].id, yesterdayMs)
 
     const dailySessionGate = createDailySessionGate({ config: gateConfig, db: fx.db, pgPool: fx.pgPool })
     await dailySessionGate.hydrateAsync()
@@ -2242,7 +2225,7 @@ test('server.mjs production wiring instantiates, hydrates, and injects dailySess
 
 test('M3 runtime: persisted pool required_runtime_capabilities syncs to Rust Stage 0 admission', async (t) => {
   const tmp = makeTempDir('vm2api-m3-reqcaps-')
-  const fx = await makeFixtureState()
+  const fx = await makeFixtureState(tmp)
   fx.vms[0].runtime_capabilities = { os_kvm_native_smbios: false }
   fx.vms[1].runtime_capabilities = { os_kvm_native_smbios: true }
 
@@ -2300,8 +2283,7 @@ test('M3 runtime: persisted pool required_runtime_capabilities syncs to Rust Sta
 test('M3 runtime L2-16: Gemini telemetry sends quota_util_5h_pct, race-window exhaustion switches to healthy sibling, and throws gemini_quota_exhausted when none remain', async (t) => {
   const binPath = process.env.KIN_SCHEDULER_BIN || path.resolve(process.cwd(), 'bin/kin-scheduler')
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-m3-gem-race-'))
-  const testDb = await openTestDatabase({ prefix: 'scheduler_m3' })
-  const db = testDb.db
+  const { db, close } = await openTestDatabase({ prefix: 'm3_gem_race' })
 
   let phase = 'healthy'
   let phaseAfterAcquire = null
@@ -2366,7 +2348,7 @@ test('M3 runtime L2-16: Gemini telemetry sends quota_util_5h_pct, race-window ex
 
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    await testDb.close()
+    await close()
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
 
@@ -2411,8 +2393,7 @@ test('M3 runtime L2-16: Gemini telemetry sends quota_util_5h_pct, race-window ex
 
 test('M3 runtime: a Gemini permanent ban survives healthy account checks and a restart until an operator lifts it', async (t) => {
   const tmpDir = makeTempDir('vm2api-m3-gem-ban-')
-  const testDb = await openTestDatabase({ prefix: 'scheduler_m3' })
-  const db = testDb.db
+  const { db, close: closeBan } = await openTestDatabase({ prefix: 'm3_gem_ban' })
   const environment = {
     id: 'gem-ban',
     enabled: true,
@@ -2426,7 +2407,7 @@ test('M3 runtime: a Gemini permanent ban survives healthy account checks and a r
   const runtimes = []
   t.after(async () => {
     for (const rt of runtimes) await rt.shutdown({ drain: false, stopProcess: true })
-    await testDb.close()
+    await closeBan()
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
   const boot = async (name) => {
@@ -2556,8 +2537,7 @@ test('M3 runtime: a Gemini permanent ban survives healthy account checks and a r
 
 test('M3 runtime: affinity notes say why a conversation left its bound account', async (t) => {
   const tmpDir = makeTempDir('vm2api-m3-move-')
-  const testDb = await openTestDatabase({ prefix: 'scheduler_m3' })
-  const db = testDb.db
+  const { db, close } = await openTestDatabase({ prefix: 'm3_move' })
   const envs = new Map()
   const reset = () => {
     for (const [id, schedule_level] of [
@@ -2598,7 +2578,7 @@ test('M3 runtime: affinity notes say why a conversation left its bound account',
   })
   t.after(async () => {
     await runtime.shutdown({ drain: false, stopProcess: true })
-    await testDb.close()
+    await close()
     fs.rmSync(tmpDir, { recursive: true, force: true })
   })
   await runtime.start({ waitMs: 5_000, startLoops: false })
@@ -2649,7 +2629,7 @@ test('M3 runtime: affinity notes say why a conversation left its bound account',
 
 test('M3 runtime L2-17: /internal/v1/live feeds PoolScheduler.seatSnapshot with active sessions, schedule_rank, and zero seats_grace/conc_waiting', async (t) => {
   const tmp = makeTempDir('vm2api-m3-live-seats-')
-  const fx = await makeFixtureState()
+  const fx = await makeFixtureState(tmp)
   const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')
 
   const runtime = createSchedulerRuntime({
@@ -2707,7 +2687,7 @@ test('M3 runtime L2-17: /internal/v1/live feeds PoolScheduler.seatSnapshot with 
 
 test('M3 runtime: global persona_preset=custom propagates through Rust snapshot and acquireNode without folding to official', async (t) => {
   const tmp = makeTempDir('vm2api-m3-custom-')
-  const fx = await makeFixtureState()
+  const fx = await makeFixtureState(tmp)
 
   const defaultAnth = fx.repo.insert({
     id: 'pool_anth_custom_inh',
@@ -2765,7 +2745,7 @@ test('M3 runtime: global persona_preset=custom propagates through Rust snapshot 
 
 test('M3 runtime: __virtual_gemini__ disables machine stickiness and honors routing.gemini.sticky across 3 equal-tier accounts', async (t) => {
   const tmp = makeTempDir('vm2api-m3-gem-virtual-')
-  const fx = await makeFixtureState()
+  const fx = await makeFixtureState(tmp)
   new SettingsRepo(fx.db).set('gemini_slot_prefs', {
     'gem-01': { slot_code: 'g-01', slot_seq: 1, schedule_level: 10 },
     'gem-05': { slot_code: 'g-05', slot_seq: 5, schedule_level: 10 },
@@ -2836,4 +2816,189 @@ test('M3 runtime: __virtual_gemini__ disables machine stickiness and honors rout
     await runtime.releaseLease(acq.lease_id, 'ok')
   }
   assert.deepEqual([...picked].sort(), ['gem-01', 'gem-05', 'gem-06'])
+})
+
+test('M3 runtime: sticky_reset_watermarks survive cold restart bootstrap and telemetry diff tracking stays coherent across daily gate, failed push, and re-bootstrap', async (t) => {
+  const tmp = makeTempDir('vm2api-m3-wm-diff-')
+  const fx = await makeFixtureState(tmp)
+  const defaultAnth = fx.repo.insert({
+    id: 'pool_anth_wm_restart',
+    name: 'Anthropic Watermark Restart',
+    slug: 'anth-wm-restart',
+    provider_scope: 'anthropic',
+    session_sticky_enabled: true,
+  })
+  fx.repo.setMembers(defaultAnth.id, [
+    { node_type: 'claude_vm', node_id: 'vm-c1', enabled: true, member_role: 'active', member_order: 0 },
+  ])
+
+  // 1. Real kin-scheduler cold restart preserves sticky_reset_watermarks -> reset_generation >= 1
+  const mkRealRuntime = (tag) =>
+    createSchedulerRuntime({
+      getDb: () => fx.db,
+      getVms: () => fx.vms,
+      getRoutingConfig: () => ({ pool: { strategy: 'sticky' } }),
+      apiKeyStore: makeApiKeyStore(fx.db),
+      apiEndpointStore: { listRaw: () => [] },
+      geminiScheduler: { listEnvironments: () => [] },
+      telemetryIntervalMs: 0,
+      clientOptions: {
+        binPath: BIN_PATH,
+        dataDir: tmp,
+        socketPath: path.join(tmp, `${tag}.sock`),
+        tokenPath: path.join(tmp, `${tag}.token`),
+        capFile: path.join(tmp, `${tag}.cap.json`),
+      },
+    })
+
+  const rt1 = mkRealRuntime('wm1')
+  let rt2 = null
+  t.after(async () => {
+    await rt1.shutdown({ drain: false, stopProcess: true }).catch(() => {})
+    if (rt2) await rt2.shutdown({ drain: false, stopProcess: true }).catch(() => {})
+    await fx.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  })
+
+  await rt1.start({ waitMs: 5_000, startLoops: false })
+  const sessId = '550e8400-e29b-41d4-a716-446655440999'
+  const firstAcq = await rt1.acquireNode({
+    originPoolId: defaultAnth.id,
+    apiKeyKind: 'master',
+    model: 'claude-sonnet-4-6',
+    protocol: 'anthropic',
+    sessionId: sessId,
+  })
+  assert.equal(Number(firstAcq.reset_generation || 0), 0)
+  await rt1.commitLease(firstAcq.lease_id)
+  await rt1.releaseLease(firstAcq.lease_id, 'ok')
+
+  const delRes = await rt1.deleteSticky({
+    pool_id: defaultAnth.id,
+    scope_kind: 'session',
+    session_id: sessId,
+    record_reset: true,
+  })
+  assert.ok(delRes.deleted >= 1)
+  await rt1.shutdown({ drain: true, stopProcess: true })
+
+  rt2 = mkRealRuntime('wm2')
+  await rt2.start({ waitMs: 5_000, startLoops: false })
+  const afterRestartAcq = await rt2.acquireNode({
+    originPoolId: defaultAnth.id,
+    apiKeyKind: 'master',
+    model: 'claude-sonnet-4-6',
+    protocol: 'anthropic',
+    sessionId: sessId,
+  })
+  assert.equal(
+    Number(afterRestartAcq.reset_generation),
+    1,
+    'bootstrap must hydrate persisted sticky_reset_watermarks into real kin-scheduler',
+  )
+  await rt2.releaseLease(afterRestartAcq.lease_id, 'ok')
+
+  // 1b. Real kin-scheduler SIGKILL crash auto-recovery re-hydrates watermarks AND resets telemetry diff cache
+  const seededDiff = await rt2.pushTelemetryNow(null, { diff: true })
+  assert.ok(seededDiff.updated >= 1)
+  const unchangedBeforeCrash = await rt2.pushTelemetryNow(null, { diff: true })
+  assert.equal(unchangedBeforeCrash.skipped, 'unchanged')
+  const oldPid = rt2.client.pid
+  assert.ok(oldPid > 0)
+  process.kill(oldPid, 'SIGKILL')
+  await new Promise((r) => setTimeout(r, 30))
+  const afterCrashAcq = await rt2.acquireNode({
+    originPoolId: defaultAnth.id,
+    apiKeyKind: 'master',
+    model: 'claude-sonnet-4-6',
+    protocol: 'anthropic',
+    sessionId: sessId,
+  })
+  assert.notEqual(rt2.client.pid, oldPid)
+  assert.equal(Number(afterCrashAcq.reset_generation), 1)
+  await rt2.releaseLease(afterCrashAcq.lease_id, 'ok')
+  const afterCrashDiff = await rt2.pushTelemetryNow(null, { diff: true })
+  assert.ok(afterCrashDiff.updated >= 1, 'post-SIGKILL re-bootstrap onCommitted must reset telemetry diff cache')
+
+  // 2. Telemetry diff cache coherency: failed push ({ ok: false }) and daily_sessions_used rollback
+  let pushShouldFail = true
+  const pushedPayloads = []
+  let dailyUsed = 0
+  const mockClient = {
+    stopped: false,
+    async start() {
+      return { ok: true }
+    },
+    async shutdown() {
+      return { ok: true }
+    },
+    enqueueTelemetry(updates) {
+      pushedPayloads.push({ via: 'enqueue', updates })
+    },
+    async pushTelemetry(updates) {
+      if (pushShouldFail) return { ok: false, updated: 0 }
+      pushedPayloads.push({ via: 'push', updates })
+      return { ok: true, updated: Array.isArray(updates) ? updates.length : 0 }
+    },
+    async acquire() {
+      return {
+        lease_id: 'lease-daily-1',
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-c1', node_key: 'claude_vm:vm-c1' },
+        Continuing: false,
+        selection_reason: 'fresh',
+      }
+    },
+    async commit() {
+      return { ok: true }
+    },
+  }
+  const dailyGateStub = {
+    getConfig: () => ({ enabled: true, limit: 10 }),
+    statusForVm: () => ({ used: dailyUsed, limit: 10, blocked: false }),
+    reserveForVm: () => ({ ok: true }),
+    commitReservation: () => {
+      dailyUsed = 1
+    },
+    releaseReservation: () => {},
+  }
+  const diffRt = createSchedulerRuntime({
+    client: mockClient,
+    getDb: () => null,
+    getVms: () => [fx.vms[0]],
+    getRoutingConfig: () => ({}),
+    apiKeyStore: { getById: () => null },
+    apiEndpointStore: { listRaw: () => [] },
+    geminiScheduler: { listEnvironments: () => [] },
+    dailySessionGate: dailyGateStub,
+    telemetryIntervalMs: 0,
+  })
+  await diffRt.start({ startLoops: false })
+
+  // 2a. Failed pushTelemetry ({ ok: false }) must not populate #lastPushedTelemetryByKey
+  const failedRes = await diffRt.pushTelemetryNow(null, { diff: true })
+  assert.equal(failedRes.ok, false)
+  pushShouldFail = false
+  const recoveredRes = await diffRt.pushTelemetryNow(null, { diff: true })
+  assert.equal(recoveredRes.ok, true)
+  assert.equal(recoveredRes.updated, 1, 'next diff push after failed push must not skip as unchanged')
+
+  // 2b. commitLease -> #pushDailySessionsUsedTelemetry invalidates diff cache even if dailyUsed resets back to 0
+  pushedPayloads.length = 0
+  await diffRt.acquireNode({
+    originPoolId: VIRTUAL_POOL_IDS.claude,
+    apiKeyKind: 'master',
+    model: 'claude-sonnet-4-6',
+    protocol: 'anthropic',
+    sessionId: '550e8400-e29b-41d4-a716-446655440998',
+  })
+  await diffRt.commitLease('lease-daily-1')
+  assert.equal(
+    pushedPayloads.some((p) => p.via === 'enqueue'),
+    true,
+  )
+  dailyUsed = 0
+  const rollbackRes = await diffRt.pushTelemetryNow(null, { diff: true })
+  assert.equal(rollbackRes.updated, 1, 'rollback to pre-commit daily_sessions_used=0 must push instead of skipping')
+
+  await diffRt.shutdown({ drain: false, stopProcess: false })
 })

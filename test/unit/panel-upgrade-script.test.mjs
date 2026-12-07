@@ -7,7 +7,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
 
+import { resolveDrainTimeoutMs } from '../../src/lib/http/graceful-shutdown.mjs'
+
 const exec = promisify(execFile)
+const composePath = path.resolve(import.meta.dirname, '../../docker-compose.yml')
 const script = path.resolve(import.meta.dirname, '../../scripts/panel-upgrade.sh')
 
 const FAKE_DOCKER = String.raw`#!/usr/bin/env node
@@ -106,6 +109,7 @@ async function runUpgrade({
   conflictingCompose = false,
   projectEnvFiles = [],
   tag = 'v1.2.7',
+  dotEnvExtra = '',
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-upgrade space-'))
   const bin = path.join(root, 'fake-bin')
@@ -186,7 +190,7 @@ process.exit(r.status ?? 1)
       fs.symlinkSync('config/production.env', path.join(root, '.env'))
       fs.writeFileSync(path.join(root, '.env.bak'), 'existing operator backup\n')
     }
-    fs.writeFileSync(path.join(root, '.env'), initialEnv ?? 'VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.2.6\n')
+    fs.writeFileSync(path.join(root, '.env'), initialEnv ?? `VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.2.6\n${dotEnvExtra}`)
     if (envDirectoryChange) {
       for (const dir of ['profiles', 'tenant one', 'tenant two']) fs.mkdirSync(path.join(root, dir))
       fs.symlinkSync('profiles/current', path.join(root, 'active'))
@@ -338,6 +342,12 @@ test('source upgrade builds the backend, preserves overrides, recreates it, and 
   const up = result.calls.find((args) => args.includes('up'))
   assert.ok(up.includes('--force-recreate'))
   assert.ok(up.includes('--no-deps'))
+  const timeoutIdx = up.indexOf('-t')
+  assert.ok(
+    timeoutIdx !== -1,
+    'panel upgrade must pass an explicit stop timeout so pre-existing containers are not SIGKILLed at 10s',
+  )
+  assert.equal(up[timeoutIdx + 1], '45')
   assert.ok(up.includes('vm2api'))
   assert.ok(result.calls.some((args) => args[0] === 'exec'))
   assert.ok(
@@ -997,5 +1007,48 @@ test('panel upgrade refuses target >= v2.0.0 on unmigrated SQLite (amd64 and arm
     } finally {
       fs.rmSync(root, { recursive: true, force: true })
     }
+  }
+})
+
+test('docker-compose.yml and panel-upgrade.sh align stop grace period with standalone graceful shutdown budget (#3228)', async () => {
+  const composeYaml = fs.readFileSync(composePath, 'utf8')
+  const vm2apiBlock = composeYaml.split(/\n  vm2api:\n/)[1] || ''
+  assert.ok(vm2apiBlock, 'expected vm2api service block in docker-compose.yml')
+  const match = vm2apiBlock.match(/^\s+stop_grace_period:\s*\$\{VM2API_STOP_GRACE_PERIOD:-(\d+)s\}/m)
+  assert.ok(match, 'expected vm2api stop_grace_period default in docker-compose.yml')
+  const defaultStopGraceSec = Number(match[1])
+  // Standalone drain (25s) + 3*3s afterDrain phases (9s) + 5s busy-backup exit wait = 39s worst case.
+  const standaloneWorstCaseSec = Math.ceil(resolveDrainTimeoutMs({}) / 1000) + 14
+  assert.equal(defaultStopGraceSec, 45)
+  assert.ok(
+    defaultStopGraceSec >= standaloneWorstCaseSec,
+    `stop_grace_period (${defaultStopGraceSec}s) must cover standalone shutdown budget (${standaloneWorstCaseSec}s)`,
+  )
+
+  const fromDotEnv = await runUpgrade({
+    source: false,
+    dotEnvExtra: 'VM2API_STOP_GRACE_PERIOD="60s" # custom grace\n',
+  })
+  assert.equal(fromDotEnv.code, 0, fromDotEnv.stderr)
+  const upDotEnv = fromDotEnv.calls.find((args) => args.includes('up'))
+  assert.equal(upDotEnv[upDotEnv.indexOf('-t') + 1], '60')
+
+  const fromEnvVar = await runUpgrade({
+    source: false,
+    dotEnvExtra: 'VM2API_STOP_GRACE_PERIOD=60s\n',
+    env: { VM2API_STOP_GRACE_SECONDS: '75' },
+  })
+  assert.equal(fromEnvVar.code, 0, fromEnvVar.stderr)
+  const upEnvVar = fromEnvVar.calls.find((args) => args.includes('up'))
+  assert.equal(upEnvVar[upEnvVar.indexOf('-t') + 1], '75')
+
+  for (const invalid of ['0s', 'invalid']) {
+    const fallback = await runUpgrade({
+      source: false,
+      env: { VM2API_STOP_GRACE_PERIOD: invalid, VM2API_STOP_GRACE_SECONDS: '' },
+    })
+    assert.equal(fallback.code, 0, fallback.stderr)
+    const upFallback = fallback.calls.find((args) => args.includes('up'))
+    assert.equal(upFallback[upFallback.indexOf('-t') + 1], '45', `invalid grace ${invalid} must fall back to 45s`)
   }
 })

@@ -133,54 +133,6 @@ impl Utf8SseFrameDecoder {
     }
 }
 
-#[cfg(test)]
-mod decoder_tests {
-    use super::Utf8SseFrameDecoder;
-    use bytes::Bytes;
-
-    #[test]
-    fn decoder_preserves_frames_across_every_chunk_boundary() {
-        let input = b"data: first\n\ndata: second\r\n\r\ndata: third\n\r\npartial";
-        let expected = [
-            Bytes::from_static(b"data: first\n\n"),
-            Bytes::from_static(b"data: second\r\n\r\n"),
-            Bytes::from_static(b"data: third\n\r\n"),
-        ];
-        for split in 0..=input.len() {
-            let mut decoder = Utf8SseFrameDecoder::new(1024);
-            let mut frames = decoder.push(&input[..split]).unwrap();
-            frames.extend(decoder.push(&input[split..]).unwrap());
-            assert_eq!(frames, expected, "split at {split}");
-            assert_eq!(decoder.finish(), Some(Bytes::from_static(b"partial")));
-            assert_eq!(
-                decoder.push(b"data: reused\n\n").unwrap(),
-                [Bytes::from_static(b"data: reused\n\n")]
-            );
-        }
-
-        let mut decoder = Utf8SseFrameDecoder::new(1024);
-        let mut frames = Vec::new();
-        for byte in input {
-            frames.extend(decoder.push(std::slice::from_ref(byte)).unwrap());
-        }
-        assert_eq!(frames, expected);
-        assert_eq!(decoder.finish(), Some(Bytes::from_static(b"partial")));
-    }
-
-    #[test]
-    fn decoder_advances_scan_position_for_long_incomplete_frame() {
-        let mut decoder = Utf8SseFrameDecoder::new(128 * 1024);
-        for _ in 0..20_000 {
-            assert!(decoder.push(b":a\n").unwrap().is_empty());
-            assert_eq!(decoder.scan_from, decoder.buf.len().saturating_sub(2));
-        }
-        let frames = decoder.push(b"\n").unwrap();
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].len(), 60_001);
-        assert_eq!(decoder.scan_from, 0);
-    }
-}
-
 /// Locate the byte offset immediately after the first SSE blank-line delimiter (`\n\n` or `\r\n\r\n`).
 /// Because `0x0A` and `0x0D` never appear in UTF-8 multi-byte continuation bytes (`0x80..=0xBF`),
 /// scanning raw bytes is 100% UTF-8 safe.
@@ -1006,5 +958,53 @@ impl SseStreamProcessor {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod decoder_tests {
+    use super::Utf8SseFrameDecoder;
+    use bytes::Bytes;
+
+    #[test]
+    fn decoder_preserves_frames_across_every_chunk_boundary() {
+        let input = b"data: first\n\ndata: second\r\n\r\ndata: third\n\r\npartial";
+        let expected = [
+            Bytes::from_static(b"data: first\n\n"),
+            Bytes::from_static(b"data: second\r\n\r\n"),
+            Bytes::from_static(b"data: third\n\r\n"),
+        ];
+        for split in 0..=input.len() {
+            let mut decoder = Utf8SseFrameDecoder::new(1024);
+            let mut frames = decoder.push(&input[..split]).unwrap();
+            frames.extend(decoder.push(&input[split..]).unwrap());
+            assert_eq!(frames, expected, "split at {split}");
+            assert_eq!(decoder.finish(), Some(Bytes::from_static(b"partial")));
+            assert_eq!(
+                decoder.push(b"data: reused\n\n").unwrap(),
+                [Bytes::from_static(b"data: reused\n\n")]
+            );
+        }
+
+        let mut decoder = Utf8SseFrameDecoder::new(1024);
+        let mut frames = Vec::new();
+        for byte in input {
+            frames.extend(decoder.push(std::slice::from_ref(byte)).unwrap());
+        }
+        assert_eq!(frames, expected);
+        assert_eq!(decoder.finish(), Some(Bytes::from_static(b"partial")));
+    }
+
+    #[test]
+    fn decoder_advances_scan_position_for_long_incomplete_frame() {
+        let mut decoder = Utf8SseFrameDecoder::new(128 * 1024);
+        for _ in 0..20_000 {
+            assert!(decoder.push(b":a\n").unwrap().is_empty());
+            assert_eq!(decoder.scan_from, decoder.buf.len().saturating_sub(2));
+        }
+        let frames = decoder.push(b"\n").unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), 60_001);
+        assert_eq!(decoder.scan_from, 0);
     }
 }

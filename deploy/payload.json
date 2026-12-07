@@ -1,6 +1,6 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2026.12.07-codex-kernel-0.5.6",
+  "release": "payload-2026.12.07-cli-node-2.1.337-ssot",
   "crag_release": "payload-2026.12.07-crag-6.0.6",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
@@ -95,8 +95,8 @@
     {
       "path": "share/wrap-cli/cli-node",
       "asset": "cli-node",
-      "size": 27948444,
-      "sha256": "364314258c1e957d0bec49f4b869dd89dda946476fb48010aec89ea82d86c72b"
+      "size": 27951936,
+      "sha256": "33ce145af30eeb17c274aecd768306f76d6e94e55f3f3603696a83cb77b404d6"
     },
     {
       "path": "share/wrap-cli/kin-kernel.bin",

@@ -1341,12 +1341,8 @@ do_rollback
             root = Path(tmp)
             old = root / "backups/pre-pg-migration-20260101T000000Z"
             latest = root / "backups/pre-pg-migration-20260201T000000Z"
-            incomplete = root / "backups/pre-pg-migration-20260301T000000Z"
             old.mkdir(parents=True)
             latest.mkdir()
-            incomplete.mkdir()
-            (incomplete / ".env.bak").write_text("INCOMPLETE=1\n")
-            (incomplete / "snapshot-incomplete").touch()
             (old / ".env.bak").write_text("OLD=1\n")
             (old / "pre-migrate-meta.env").write_text("PREV_GIT_SHA=\n")
             (old / "VERSION.bak").write_text("old\n")

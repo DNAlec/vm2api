@@ -609,8 +609,33 @@ if [ "${VM2API_PANEL_DB_ENGINE:-}" = sqlite ] || [ -f "$DATA_DIR/kin.db" ]; then
   fi
 fi
 
+resolve_stop_grace_seconds() {
+  raw="${VM2API_STOP_GRACE_SECONDS:-${VM2API_STOP_GRACE_PERIOD:-}}"
+  if [ -z "$raw" ] && [ -f .env ]; then
+    raw=$(awk -F= '/^[[:space:]]*(VM2API_STOP_GRACE_SECONDS|VM2API_STOP_GRACE_PERIOD)[[:space:]]*=/ {
+      val=substr($0, index($0, "=") + 1)
+      sub(/^[[:space:]]+/, "", val)
+      sub(/[[:space:]]*(#.*)?$/, "", val)
+      gsub(/^["'\'']|["'\'']$/, "", val)
+      last=val
+    } END { if (last != "") print last }' .env 2>/dev/null || true)
+  fi
+  raw="${raw%s}"
+  case "$raw" in
+    ''|*[!0-9]*) printf '45\n' ;;
+    *)
+      if [ "$raw" -gt 0 ]; then
+        printf '%s\n' "$raw"
+      else
+        printf '45\n'
+      fi
+      ;;
+  esac
+}
+
+STOP_GRACE_SECONDS=$(resolve_stop_grace_seconds)
 RECREATE_ATTEMPTED=yes
-compose_target up -d --no-deps --force-recreate vm2api
+compose_target up -d --no-deps --force-recreate -t "$STOP_GRACE_SECONDS" vm2api
 CURRENT_ID=$(docker inspect --format '{{.Id}}' "$CONTAINER")
 if [ "$CURRENT_ID" = "$PREVIOUS_ID" ]; then
   echo 'Compose did not replace the running control plane' >&2

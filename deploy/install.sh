@@ -917,6 +917,7 @@ restore_upgrade_state() {
     current_branch="$(git -C "$INSTALL_DIR" symbolic-ref -q --short HEAD || true)"
     if [ "$current_head" != "$head" ] || [ "$current_branch" != "$branch" ]; then
       staged_checkout_safe "$head" || return 1
+      (cd "$INSTALL_DIR" && installed_env_checkout_safe "$head") || return 1
       # Never reset the index or working tree just because a fetch failed.
       # A conflicting local edit must stop recovery instead of being discarded.
       if [ -n "$branch" ] && [ "$(git -C "$INSTALL_DIR" rev-parse "refs/heads/$branch" 2>/dev/null || true)" = "$head" ]; then
@@ -1112,7 +1113,6 @@ print_login_banner() {
 }
 
 ensure_build_context() {
-  local ignore="${INSTALL_DIR}/.dockerignore"
   local changelog="${INSTALL_DIR}/CHANGELOG.md"
   local version="${INSTALL_DIR}/VERSION"
   if [ ! -f "$version" ]; then
@@ -1125,11 +1125,24 @@ ensure_build_context() {
     guide_changelog_error
     exit 1
   fi
-  if [ -f "$ignore" ] && ! grep -qE '^!CHANGELOG\.md$' "$ignore"; then
-    echo '!CHANGELOG.md' >>"$ignore"
-    warn "已在 .dockerignore 补上 !CHANGELOG.md（避免 *.md 挡住构建）"
-  fi
 }
+
+build_source_images() (
+  cd "$INSTALL_DIR" || return 1
+  ensure_build_context
+  local ignore=Dockerfile.dockerignore
+  [ "$HOST_ARCH" != arm64 ] || ignore=deploy/Dockerfile.arm64-control.dockerignore
+  # Keep the legacy CHANGELOG workaround local to this build. Never edit
+  # tracked ignore rules or overwrite an operator's Dockerfile-specific file.
+  if [ -f "${ignore%.dockerignore}" ] && [ -f .dockerignore ] && grep -Fqx '*.md' .dockerignore &&
+     ! grep -Fqx '!CHANGELOG.md' .dockerignore && [ ! -e "$ignore" ] && [ ! -L "$ignore" ]; then
+    (set -C; : > "$ignore") || return 1
+    trap 'rm -f -- "$ignore"' EXIT
+    cat .dockerignore > "$ignore" || return 1
+    printf '\n!CHANGELOG.md\n' >> "$ignore" || return 1
+  fi
+  compose build "$@"
+)
 
 ensure_env() {
   local mode="${1:-}"
@@ -3504,49 +3517,29 @@ start_stack() {
     err "docker compose 失败。日志: docker logs ${SERVICE_NAME}"
     exit 1
   fi
-  ensure_build_context
-  info "docker compose up -d --build（源码模式；只重建控制面，不 docker rm 槽）"
-  log="$(mktemp)"
-  local -a build_up_args=()
+  info "先构建源码镜像，成功后重建控制面"
   if [ "$local_pg" = 1 ] && [ "$local_redis" = 1 ]; then
-    build_up_args=(up -d --build)
+    build_source_images || { err "源码镜像构建失败，未重建控制面"; return 1; }
   else
-    if [ "$local_pg" = 1 ]; then
-      compose up -d postgres && wait_local_service_ready postgres
-    fi
-    if [ "$local_redis" = 1 ]; then
-      compose up -d redis && wait_local_service_ready redis
-    fi
-    build_up_args=(up -d --no-deps --build "$SERVICE_NAME")
+    build_source_images "$SERVICE_NAME" || { err "源码镜像构建失败，未重建控制面"; return 1; }
   fi
+  # Record the live container only after building. A build failure can restore
+  # source/configuration without touching the original running container.
   record_upgrade_container
-  if KIN_AUTO_SYNC_WRAP="$auto_sync_wrap" compose "${build_up_args[@]}" >"$log" 2>&1; then
-    cat "$log"
-    rm -f "$log"
+  local -a up_args=(up -d --no-build)
+  if [ "$local_pg" != 1 ] || [ "$local_redis" != 1 ]; then
+    if [ "$local_pg" = 1 ]; then compose up -d postgres && wait_local_service_ready postgres; fi
+    if [ "$local_redis" = 1 ]; then compose up -d redis && wait_local_service_ready redis; fi
+    up_args+=(--no-deps "$SERVICE_NAME")
+  fi
+  if KIN_AUTO_SYNC_WRAP="$auto_sync_wrap" compose "${up_args[@]}"; then
     wait_health || true
     verify_db_runtime || true
     refresh_slot_services
     return
   fi
-  cat "$log"
-  if grep -qE 'CHANGELOG\.md|"/CHANGELOG\.md": not found' "$log"; then
-    warn "compose 因 CHANGELOG.md 失败，补 .dockerignore 后重试一次"
-    ensure_build_context
-    if KIN_AUTO_SYNC_WRAP="$auto_sync_wrap" compose "${build_up_args[@]}"; then
-      rm -f "$log"
-      wait_health || true
-      verify_db_runtime || true
-      refresh_slot_services
-      return
-    fi
-    guide_changelog_error
-    rm -f "$log"
-    exit 1
-  fi
-  err "docker compose 失败"
-  guide_changelog_error
-  rm -f "$log"
-  exit 1
+  err "docker compose 失败，请核查运行容器后重试"
+  return 1
 }
 
 refresh_slot_services() {
@@ -3974,7 +3967,7 @@ cmd_upgrade() {
       ensure_env "$mode"
       prepare_arch_env "$mode"
       prepare_arm64_host
-      (cd "${INSTALL_DIR}" && compose build "$SERVICE_NAME")
+      build_source_images "$SERVICE_NAME"
     else
       fetch_release_files "$tag"
       ensure_env "$mode"
