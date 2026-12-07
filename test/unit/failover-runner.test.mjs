@@ -3979,9 +3979,8 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-l2-15a-'))
   const schedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-l2-15a-sched-'))
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
-  const failureTestDb = await openTestDatabase({ prefix: 'failover_poison' })
-  const { db } = failureTestDb
-  t.after(() => failureTestDb.close())
+  const testDb = await openTestDatabase({ prefix: 'failover_l2_15a' })
+  const db = testDb.db
   const runtimeRepo = new AccountRuntimeRepo(db)
 
   const writeSlot = (id, accId, priority) => {
@@ -4031,7 +4030,7 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
       await rt.shutdown({ drain: false, stopProcess: true })
     } catch {}
     try {
-      db.close()
+      await testDb.close()
     } catch {}
     fs.rmSync(root, { recursive: true, force: true })
     fs.rmSync(schedDir, { recursive: true, force: true })

@@ -1079,4 +1079,82 @@ describe('request log detail parallel fetch, log stats key, and batch-only reset
       }
     }
   )
+
+  it.each([
+    {
+      model: 'gpt-5.4',
+      endpoint: '/v1/responses',
+      protocol: 'openai.responses',
+      inputTokens: 823,
+      cacheCreationInputTokens: null,
+      cacheReadInputTokens: 240128,
+      expectedInput: '240.95K',
+    },
+    {
+      model: 'gemini-4-neon',
+      endpoint: '/v1beta/models/gemini-4-neon:generateContent',
+      protocol: 'google.gemini',
+      inputTokens: 300,
+      cacheCreationInputTokens: 1500,
+      cacheReadInputTokens: 700,
+      expectedInput: '2.5K',
+    },
+  ])(
+    'includes cached input in the Tokens column for $model',
+    ({ expectedInput, ...fields }) => {
+      const row = makeLogRow({ ...fields, originalModel: fields.model })
+      mockState.infiniteResult = {
+        data: {
+          pages: [{ logs: [row], nextCursor: null, hasMore: false }],
+        },
+        error: null,
+        isLoading: false,
+        hasNextPage: false,
+        isFetchingNextPage: false,
+        fetchNextPage: () => {},
+      }
+
+      const html = renderToStaticMarkup(
+        <VirtualizedLogsTable
+          filters={{}}
+          autoRefreshEnabled={false}
+          onOpenDetail={() => {}}
+        />
+      )
+      expect(html).toContain(`↑</span>${expectedInput}</span>`)
+    }
+  )
+
+  it('displays actualInputTokens in Tokens column when persona prompt tokens are hidden from billed inputTokens', () => {
+    const hiddenPromptRow = makeLogRow({
+      id: 'log_hidden_prompt',
+      requestId: 'req_hidden_prompt',
+      model: 'claude-sonnet-5-5',
+      inputTokens: 13,
+      actualInputTokens: 12413,
+      outputTokens: 25,
+      cacheCreationInputTokens: 0,
+      cacheReadInputTokens: 0,
+    })
+    mockState.infiniteResult = {
+      data: {
+        pages: [{ logs: [hiddenPromptRow], nextCursor: null, hasMore: false }],
+      },
+      error: null,
+      isLoading: false,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{}}
+        autoRefreshEnabled={false}
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(html).toContain('↑</span>12.41K</span>')
+    expect(html).toContain('注入提示词(不计费): 12.4K')
+  })
 })
