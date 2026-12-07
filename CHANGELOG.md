@@ -1,13 +1,13 @@
 # Changelog
 
-## 2.0.15-nekocloud.1 — 2026-12-07
+## 2.0.16-nekocloud.1 — 2026-12-07
 
-- 合并上游 `v2.0.15`（`5894e5399`），采用上游统一 Rust 数据面及面板测试回环、Token 计数提示词策略和 Gemini 预取消修复。
+- 合并上游 `v2.0.16`（`1dd4b29da`），采用上游统一 Rust 数据面及面板测试回环、Token 计数提示词策略和 Gemini 预取消修复。
 - 移除只作用于旧有状态 StickyRouter 的 fork 竞态补丁，恢复上游实现；生产仍使用无状态路由，保留 PostgreSQL 测试适配。
 - 采用上游修复：清除未被运行时使用的 Gemini 账号故障冷却配置、纠正 usage 隐藏与每日新会话限制说明，并补齐 CRAGGemini 预览的一次性使用权及月度扩展展示。
 - 修正商品预览将固定套餐误按自定义扩展计价的问题，按实际 SKU 展示应付金额、可购买状态和续费说明。
 - 将凭证刷新失败归为认证错误，使账号切换正确上报冷却，同时保留本地可恢复账号资格错误的分类。
-- 明确协商 `x-vm2api-usage-link: 1` 的 HTTP 请求经 Node 通道处理，避免启用 Rust 数据面后丢失用量关联。修复统一 Rust 流在 EOF、脱敏缓冲及终止帧发送失败后仍成功结算的问题，断连后立即中止结算。审查与验证见 [合并记录](docs/reviews/cleanup-obsolete-customizations.md)。
+- 明确协商 `x-vm2api-usage-link: 1` 的 HTTP 请求经 Node 通道处理，避免启用 Rust 数据面后丢失用量关联。修复统一 Rust 流在 EOF、脱敏缓冲及终止帧发送失败后仍成功结算的问题，断连后立即中止结算；修复 Raw SSE 首块死锁、协议错误和 Verified 模式未完成时的错误结算。审查与验证见 [合并记录](docs/reviews/upstream-2.0.16.md)。
 
 ## 2.0.2-nekocloud.1 — 2026-12-07
 
@@ -16,6 +16,17 @@
 - 修复旧 fork SQLite 080 数据库迁移时选择不完整宿主迁移器、迁移助手路径混入日志及 `--keep-sqlite` 误选不存在版本的问题；离线追平使用上游冻结镜像，正常运行镜像仍使用 fork 配置。
 - PostgreSQL 测试使用独立 schema、真实重连及异步持久化屏障；修复会话绑定异步写入乱序，并保持同 key 写入与删除的顺序。
 - 修复 fork 版本号参与上游更新比较的兼容问题。验证与公开载荷限制见 [合并审查记录](docs/reviews/upstream-2.0.2.md)。
+## 2.0.16 — 2026-12-07 · 对齐 test/unit/gemini-scheduling-status.test.mjs 的 test-chat 闭环回环契约（#3182）
+
+这一版只含 1 个单元测试契约对齐修复合并（#3182，`e0d6714fe`）。
+
+- **对齐 `panel test-chat` 闭环回环单元测试契约**（#3182）：
+  - **测试契约对齐**：`#3141` 移除 `src/lib/gemini/routes.mjs` 非回环 `callHost('test-chat')` 降级路径后，`test/unit/gemini-scheduling-status.test.mjs`（L1765–1820）仍构造未配置 `testChatLoopback` 的 `directPanel` 并断言 `200` 与 `409 gemini_model_unavailable`，导致基线失败；本次将无 `testChatLoopback` 分支更新为 fail-closed 断言 `503 gemini_loopback_unavailable` 且零调用 `callHost('test-chat')`，并将 `no-such-model` 的 `409 gemini_model_unavailable` 断言移至配置了 `testChatLoopback` 的 `loopbackPanel` 分支之后（0 运行时代码改动）。
+- **载荷与数据库**：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.07-codex-kernel-0.5.6`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`），无开源宿主二进制改动。
+- **验证**：
+  - `#3182` GitHub Actions `ci`（run `47744209990`：`changes` / `ci` 含 `test:ci` 13/13 与 `gemini-scheduling-status.test.mjs` 26/26 / `Devin Review`）全绿；独立核查完成 `npx biome check`、`node --check`、`node --test test/unit/gemini-scheduling-status.test.mjs`（26/26）及 `!loopbackTarget` 守卫手破验证（`#issuecomment-7471509193`）。
+  - 发版分支 `chore/release-v2.0.16` 在 `/mnt/x/vm2api-wt-rel-216` 核对 `git log --first-parent --oneline v2.0.15..origin/dev`（仅 `e0d6714fe`），并执行 `NODE_USE_ENV_PROXY=1 timeout 180 node scripts/fetch-payload.mjs --dest /tmp/rel216-payload --skip-os` 与 `--dest /tmp/rel216-payload --check --skip-os`（`payload ok (payload-2026.12.07-codex-kernel-0.5.6, 24 files)`）。
+  - 未运行项：全量 `npm run test:unit` / `test:e2e` / `web` / `cargo test` 及 `--skip-os` 之外的 OS 镜像拉取校验未在本地运行（OS 镜像与多架构发布由 `release.yml` 执行）。
 
 ## 2.0.15 — 2026-12-07 · 补齐 Rust mode=all 数据面 4 处 Parity 缺口（#3183）
 
