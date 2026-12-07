@@ -1,13 +1,13 @@
 # Changelog
 
-## 2.0.33-nekocloud.1 — 2026-12-07
+## 2.0.35-nekocloud.1 — 2026-12-07
 
-- 合并上游 `v2.0.33`（`5c825605461549983d008462ce9cdf257d0a0e2e`），保留上游最新 Rust 数据面、PostgreSQL/Redis 持久化改进、Gemini 调度和移动端界面；重复实现优先采用上游。
+- 合并上游 `v2.0.35`（`7583c0cf76967f0d868d69cdea2b120f3dd0429c`），保留上游最新 Rust 数据面、PostgreSQL/Redis 持久化改进、Gemini 调度和移动端界面；重复实现优先采用上游。
 - 发布此前已审查的安装与升级保护：保留运维修改、暂存区和环境文件，构建失败恢复源码；迁移及 SQLite 回滚核实备份、原库和 WAL，拒绝跨实例/不完整备份误回滚；维护旧 Gemini OAuth HOME 的 UID 兼容。
-- 保留 fork 用量关联与 SSE 完成失败保护，修复上游统一数据面换节点时将 `KernelBusy` 重新归类为节点故障的问题，避免队列满时错误冷却健康节点。
+- 保留 fork 用量关联，SSE 完成失败保护采用已合并上游的 #3272，修复上游统一数据面换节点时将 `KernelBusy` 重新归类为节点故障的问题，避免队列满时错误冷却健康节点。
 - 商品预览采用上游一次性永久授权界面，并保留按实际 SKU 计算金额、库存/定价校验和老用户豁免逻辑；更新检测支持 fork 修订号和无效版本的明确状态。
 - 运行要求 PostgreSQL 18 / Redis 8。旧 SQLite 安装须显式迁移；Gemini 沿用上游本地签名载荷或订阅授权下载流程。
-- 审查、验证范围和发布限制见 [合并记录](docs/reviews/upstream-2.0.33.md)。
+- 审查、验证范围和发布限制见 [合并记录](docs/reviews/upstream-2.0.35.md)。
 
 ## 2.0.16-nekocloud.1 — 2026-12-07
 
@@ -25,6 +25,17 @@
 - 修复旧 fork SQLite 080 数据库迁移时选择不完整宿主迁移器、迁移助手路径混入日志及 `--keep-sqlite` 误选不存在版本的问题；离线追平使用上游冻结镜像，正常运行镜像仍使用 fork 配置。
 - PostgreSQL 测试使用独立 schema、真实重连及异步持久化屏障；修复会话绑定异步写入乱序，并保持同 key 写入与删除的顺序。
 - 修复 fork 版本号参与上游更新比较的兼容问题。验证与公开载荷限制见 [合并审查记录](docs/reviews/upstream-2.0.2.md)。
+
+## 2.0.35 — 2026-12-07 · 移动端 VM 表格首列紧凑截断排版（#3284）
+
+这一版只含 1 个前端响应式体验修复合并（#3284）。
+
+- **移动端 VM 表格首列紧凑化与长邮箱截断（2 文件）**（#3284）：
+  - `web/src/features/vm/vm-list-table.tsx` 引入 `useIsMobile()` 并在 `buildVmTableGridTemplate`、`buildVmTableMinWidth`、`ProdCell`、`VmTable` 新增 `mobile` 模式：`<md` 窄屏将首列锁为紧凑 `156px`（`FIRST_COL_MOBILE_WIDTH`）并隐藏列头调宽手柄与次要徽章浮层，主邮箱/别名保持 `truncate`；桌面端 `auto`/`customWidth` 与拖拽调宽行为完全保持不变。
+  - `web/src/features/vm/vm-list-table.test.tsx` 在现有单测文件末尾补充移动端轨道宽、`data-first-col-mode="mobile"` 及长邮箱截断与桌面端不变性断言（0 新增测试文件）。
+- **载荷与数据库**：本版无新增数据库迁移，无 `deploy/payload.json` 变更（继续钉选 `payload-2026.12.07-cli-node-2.1.337-ssot`、CRAG `payload-2026.12.07-crag-6.0.6` 与 `crag-debian13 1.1.0`），无 Node 后端、Rust 或 Go 改动。
+- **验证**：
+  - `#3284` GitHub Actions `ci`（`changes` / `web` / `ci` / `Devin Review`）全绿；独立只读复核完成 `prettier --check`、`pnpm -C web test:ci`（9/9，113/113）、`vm-list-table.test.tsx`（54/54）、`pnpm -C web typecheck`、`pnpm -C web build` 及运行态 Broken-by-hand 验证。
 
 ## 2.0.34 — 2026-12-07 · PG18 账单聚合 JIT 根修、Gemini 图像/缓存/租约修复与 Rust 网关 SSE/ACL/媒体整流加固
 
