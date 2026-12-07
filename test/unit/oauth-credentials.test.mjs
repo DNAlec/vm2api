@@ -1291,7 +1291,7 @@ test('persistOauthToVm and mirrorWorkerCredentialsToVm preserve active quota par
       active: true,
     })
 
-    // Both downstream readers (scheduler-runtime & availability) must still see the active quota park.
+    // The panel preserves the legacy park; Rust evaluates current quotas independently.
     const avail = evaluateAccount({ vm, now })
     assert.equal(avail.accept, false)
     assert.equal(avail.key, 'cool')
@@ -1307,9 +1307,10 @@ test('persistOauthToVm and mirrorWorkerCredentialsToVm preserve active quota par
     })
     const tel = schedRuntime.buildTelemetryBatch({ now }).find((u) => u.node_key === 'claude_vm:vm-m1')
     assert.ok(tel)
-    assert.equal(tel.schedulable, false)
-    assert.equal(tel.temp_unschedulable_until_ms, quotaUntil)
-    assert.equal(tel.temp_unschedulable_reason, 'quota_5h')
+    // Soft quota parks must not become shadow gates in Rust telemetry.
+    assert.equal(tel.schedulable, true)
+    assert.equal(tel.temp_unschedulable_until_ms, 0)
+    assert.equal(tel.temp_unschedulable_reason, null)
 
     // 2. Legacy skewed record: top-level quota park + claude auth cooldown -> refresh drops auth cooldown & preserves quota park on both mirrors
     vm.temp_unschedulable_until = quotaUntil
@@ -1797,4 +1798,149 @@ test('slotHost resetSessionState preserves credentials and .claude.json while wi
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('P0-2: withCredentialRefreshLock singleflight coalesces concurrent callers, isolates AbortSignal, negative-caches failures, and preserves Redis distributed lock + fail-closed', async () => {
+  const { clearCredentialRefreshNegativeCache, withCredentialRefreshLock } = await import(
+    '../../src/lib/oauth/oauth-credentials.mjs'
+  )
+  const key = `p02-sf-${Date.now()}-${Math.random()}`
+  clearCredentialRefreshNegativeCache(key)
+
+  // 1. Five concurrent callers execute fn() ONCE and share the exact same result.
+  let runs = 0
+  const results = await Promise.all(
+    Array.from({ length: 5 }, () =>
+      withCredentialRefreshLock(
+        key,
+        async () => {
+          runs += 1
+          await new Promise((r) => setTimeout(r, 40))
+          return { ok: true, token: 'rotated-1' }
+        },
+        { singleflight: true },
+      ),
+    ),
+  )
+  assert.equal(runs, 1, 'singleflight must coalesce 5 concurrent callers into 1 execution')
+  for (const r of results) assert.deepEqual(r, { ok: true, token: 'rotated-1' })
+
+  // 2. AbortSignal cancels only the aborted caller immediately (real clock) while sibling completes cleanly.
+  const abortKey = `${key}-abort`
+  let abortRuns = 0
+  const ac1 = new AbortController()
+  const p1 = withCredentialRefreshLock(
+    abortKey,
+    async () => {
+      abortRuns += 1
+      await new Promise((r) => setTimeout(r, 140))
+      return { ok: true, token: 'rotated-2' }
+    },
+    { singleflight: true, signal: ac1.signal },
+  )
+  const p2 = withCredentialRefreshLock(
+    abortKey,
+    async () => {
+      abortRuns += 1
+      return { ok: true, token: 'unexpected-second-run' }
+    },
+    { singleflight: true },
+  )
+  const t0 = Date.now()
+  setTimeout(() => ac1.abort(), 25)
+  await assert.rejects(p1, (err) => err?.name === 'AbortError' || err?.code === 'ABORT_ERR')
+  const abortLatency = Date.now() - t0
+  assert.ok(
+    abortLatency < 110,
+    `aborted waiter must reject promptly before background finishes (took ${abortLatency}ms)`,
+  )
+  const p2Res = await p2
+  assert.deepEqual(p2Res, { ok: true, token: 'rotated-2' })
+  assert.equal(abortRuns, 1, 'background singleflight runner must complete once without re-running')
+
+  // 3. Failed refresh populates short negative cache; clearing cache allows re-attempt.
+  const negKey = `${key}-neg`
+  let negRuns = 0
+  const firstFail = await withCredentialRefreshLock(
+    negKey,
+    async () => {
+      negRuns += 1
+      return { ok: false, error: { code: 'refresh_timeout', message: 'proxy timeout' } }
+    },
+    { singleflight: true, negativeCacheMs: 5_000 },
+  )
+  assert.equal(firstFail.ok, false)
+  assert.equal(negRuns, 1)
+
+  const cachedFail = await withCredentialRefreshLock(
+    negKey,
+    async () => {
+      negRuns += 1
+      return { ok: true }
+    },
+    { singleflight: true, negativeCacheMs: 5_000 },
+  )
+  assert.equal(cachedFail.ok, false)
+  assert.equal(cachedFail.negative_cached, true)
+  assert.equal(negRuns, 1, 'negative cache must prevent immediate OAuth retry storm')
+
+  clearCredentialRefreshNegativeCache(negKey)
+  const recovered = await withCredentialRefreshLock(
+    negKey,
+    async () => {
+      negRuns += 1
+      return { ok: true, recovered: true }
+    },
+    { singleflight: true, negativeCacheMs: 5_000 },
+  )
+  assert.equal(recovered.ok, true)
+  assert.equal(negRuns, 2)
+
+  // 4. codex: Redis distributed lock + fail-closed (`oauth_refresh_lock_busy`) stays intact under singleflight.
+  const acquiredLocks = []
+  const releasedLocks = []
+  const busyCache = {
+    instanceId: 'inst-busy',
+    hasRedis: true,
+    async acquireDistributedLock(name) {
+      acquiredLocks.push(name)
+      return { acquired: false, backend: 'redis' }
+    },
+    async releaseDistributedLock(name, tok) {
+      releasedLocks.push([name, tok])
+    },
+  }
+  let busyRan = false
+  await assert.rejects(
+    () =>
+      withCredentialRefreshLock(
+        `codex:${key}`,
+        async () => {
+          busyRan = true
+          return { ok: true }
+        },
+        { singleflight: true, negativeCacheMs: 0, cacheClient: busyCache },
+      ),
+    (err) => err?.code === 'oauth_refresh_lock_busy' && err?.retryable === true,
+  )
+  assert.equal(busyRan, false, 'fail-closed Redis lock must block fn() execution')
+  assert.deepEqual(acquiredLocks, [`oauth_refresh:codex:${key}`])
+
+  const okCache = {
+    instanceId: 'inst-ok',
+    hasRedis: true,
+    async acquireDistributedLock(name) {
+      acquiredLocks.push(name)
+      return { acquired: true, token: 'tok-redis-1', backend: 'redis' }
+    },
+    async releaseDistributedLock(name, tok) {
+      releasedLocks.push([name, tok.token])
+    },
+  }
+  const okRes = await withCredentialRefreshLock(`codex:${key}`, async () => ({ ok: true, via: 'redis-lock' }), {
+    singleflight: true,
+    cacheClient: okCache,
+  })
+  assert.deepEqual(okRes, { ok: true, via: 'redis-lock' })
+  assert.deepEqual(releasedLocks, [[`oauth_refresh:codex:${key}`, 'tok-redis-1']])
 })

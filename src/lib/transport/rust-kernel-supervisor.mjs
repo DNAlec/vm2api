@@ -45,6 +45,8 @@ import {
   isHeadlessBridgeCaps,
   KERNEL_NATIVE_SLOT_COUNT,
   NATIVE_MULTISESSION_PROFILE,
+  normalizeModeBBuilderProfile,
+  normalizeModeBMaxBuilders,
   normalizeSessionIdleTtlSeconds,
   resolveSessionSlots,
   LOCAL_CRAG_CLAUDE,
@@ -56,6 +58,7 @@ import {
   resolveKernelDataplane,
   resolveSlotPersonaPreset,
   resolveSlotShmProfile,
+  supportsModeBAdaptiveBuildersKernel,
   supportsSlotMachineProfileKernel,
 } from '../vm/slot-engine.mjs'
 import {
@@ -1285,6 +1288,13 @@ async function startRustKernel(
   )
 }
 
+export function buildKernelLaunchEnv(env = process.env) {
+  const launchEnv = ['KIN_SUBMIT_WAIT_MS=30000', 'KIN_SLOT_MAX_LIFETIME_SECS=604800']
+  const specPath = String(env?.CRAG_PROTOCOL_SPEC_PATH || '').trim()
+  if (specPath) launchEnv.push(`CRAG_PROTOCOL_SPEC_PATH=${specPath}`)
+  return launchEnv
+}
+
 async function launchRustKernel(
   exec,
   {
@@ -1366,7 +1376,7 @@ async function launchRustKernel(
     : await runDockerExec(
         execArgv(exec, cpuLimited ? kernelCpuCommand(argv) : argv, {
           detach: true,
-          env: ['KIN_SUBMIT_WAIT_MS=30000', 'KIN_SLOT_MAX_LIFETIME_SECS=604800'],
+          env: buildKernelLaunchEnv(),
         }),
         { timeoutMs: Math.min(timeoutMs, 5000) },
       )
@@ -1641,6 +1651,28 @@ export function writeKernelConfig(
     } else if (shmProfile === CO_LOCATED_SHM_PROFILE) {
       config.shm_profile = CO_LOCATED_SHM_PROFILE
     }
+    const modeBBuilderProfile =
+      routing == null
+        ? normalizeModeBBuilderProfile(previous.mode_b_builder_profile)
+        : normalizeModeBBuilderProfile(routing?.inference?.mode_b_builder_profile)
+    const modeBMaxBuilders =
+      routing == null
+        ? normalizeModeBMaxBuilders(previous.mode_b_max_builders)
+        : normalizeModeBMaxBuilders(routing?.inference?.mode_b_max_builders)
+    const kernelSupportsModeBAdaptive = supportsModeBAdaptiveBuildersKernel({
+      manifest: activeCragManifest,
+      capabilities: capabilities || target?.workerStatus?.capabilities || null,
+    })
+    // Emit `mode_b_builder_profile` when explicitly non-default or when the active CRAG kernel
+    // advertises `mode_b_adaptive_builders_v1` (crag-v2 config.rs has #[serde(flatten)] extra so
+    // older kernels safely ignore unknown fields, while omitting default "auto" on legacy kernels
+    // avoids unnecessary kernel.json churn during upgrades).
+    if (modeBBuilderProfile !== 'auto' || kernelSupportsModeBAdaptive) {
+      config.mode_b_builder_profile = modeBBuilderProfile
+    }
+    if (modeBMaxBuilders != null) {
+      config.mode_b_max_builders = modeBMaxBuilders
+    }
     const slotCustomOs =
       resolvedClaude.customOs ||
       resolvedClaude.sharedStore ||
@@ -1771,7 +1803,9 @@ export function writeKernelConfig(
       config.runtime_variant === 'crag-v2' &&
       (previous.session_slots !== config.session_slots ||
         previous.prewarm_enabled !== config.prewarm_enabled ||
-        (previous.shm_profile || '') !== (config.shm_profile || '')),
+        (previous.shm_profile || '') !== (config.shm_profile || '') ||
+        (previous.mode_b_builder_profile || 'auto') !== (config.mode_b_builder_profile || 'auto') ||
+        (previous.mode_b_max_builders ?? null) !== (config.mode_b_max_builders ?? null)),
     persona_preset: config.persona_preset,
   }
 }

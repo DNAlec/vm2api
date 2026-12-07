@@ -1,3 +1,4 @@
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
@@ -590,8 +591,9 @@ test('health probes never run concurrently across models, slots, platforms, or s
 test('runGeminiLoopbackTestChat routes Google health probe through /v1beta SSE entry without scheduler.complete bypass', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-gem-hp-loopback-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  const requestLog = new RequestLogStore({ dataDir: dir, mode: 'debug' })
-  t.after(() => requestLog.close?.())
+  const fixture = await openTestDatabase({ global: true })
+  t.after(() => fixture.close())
+  const requestLog = new RequestLogStore({ dataDir: dir, db: fixture.db, mode: 'debug' })
 
   const seenPaths = []
   const seenHeaders = []
@@ -615,10 +617,10 @@ test('runGeminiLoopbackTestChat routes Google health probe through /v1beta SSE e
       complete: async () => {
         throw new Error('health probe must not call scheduler.complete directly')
       },
-      stream: async ({ model, targetBodyFor, onEvent }) => {
+      stream: async ({ model, targetBodyFor, sessionEphemeral, onEvent }) => {
         const outboundBody =
           typeof targetBodyFor === 'function' ? targetBodyFor('antigravity', { upstreamModel: model }) : null
-        streamCalls.push({ model, outboundBody })
+        streamCalls.push({ model, outboundBody, sessionEphemeral })
         onEvent?.({ kind: 'text', text: 'loopback-ok' })
         return {
           text: 'loopback-ok',
@@ -699,13 +701,25 @@ test('runGeminiLoopbackTestChat routes Google health probe through /v1beta SSE e
   assert.equal(preDispatchCalls.length, 1)
   assert.equal(preDispatchCalls[0].channel, 'gemini')
   assert.equal(streamCalls.length, 1)
+  assert.equal(streamCalls[0].sessionEphemeral, true)
   assert.ok(streamCalls[0].outboundBody, 'buildTargetBody must run via full public handler')
+  assert.ok(
+    typeof streamCalls[0].outboundBody.systemInstruction?.parts?.[0]?.text === 'string' &&
+      streamCalls[0].outboundBody.systemInstruction.parts[0].text.length > 0,
+    'Google health probe must carry systemInstruction',
+  )
+  assert.ok(
+    Array.isArray(streamCalls[0].outboundBody.tools?.[0]?.functionDeclarations) &&
+      streamCalls[0].outboundBody.tools[0].functionDeclarations.length > 0,
+    'Google health probe must carry functionDeclarations tools',
+  )
 
   const logs = requestLog.listNormal({ limit: 10 })
   assert.equal(logs.length, 1)
   assert.equal(logs[0].protocol, 'google.gemini')
   assert.equal(logs[0].path, '/v1beta/models/gemini-3-flash:streamGenerateContent')
   assert.equal(logs[0].final_state, 'verified')
+  assert.equal(Boolean(logs[0].has_tools), true)
 
   // 2. Second real probe bypasses its own valid cache (via HEALTH_REAL_HEADER) and hits live stream again
   const snap2 = await monitor.runRealProbe({ platform: 'google' })

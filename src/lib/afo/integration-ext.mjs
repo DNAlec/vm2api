@@ -74,6 +74,10 @@ const GEMINI_PATCH_ALLOWED = Object.freeze([
   'schedule_level',
   'max_concurrency',
   'proxy_id',
+  'telemetry_enabled',
+  'egress_ip',
+  'request_ip_address',
+  'geo',
   'owner_user_id',
   'user_id',
   'supplier',
@@ -369,6 +373,17 @@ export function matchAfoIntegrationRoute(method, sub) {
     return { kind: 'delegate', scope: 'vms:write', panelPath: `/api/panel/vms/${match[1]}/cooldown/clear` }
   }
 
+  // Drop the imported account but keep the slot (e.g. an idle slot handed back after a failed
+  // onboarding). The panel handler only lets a token clear slots that it created itself.
+  match = new RegExp(`^/vms/${ID_PART}/credential/clear$`).exec(sub)
+  if (match && m === 'POST') {
+    return {
+      kind: 'delegate',
+      scope: 'credentials:write',
+      panelPath: `/api/panel/vms/${match[1]}/credential/clear`,
+    }
+  }
+
   // Gemini environment extensions
   match = new RegExp(`^/gemini/environments/${ID_PART}$`).exec(sub)
   if (match && m === 'PATCH') {
@@ -378,6 +393,11 @@ export function matchAfoIntegrationRoute(method, sub) {
       panelPath: `/api/panel/gemini/environments/${match[1]}`,
       sanitizeBody: (body) => sanitizeGeminiPatchBody(body),
     }
+  }
+
+  match = new RegExp(`^/gemini/environments/${ID_PART}/stats$`).exec(sub)
+  if (m === 'GET' && match) {
+    return { kind: 'delegate', scope: 'vms:read', panelPath: `/api/panel/gemini/environments/${match[1]}/stats` }
   }
 
   match = new RegExp(`^/gemini/environments/${ID_PART}/supplier$`).exec(sub)
@@ -423,6 +443,15 @@ export function matchAfoIntegrationRoute(method, sub) {
       kind: 'delegate',
       scope: 'vms:read',
       panelPath: `/api/panel/gemini/environments/${match[1]}/proxy/probe`,
+    }
+  }
+
+  match = new RegExp(`^/gemini/environments/${ID_PART}/fingerprint/reset$`).exec(sub)
+  if (match && m === 'POST') {
+    return {
+      kind: 'delegate',
+      scope: 'vms:write',
+      panelPath: `/api/panel/gemini/environments/${match[1]}/fingerprint/reset`,
     }
   }
 
@@ -627,6 +656,7 @@ export async function handleAfoPanelRoute(
         routing: routingConfig,
         fillTimezone: fillTimezoneFromExit,
         by: 'restart',
+        afoBackendModeStore: backendModeStore,
         runtimeOptions: { bindSubscription: req.apiKeyKind === 'master' || afoCfg.auto_bind_crag_subscription },
       })
       if (!started.ok) {

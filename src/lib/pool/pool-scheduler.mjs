@@ -24,7 +24,7 @@ import {
   isLeftoverQuotaScheduleOff,
   isQuotaWindowReason,
 } from './availability.mjs'
-import { listQuotaFromHeaders, noResetRejectExpired } from './quota-window.mjs'
+import { isLiftedNoResetReject, listQuotaFromHeaders, noResetRejectExpired } from './quota-window.mjs'
 import { hardBlockOf } from './rate-limit-service.mjs'
 import { unitCircuit } from './unit-circuit.mjs'
 import { validateDailySessionGatePatch } from './daily-session-gate.mjs'
@@ -49,6 +49,16 @@ const WAIT_TIMEOUT_MAX_MS = 120000
 export const QUEUE_MAX_MIN = 1
 export const QUEUE_MAX_MAX = 999
 
+export const POOL_STRATEGIES = Object.freeze(['balanced', 'fill', 'cache_first'])
+
+export function normalizePoolStrategy(raw, fallback = 'balanced') {
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (value === 'fill') return 'fill'
+  if (value === 'cache_first') return 'cache_first'
+  if (value === 'balanced' || value === 'least_inflight_swrr' || value === 'round_robin') return 'balanced'
+  return fallback
+}
+
 /** routing.pool defaults (shared by panel & routing-runtime normalization). */
 export const DEFAULT_POOL_ROUTING = Object.freeze({
   strategy: 'balanced',
@@ -56,8 +66,7 @@ export const DEFAULT_POOL_ROUTING = Object.freeze({
   max_subagents_per_session: null,
   queue_max: 50,
   fallback_wait_timeout_ms: 30000,
-  session_affinity_first: false,
-  fresh_account_isolation_ms: 0,
+  session_affinity_first: true,
 })
 
 const DEFAULT_CONFIG = {
@@ -88,18 +97,13 @@ export function normalizePoolRouting(pool = {}) {
   delete next.max_waiters_per_account
   delete next.circuit_failure_threshold
   delete next.circuit_open_ms
-  next.strategy = next.strategy === 'fill' ? 'fill' : 'balanced'
+  delete next.fresh_account_isolation_ms
+  delete next.family_affinity_first
+  next.strategy = normalizePoolStrategy(next.strategy, DEFAULT_POOL_ROUTING.strategy)
   next.max_primary_sessions = sessionLimit(next.max_primary_sessions, 1)
   next.max_subagents_per_session = sessionLimit(next.max_subagents_per_session, 0)
-  next.session_affinity_first = next.session_affinity_first === true
-  next.fresh_account_isolation_ms = clampNumber(
-    next.fresh_account_isolation_ms,
-    DEFAULT_POOL_ROUTING.fresh_account_isolation_ms,
-    0,
-    Number.MAX_SAFE_INTEGER,
-  )
+  next.session_affinity_first = next.session_affinity_first !== false
   next.fable_requires_max = next.fable_requires_max === true
-  next.family_affinity_first = next.family_affinity_first === true
   next.keep_pin_on_model_gate = next.keep_pin_on_model_gate === true
   next.reset_priority = next.reset_priority !== false
   next.queue_max = clampNumber(next.queue_max, DEFAULT_POOL_ROUTING.queue_max, QUEUE_MAX_MIN, QUEUE_MAX_MAX)
@@ -214,6 +218,7 @@ function guardResetMs(value) {
 
 function guardWindowReading(window, now) {
   if (!window || typeof window !== 'object') return null
+  if (isLiftedNoResetReject(window)) return null
   const until = guardResetMs(window.reset)
   if (until != null && until <= now) return null
   const status = String(window.status || '').toLowerCase()
@@ -399,7 +404,6 @@ function parseJsonSafe(raw, fallback = null) {
 export class PoolScheduler extends EventEmitter {
   constructor({
     projectRoot,
-    stickyRouter = null,
     accountQuota = null,
     runtimeRepo = null,
     workerHealth = null,
@@ -411,7 +415,6 @@ export class PoolScheduler extends EventEmitter {
     super()
     this.setMaxListeners(100)
     this.projectRoot = projectRoot
-    this.stickyRouter = stickyRouter
     this.accountQuota = accountQuota
     this.runtimeRepo = runtimeRepo
     this.workerHealth = workerHealth
@@ -1599,6 +1602,13 @@ export class PoolScheduler extends EventEmitter {
 
   markCooldown(candidate, { until, reason, model = null, status = 'cooldown' } = {}) {
     if (candidate?.accountId) this._lastWrittenHeartbeats.delete(candidate.accountId)
+    // Rust owns transient cooldowns (429/529/overload/transport) via switchNode/releaseLease.
+    // Avoid dual-writing shadow cooldown rows into accounts/account_runtime/vm.json when Rust
+    // runtime is active; keep persisting hard credential deaths (`disabled`) and auth cooldowns.
+    if (this.schedulerRuntime != null && status === 'cooldown' && !isAuthCooldownReason(reason)) {
+      this.healthCache.delete(candidate?.vmId)
+      return
+    }
     const normModel = model ? normalizeModel(model) : null
     const pgPool = this._resolvePgPool()
     if (pgPool && typeof pgPool.query === 'function') {
@@ -1803,6 +1813,25 @@ export class PoolScheduler extends EventEmitter {
   }
 
   applyQuotaRestriction(vm, accountId, { until, reason, file }) {
+    // When Rust scheduler is active, soft quota restrictions are evaluated natively in Rust from
+    // raw `quota_util_5h_pct` / `quota_util_7d_pct` telemetry. Never write shadow cooldowns or
+    // encode soft quota restrictions as `schedulable=false`.
+    if (this.schedulerRuntime != null) {
+      const hasLegacyQuotaPark =
+        isQuotaWindowReason(vm?.temp_unschedulable_reason) || isQuotaWindowReason(vm?.claude?.temp_unschedulable_reason)
+      if (hasLegacyQuotaPark && file) {
+        const cleaned = clearVmQuotaRestriction(file)
+        if (cleaned) {
+          vm.claude = cleaned.claude || vm.claude
+          delete vm.temp_unschedulable_until
+          delete vm.temp_unschedulable_reason
+        }
+      }
+      if (typeof this.schedulerRuntime.pushTelemetryNow === 'function') {
+        void this.schedulerRuntime.pushTelemetryNow().catch(() => {})
+      }
+      return
+    }
     const pgPool = this._resolvePgPool()
     if (pgPool && typeof pgPool.query === 'function') {
       const prev = this._pgRuntimeStateCache.get(accountId) || { account_id: accountId, vm_id: vm.id }
@@ -1833,13 +1862,6 @@ export class PoolScheduler extends EventEmitter {
       vm.temp_unschedulable_until = next.temp_unschedulable_until
       vm.temp_unschedulable_reason = next.temp_unschedulable_reason
     }
-    this.schedulerRuntime?.enqueueTelemetry?.([
-      {
-        node_key: formatNodeKey('claude_vm', vm.id),
-        schedulable: false,
-        unschedulable_reason: reason || 'quota_restricted',
-      },
-    ])
   }
 
   clearQuotaRestriction(vm, accountId, file, state = undefined) {
@@ -1882,13 +1904,9 @@ export class PoolScheduler extends EventEmitter {
       delete vm.temp_unschedulable_until
       delete vm.temp_unschedulable_reason
     }
-    this.schedulerRuntime?.enqueueTelemetry?.([
-      {
-        node_key: formatNodeKey('claude_vm', vm.id),
-        schedulable: true,
-        unschedulable_reason: null,
-      },
-    ])
+    if (typeof this.schedulerRuntime?.pushTelemetryNow === 'function') {
+      void this.schedulerRuntime.pushTelemetryNow().catch(() => {})
+    }
     return true
   }
 
@@ -1905,6 +1923,7 @@ export class PoolScheduler extends EventEmitter {
       health_cache: Object.fromEntries([...this.healthCache].map(([id, entry]) => [id, entry.value])),
       seats: seat.seats,
       codex_seats: seat.codex_seats,
+      main_pools: seat.main_pools ?? null,
       pool_queue: { global_queue_depth: seat.global_queue_depth, queue_max: seat.queue_max },
     }
   }
@@ -1916,19 +1935,58 @@ export class PoolScheduler extends EventEmitter {
     if (snap && typeof snap === 'object' && Array.isArray(snap.nodes)) {
       const rankByNodeKey = new Map()
       const pools = Array.isArray(snap.pools) ? snap.pools : []
-      const preferredPool = pools.find((p) => p?.pool_id === VIRTUAL_POOL_IDS.claude) || pools[0] || null
-      const orderedPools = preferredPool ? [preferredPool, ...pools.filter((p) => p !== preferredPool)] : pools
-      for (const pool of orderedPools) {
+      const virtualPoolIds = new Set(Object.values(VIRTUAL_POOL_IDS))
+      const enabledNodeKeys = new Set(
+        snap.nodes
+          .filter((n) => n && n.schedulable !== false && !n.permanent_unschedulable)
+          .map((n) => String(n.node_key || '')),
+      )
+      const shouldReplaceRank = (curr, next) => {
+        if (!curr) return true
+        // Prefer active named pools over fallback virtual pools (__virtual_*).
+        if (next.isNamed !== curr.isNamed) return next.isNamed
+        if (next.isNamed) {
+          // If a member row was disabled in one named pool while enabled in another, prefer the active membership.
+          if (next.memberDisabledOnly !== curr.memberDisabledOnly) return !next.memberDisabledOnly
+          // Across multiple active named pools, surface the deepest queue so overload/queuing is never hidden.
+          if (next.pool_queue_depth !== curr.pool_queue_depth) return next.pool_queue_depth > curr.pool_queue_depth
+          const nextEligible = next.schedule_rank != null
+          const currEligible = curr.schedule_rank != null
+          if (nextEligible !== currEligible) return nextEligible
+          if (nextEligible && currEligible && next.schedule_rank !== curr.schedule_rank) {
+            return next.schedule_rank < curr.schedule_rank
+          }
+          return false
+        }
+        // Among virtual pools, specific family virtual pools beat catch-all __virtual_all__.
+        if (next.isCatchAllVirtual !== curr.isCatchAllVirtual) return !next.isCatchAllVirtual
+        return false
+      }
+      for (const pool of pools) {
+        const poolId = String(pool?.pool_id || '')
+        if (!poolId) continue
+        const isNamed = !virtualPoolIds.has(poolId)
+        if (isNamed && (pool?.enabled === false || this.schedulerRuntime?.isPoolEnabled?.(poolId) === false)) {
+          continue
+        }
+        const isCatchAllVirtual = poolId === VIRTUAL_POOL_IDS.all
         const poolQueueDepth = Number(pool?.queue_depth) || 0
         for (const entry of Array.isArray(pool?.ranked_nodes) ? pool.ranked_nodes : []) {
           const key = String(entry?.node_key || '')
-          if (!key || rankByNodeKey.has(key)) continue
+          if (!key) continue
           const rank = typeof entry.rank === 'number' && Number.isFinite(entry.rank) ? entry.rank : null
-          rankByNodeKey.set(key, {
+          const memberDisabledOnly = isNamed && entry.exclude_reason === 'disabled' && enabledNodeKeys.has(key)
+          const candidate = {
+            isNamed,
+            isCatchAllVirtual,
+            memberDisabledOnly,
             schedule_rank: rank,
             schedule_rank_reason: entry.exclude_reason || (rank != null ? 'eligible' : null),
-            pool_queue_depth: poolQueueDepth,
-          })
+            pool_queue_depth: memberDisabledOnly ? 0 : poolQueueDepth,
+          }
+          if (shouldReplaceRank(rankByNodeKey.get(key), candidate)) {
+            rankByNodeKey.set(key, candidate)
+          }
         }
       }
       for (const node of snap.nodes) {
@@ -1959,6 +2017,17 @@ export class PoolScheduler extends EventEmitter {
             sessions,
             schedule_rank: rankInfo?.schedule_rank ?? null,
             schedule_rank_reason: rankInfo?.schedule_rank_reason ?? null,
+            main_pool: node.main_pool || 'openai',
+            ...(node.availability_state ? { availability_state: node.availability_state } : {}),
+            ...(typeof node.restricted === 'boolean' ? { restricted: node.restricted } : {}),
+            ...(Array.isArray(node.restrict_reasons) ? { restrict_reasons: node.restrict_reasons } : {}),
+            ...(Array.isArray(node.unavailable_reasons) ? { unavailable_reasons: node.unavailable_reasons } : {}),
+            ...(Number(node.restriction_until_ms) > 0
+              ? { restriction_until_ms: Number(node.restriction_until_ms) }
+              : {}),
+            ...(Number(node.effective_sub_weight) > 0
+              ? { effective_sub_weight: Number(node.effective_sub_weight) }
+              : {}),
           }
           continue
         }
@@ -2001,6 +2070,13 @@ export class PoolScheduler extends EventEmitter {
           sessions,
           schedule_rank: rankInfo?.schedule_rank ?? null,
           schedule_rank_reason: rankInfo?.schedule_rank_reason ?? fallbackReason,
+          main_pool: node.main_pool || 'anthropic',
+          ...(node.availability_state ? { availability_state: node.availability_state } : {}),
+          ...(typeof node.restricted === 'boolean' ? { restricted: node.restricted } : {}),
+          ...(Array.isArray(node.restrict_reasons) ? { restrict_reasons: node.restrict_reasons } : {}),
+          ...(Array.isArray(node.unavailable_reasons) ? { unavailable_reasons: node.unavailable_reasons } : {}),
+          ...(Number(node.restriction_until_ms) > 0 ? { restriction_until_ms: Number(node.restriction_until_ms) } : {}),
+          ...(Number(node.effective_sub_weight) > 0 ? { effective_sub_weight: Number(node.effective_sub_weight) } : {}),
         }
       }
       return {
@@ -2009,6 +2085,7 @@ export class PoolScheduler extends EventEmitter {
         global_queue_depth: Number(snap.global_queue_depth) || 0,
         queue_max: Number(snap.queue_max) || this.config.queue_max,
         pools,
+        main_pools: snap.main_pools || null,
       }
     }
     if (

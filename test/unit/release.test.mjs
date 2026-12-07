@@ -290,7 +290,7 @@ test('VERSION is the only application release version source', () => {
   const compose = fs.readFileSync(path.join(root, 'docker-compose.yml'), 'utf8')
   const vite = fs.readFileSync(path.join(root, 'web', 'vite.config.ts'), 'utf8')
 
-  assert.match(version, /^\d+\.\d+\.\d+$/)
+  assert.match(version, /^\d+\.\d+\.\d+(?:-nekocloud\.\d+)?$/)
   assert.equal(Object.hasOwn(pkg, 'version'), false)
   assert.equal(Object.hasOwn(lock, 'version'), false)
   assert.equal(Object.hasOwn(lock.packages[''], 'version'), false)
@@ -442,4 +442,89 @@ test('running helper blocks a duplicate update and exited helpers expose their a
     fs.rmSync(tmp, { recursive: true, force: true })
     clearReleaseCache()
   }
+})
+
+test('startHostUpgrade refuses in-panel upgrade to >= v2.0.0 on SQLite and allows PostgreSQL', async () => {
+  clearReleaseCache()
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-release-pg-gate-'))
+  const v2Fetch = async () => ({ ok: true, json: async () => ({ tag_name: 'v2.0.0', body: 'PG18+Redis only' }) })
+  try {
+    fs.writeFileSync(path.join(tmp, 'VERSION'), '1.5.160\n')
+    const docker = dockerFixture(tmp)
+
+    const sqliteStatus = await buildUpdateStatus({
+      projectRoot: tmp,
+      cacheMs: 0,
+      dbEngine: 'sqlite',
+      fetchImpl: v2Fetch,
+    })
+    assert.equal(sqliteStatus.pg_migration_required, true)
+    assert.match(sqliteStatus.migrate_pg_command, /upgrade --migrate-pg --version v2\.0\.0/)
+    assert.match(sqliteStatus.keep_sqlite_command, /upgrade --keep-sqlite/)
+
+    const blocked = await startHostUpgrade({
+      ...docker.options,
+      projectRoot: tmp,
+      confirm: true,
+      dbEngine: 'sqlite',
+      fetchImpl: v2Fetch,
+    })
+    assert.equal(blocked.status, 409)
+    assert.equal(blocked.error.code, 'pg_migration_required')
+    assert.equal(blocked.data.started, false)
+    assert.equal(docker.calls.length, 0, 'must not touch Docker when SQLite targets PG-only release')
+
+    clearReleaseCache()
+    const pgAllowed = await startHostUpgrade({
+      ...docker.options,
+      projectRoot: tmp,
+      confirm: true,
+      dbEngine: 'postgres',
+      fetchImpl: v2Fetch,
+    })
+    assert.equal(pgAllowed.status, 202)
+    assert.equal(pgAllowed.data.started, true)
+    assert.ok(docker.calls.some((call) => call.args[0] === 'run'))
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+    clearReleaseCache()
+  }
+})
+
+test('local fork versions compare against their upstream base without becoming valid upstream targets', () => {
+  assert.equal(compareSemver('2.0.2-nekocloud.1', '2.0.2'), 0)
+  assert.equal(compareSemver('2.0.2-nekocloud.1', '1.5.160'), 1)
+  assert.equal(compareSemver('2.0.2-nekocloud.1', '2.0.3'), -1)
+  assert.equal(normalizeTag('v2.0.2-nekocloud.1'), '')
+})
+
+test('fork VERSION update status includes only newer upstream changes and keeps its display version', async (t) => {
+  clearReleaseCache()
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-fork-release-'))
+  t.after(() => {
+    clearReleaseCache()
+    fs.rmSync(root, { recursive: true, force: true })
+  })
+  fs.writeFileSync(path.join(root, 'CHANGELOG.md'), FIXTURE)
+  for (const [current, base, newer] of [
+    ['1.2.6-nekocloud.1', 'v1.2.6', ['1.2.7']],
+    ['1.2.7-nekocloud.1', 'v1.2.7', []],
+  ]) {
+    fs.writeFileSync(path.join(root, 'VERSION'), `${current}\n`)
+    const status = await buildUpdateStatus({
+      projectRoot: root,
+      cacheMs: 0,
+      dbEngine: 'postgres',
+      fetchImpl: releaseFetch,
+    })
+    assert.equal(status.current, current)
+    assert.equal(status.current_tag, base)
+    assert.equal(status.update_available, newer.length > 0)
+    assert.deepEqual(
+      status.changelog.map((entry) => entry.version),
+      newer,
+    )
+    assert.equal(status.needs_wrap_cli_sync, false, 'old wrap-cli changes must not be advertised as pending')
+  }
+  assert.equal(publicRelease({ tag_name: 'v1.2.8-nekocloud.1' }), null)
 })

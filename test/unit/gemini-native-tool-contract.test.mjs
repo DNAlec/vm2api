@@ -7,12 +7,11 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
-import { DatabaseSync } from 'node:sqlite'
 import { setImmediate as immediate } from 'node:timers/promises'
 import test from 'node:test'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { sanitizeErrorDetailsForLog } from '../../src/lib/core/errors.mjs'
-import { applyMigrations } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { RequestAttemptsRepo } from '../../src/lib/db/repos/request-attempts-repo.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
@@ -1422,13 +1421,13 @@ test('local tool validation is request-scoped for release and failover without t
   }
 })
 
-function switchAttemptFixture(
+async function switchAttemptFixture(
   t,
   { switchError, reacquireError, transient = false, abortWait = false, abortSwitch = false } = {},
 ) {
-  const db = new DatabaseSync(':memory:')
-  applyMigrations(db)
-  t.after(() => db.close())
+  const testDb = await openTestDatabase({ prefix: 'gemini_switch_attempt' })
+  const db = testDb.db
+  t.after(() => testDb.close())
   const attemptsRepo = new RequestAttemptsRepo(db)
   const snapshots = []
   const complete = attemptsRepo.complete.bind(attemptsRepo)
@@ -1527,7 +1526,7 @@ for (const [label, makeError, specificCode] of [
 ]) {
   test(`switch failure persists final attempt: ${label}`, async (t) => {
     const switchError = makeError()
-    const f = switchAttemptFixture(t, { switchError })
+    const f = await switchAttemptFixture(t, { switchError })
     const response = await f.run()
     if (label === 'nonterminal') {
       assert.equal(response.status, 502)
@@ -1581,91 +1580,49 @@ for (const [label, makeError, specificCode] of [
   })
 }
 
-for (const sameAccount of [false, true]) {
-  test(`switch recovery retains failover attempt when retry proceeds (sameAccount=${sameAccount})`, async (t) => {
-    const f = switchAttemptFixture(t, {
-      transient: sameAccount,
-      ...(sameAccount ? { switchError: switchApiError(429, 'pool_exhausted') } : {}),
-    })
-    const response = await f.run()
-    assert.equal(response.status, 200, response.text)
-    const rows = f.rows()
-    assert.equal(rows.length, 2)
-    assert.equal(f.calls(), 2)
-    assert.equal(f.switches(), 1)
-    assert.equal(rows[0].action, 'failover')
-    assert.equal(rows[0].terminal_state, 'failed_retryable')
-    assert.equal(rows[0].error_code, null)
-    assert.deepEqual(rows[0], f.firstRow())
-    assert.equal(rows[1].vm_id, sameAccount ? 'gemini:a' : 'gemini:b')
-    assert.equal(rows[1].account_id, sameAccount ? 'a' : 'b')
-    assert.equal(rows[1].terminal_state, 'verified')
-    assert.equal(f.switchLogs.length, 0)
-  })
-}
+test('switch recovery retains failover attempt when cross-account switch succeeds', async (t) => {
+  const f = await switchAttemptFixture(t, { transient: false })
+  const response = await f.run()
+  assert.equal(response.status, 200, response.text)
+  const rows = f.rows()
+  assert.equal(rows.length, 2)
+  assert.equal(f.calls(), 2)
+  assert.equal(f.switches(), 1)
+  assert.equal(rows[0].action, 'failover')
+  assert.equal(rows[0].terminal_state, 'failed_retryable')
+  assert.equal(rows[0].error_code, null)
+  assert.deepEqual(rows[0], f.firstRow())
+  assert.equal(rows[1].vm_id, 'gemini:b')
+  assert.equal(rows[1].account_id, 'b')
+  assert.equal(rows[1].terminal_state, 'verified')
+  assert.equal(f.switchLogs.length, 0)
+})
 
-for (const [label, makeError] of [
-  ['unavailable', () => new SchedulerUnavailableError('reacquire offline')],
-  ['quota', () => switchApiError(429, 'gemini_quota_exhausted')],
-  ['poison', () => switchApiError(409, 'poison_abort')],
-  ['422', () => switchApiError(422, 'invalid_selection')],
-  ['nonterminal', () => switchApiError(429, 'pool_exhausted')],
-  ['other', () => new Error('reacquire failed')],
-]) {
-  test(`switch recovery failure persists final attempt: ${label}`, async (t) => {
-    const reacquireError = makeError()
-    const f = switchAttemptFixture(t, {
-      transient: true,
-      switchError: switchApiError(429, 'pool_exhausted'),
-      reacquireError,
-    })
-    await f.run()
-    assert.equal(f.rows().length, 1)
-    assert.equal(f.calls(), 1)
-    assert.equal(f.rows()[0].action, 'stop')
-    assert.equal(f.rows()[0].terminal_state, 'failed')
-    assert.equal(f.switchLogs.length, 1)
-    if (label === 'nonterminal') {
-      assert.equal(f.thrown().status, 502)
-      assert.equal(f.thrown().code, 'gemini_inference_failed')
-    } else if (label === 'quota') {
-      assert.equal(f.thrown().status, 429)
-      assert.equal(f.thrown().code, 'gemini_quota_exhausted')
-    } else {
-      assert.equal(f.thrown(), reacquireError)
-    }
+test('switchNode failure on transient error stops cleanly without legacy Node reacquire bypass', async (t) => {
+  const f = await switchAttemptFixture(t, {
+    transient: true,
+    switchError: switchApiError(429, 'pool_exhausted'),
   })
-}
+  await f.run()
+  assert.equal(f.rows().length, 1)
+  assert.equal(f.calls(), 1)
+  assert.equal(f.switches(), 1)
+  assert.equal(f.acquisitions(), 1, 'Node must never bypass Rust switchNode failure with an unexcluded reacquire')
+  assert.equal(f.rows()[0].action, 'stop')
+  assert.equal(f.rows()[0].terminal_state, 'failed')
+  assert.equal(f.switchLogs.length, 1)
+  assert.equal(f.thrown().status, 502)
+  assert.equal(f.thrown().code, 'gemini_inference_failed')
+})
 
 test('switch cancellation retains failover attempt when switchNode throws AbortError', async (t) => {
-  const f = switchAttemptFixture(t, { abortSwitch: true })
+  const f = await switchAttemptFixture(t, { abortSwitch: true })
   await f.run()
   assert.equal(f.thrown(), f.aborted)
   assert.equal(f.rows().length, 1)
   assert.equal(f.calls(), 1)
   assert.equal(f.switches(), 1)
   assert.equal(f.acquisitions(), 1)
-  assert.equal(f.rows()[0].action, 'failover')
-  assert.equal(f.rows()[0].terminal_state, 'failed_retryable')
-  assert.equal(f.rows()[0].error_code, null)
-  assert.deepEqual(f.rows()[0], f.firstRow())
-  assert.equal(f.snapshots.length, 1, 'client cancellation must not complete the attempt again')
-  assert.equal(f.switchLogs.length, 0)
-})
-
-test('switch cancellation retains failover attempt when same-account retry sleep aborts', async (t) => {
-  const f = switchAttemptFixture(t, {
-    transient: true,
-    switchError: switchApiError(429, 'pool_exhausted'),
-    abortWait: true,
-  })
-  await f.run()
-  assert.equal(f.thrown().code, 'ABORT_ERR')
-  assert.equal(f.thrown().cause, f.aborted)
-  assert.equal(f.rows().length, 1)
-  assert.equal(f.calls(), 1)
-  assert.equal(f.switches(), 1)
-  assert.equal(f.acquisitions(), 1, 'cancelled sleep must not reacquire a node')
   assert.equal(f.rows()[0].action, 'failover')
   assert.equal(f.rows()[0].terminal_state, 'failed_retryable')
   assert.equal(f.rows()[0].error_code, null)
@@ -1721,7 +1678,11 @@ test('upstream failures and other invalid output retain health attribution', asy
     [[], 'unknown', 200],
   ]) {
     const failures = []
-    const runtime = createMockSchedulerRuntime({ onRelease: ({ payload }) => failures.push(payload) })
+    const runtime = createMockSchedulerRuntime({
+      onRelease: ({ payload }) => {
+        if (payload?.outcome !== 'aborted') failures.push(payload)
+      },
+    })
     const f = requiredToolFixture({
       runtime,
       frames,
@@ -3108,7 +3069,9 @@ test('native admission checks the normalized user turn before dispatch', async (
     }),
     runtime: createMockSchedulerRuntime({ onRelease: ({ payload }) => releases.push(payload) }),
   })
-  const instruction = '<system-reminder>You are Codex.</system-reminder>'
+  // The normalizer unwraps system-reminder tags; instructions retain their shell
+  // and expand the identity so admission must measure the normalized bytes.
+  const instruction = '<instructions>You are Codex.</instructions>'
   const content = 'x'.repeat(16_379 - instruction.length) + instruction
   assert.equal(Buffer.byteLength(content), 16_379)
   const res = await f.call({ model, max_tokens: 128, messages: [{ role: 'user', content }] }, { path: '/v1/messages' })
@@ -3663,7 +3626,9 @@ for (const native of [false, true]) {
     })
     const req = nativeRequest('gemini', true)
     await f.call(req.body, { path: req.path })
-    assert.equal(f.logs[0].error_code, 'gemini_quota_exhausted')
+    // Real Google 429 now follows the upstream channel-scoped refusal policy.
+    assert.equal(f.logs[0].error_code, 'refusal_guard')
+    assert.equal(f.logs[0].upstream_status, 429)
     assert.equal(f.logs[0].usage.output_tokens, 5)
     assert.equal(f.calls, 1)
     assert.equal(releases[0].http_status, 429)
@@ -4628,6 +4593,17 @@ test('agy maxMessageTokens context overflow returns a non-failover 400 instead o
       },
     ],
     ['raw worker executor error', { error: agyMessage, code: 'acp_executor_error', source: 'worker' }],
+    [
+      'explicit context_length_exceeded',
+      { code: 'context_length_exceeded', error: 'serializing trajectory: no messages fit in token budget' },
+    ],
+    [
+      'serializing trajectory no messages fit',
+      {
+        code: 'acp_executor_error',
+        error: 'agent executor error: serializing trajectory: no messages fit in token budget',
+      },
+    ],
   ]
   for (const [name, body] of envelopes) {
     for (const native of [false, true]) {
@@ -4670,6 +4646,171 @@ test('agy maxMessageTokens context overflow returns a non-failover 400 instead o
       assert.equal(failed.error.code, 'context_length_exceeded', label)
       assert.equal(failed.error.limit, undefined, label)
       assert.equal(native ? g.directCalls.length : g.calls, 1, label)
+
+      // Anthropic /v1/messages returns Anthropic-compatible `prompt is too long` + invalid_request_error
+      // so Claude Code auto-compact triggers reliably without refusal_guard rewrite.
+      const h = fixture({ ...opts, runtime: createMockSchedulerRuntime() })
+      const anth = await h.call(
+        { model, max_tokens: 64, messages: [{ role: 'user', content: 'hello' }] },
+        { path: '/v1/messages' },
+      )
+      assert.equal(anth.status, 400, `${label} anthropic`)
+      const anthBody = JSON.parse(anth.text)
+      assert.equal(anthBody.type, 'error', `${label} anthropic`)
+      assert.equal(anthBody.error.type, 'invalid_request_error', `${label} anthropic`)
+      assert.equal(anthBody.error.code, 'context_length_exceeded', `${label} anthropic`)
+      assert.match(anthBody.error.message, /^prompt is too long:/i, `${label} anthropic`)
+      assert.equal(anthBody.error.details?.reason, 'context_length_exceeded', `${label} anthropic`)
+      assert.doesNotMatch(anthBody.error.message, /上游不支持/, `${label} anthropic`)
+      assert.equal(native ? h.directCalls.length : h.calls, 1, `${label} anthropic`)
+    }
+  }
+})
+
+test('context_length_exceeded formats standard compact-trigger errors across OpenAI Chat, Responses, Anthropic and Gemini Native', async () => {
+  const agyMessage =
+    'Agent execution terminated due to error. agent executor error: generating and executing: ' +
+    'serializing trajectory: maxMessageTokens must be positive, got 0'
+  const cleanMsg =
+    'The input token count exceeds the maximum number of tokens allowed for this model. ' +
+    'Compact or truncate the conversation history and retry.'
+  const envelopes = [
+    ['legacy agy 502 maxMessageTokens', 502, { error: agyMessage, code: 'acp_executor_error', source: 'worker' }],
+    [
+      'craggemini 0.6.12 direct 400 context_length_exceeded',
+      400,
+      {
+        error: cleanMsg,
+        code: 'context_length_exceeded',
+        source: 'worker',
+        retryable: false,
+        failoverable: false,
+      },
+    ],
+    [
+      'craggemini 0.6.12 nested OpenAI 400 context_length_exceeded',
+      400,
+      {
+        error: {
+          type: 'invalid_request_error',
+          code: 'context_length_exceeded',
+          message: cleanMsg,
+        },
+      },
+    ],
+    [
+      'python host forwarded 400 worker_code=context_length_exceeded',
+      400,
+      {
+        code: 'gemini_invalid_request',
+        worker_code: 'context_length_exceeded',
+        message: cleanMsg,
+        upstream_status: 400,
+        retryable: false,
+        failoverable: false,
+      },
+    ],
+  ]
+
+  for (const [name, status, body] of envelopes) {
+    for (const native of [false, true]) {
+      const label = `${name} native=${native}`
+      const makeOpts = () => {
+        const runtime = createMockSchedulerRuntime()
+        return {
+          runtime,
+          opts: {
+            native,
+            runtime,
+            envIds: ['env-a', 'env-b'],
+            responseStatus: status,
+            responseHeaders: { 'content-type': 'application/json' },
+            directOutcome: () => ({ ok: false, fallback: false, error: mapCragWorkerError(status, body) }),
+            responseFactory: () => Readable.from([Buffer.from(JSON.stringify(body))]),
+          },
+        }
+      }
+
+      // 1. OpenAI Chat (non-stream & stream): HTTP 400 with top-level error.code = 'context_length_exceeded'
+      for (const stream of [false, true]) {
+        const { runtime, opts } = makeOpts()
+        const f = fixture(opts)
+        const out = await f.call(
+          { model, stream, messages: [{ role: 'user', content: 'hello' }] },
+          { path: '/v1/chat/completions' },
+        )
+        assert.equal(out.status, 400, `${label} chat stream=${stream}`)
+        const parsed = JSON.parse(out.text)
+        assert.equal(parsed.error.type, 'invalid_request_error', `${label} chat stream=${stream}`)
+        assert.equal(parsed.error.code, 'context_length_exceeded', `${label} chat stream=${stream}`)
+        assert.doesNotMatch(parsed.error.message, /maxMessageTokens/, `${label} chat stream=${stream}`)
+        assert.equal(native ? f.directCalls.length : f.calls, 1, `${label} chat no failover`)
+        assert.equal(runtime.failures.length, 1, `${label} chat failures`)
+        assert.equal(runtime.failures[0].failure.http_status, 400, `${label} chat status`)
+        assert.equal(runtime.failures[0].failure.error_class, 'context_too_long', `${label} chat error_class`)
+      }
+
+      // 2. OpenAI Responses (non-stream): HTTP 400 with top-level error.code = 'context_length_exceeded'
+      {
+        const { runtime, opts } = makeOpts()
+        const f = fixture(opts)
+        const out = await f.call({ model, input: 'hello', stream: false }, { path: '/v1/responses' })
+        assert.equal(out.status, 400, `${label} responses non-stream`)
+        const parsed = JSON.parse(out.text)
+        assert.equal(parsed.error.type, 'invalid_request_error', `${label} responses non-stream`)
+        assert.equal(parsed.error.code, 'context_length_exceeded', `${label} responses non-stream`)
+        assert.equal(native ? f.directCalls.length : f.calls, 1, `${label} responses non-stream no failover`)
+        assert.equal(runtime.failures[0].failure.error_class, 'context_too_long', `${label} responses non-stream`)
+      }
+
+      // 3. OpenAI Responses (stream): HTTP 200 SSE response.failed with error.code = 'context_length_exceeded'
+      {
+        const { runtime, opts } = makeOpts()
+        const f = fixture(opts)
+        const out = await f.call({ model, input: 'hello', stream: true }, { path: '/v1/responses' })
+        assert.equal(out.status, 200, `${label} responses stream`)
+        const [event, data] = out.text.trim().split('\n')
+        assert.equal(event, 'event: response.failed', `${label} responses stream`)
+        const failed = JSON.parse(data.slice('data: '.length)).response
+        assert.equal(failed.error.code, 'context_length_exceeded', `${label} responses stream`)
+        assert.equal(native ? f.directCalls.length : f.calls, 1, `${label} responses stream no failover`)
+        assert.equal(runtime.failures[0].failure.error_class, 'context_too_long', `${label} responses stream`)
+      }
+
+      // 4. Anthropic Messages (non-stream & stream): HTTP 400 invalid_request_error with prompt-too-long semantics
+      for (const stream of [false, true]) {
+        const { runtime, opts } = makeOpts()
+        const f = fixture(opts)
+        const out = await f.call(
+          { model, max_tokens: 64, stream, messages: [{ role: 'user', content: 'hello' }] },
+          { path: '/v1/messages' },
+        )
+        assert.equal(out.status, 400, `${label} anthropic stream=${stream}`)
+        const parsed = JSON.parse(out.text)
+        assert.equal(parsed.type, 'error', `${label} anthropic stream=${stream}`)
+        assert.equal(parsed.error.type, 'invalid_request_error', `${label} anthropic stream=${stream}`)
+        assert.equal(parsed.error.code, 'context_length_exceeded', `${label} anthropic stream=${stream}`)
+        assert.match(parsed.error.message, /^prompt is too long:/i, `${label} anthropic stream=${stream}`)
+        assert.doesNotMatch(parsed.error.message, /maxMessageTokens/, `${label} anthropic stream=${stream}`)
+        assert.equal(native ? f.directCalls.length : f.calls, 1, `${label} anthropic no failover`)
+        assert.equal(runtime.failures[0].failure.error_class, 'context_too_long', `${label} anthropic`)
+      }
+
+      // 5. Gemini Native: keeps HTTP 400 INVALID_ARGUMENT
+      {
+        const { runtime, opts } = makeOpts()
+        const f = fixture(opts)
+        const out = await f.call(
+          { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+          { path: `/v1beta/models/${model}:generateContent` },
+        )
+        assert.equal(out.status, 400, `${label} gemini`)
+        const err = JSON.parse(out.text).error
+        assert.equal(err.code, 400, `${label} gemini`)
+        assert.equal(err.status, 'INVALID_ARGUMENT', `${label} gemini`)
+        assert.equal(native ? f.directCalls.length : f.calls, 1, `${label} gemini no failover`)
+        assert.equal(runtime.failures[0].failure.error_class, 'context_too_long', `${label} gemini`)
+      }
     }
   }
 })
@@ -4792,7 +4933,7 @@ test('passthrough undeclared tool call includes diagnostic rawName and cleanName
   }
 })
 
-test('503 queue_full with omitted retryable defaults to retryable=false and skips same_account_retry (#2286)', async () => {
+test('503 queue_full with omitted retryable defaults to retryable=false and skips same_account_retry (#2286)', async (t) => {
   const queueFullBody = { code: 'queue_full', message: 'slot queue saturated' }
   const mapped = mapCragWorkerError(503, queueFullBody)
   assert.equal(mapped.code, 'gemini_operation_busy')
@@ -4806,8 +4947,9 @@ test('503 queue_full with omitted retryable defaults to retryable=false and skip
   assert.equal(unavailableMapped.failoverable, true)
 
   for (const native of [true, false]) {
-    const db = new DatabaseSync(':memory:')
-    applyMigrations(db)
+    const testDb = await openTestDatabase({ prefix: 'gemini_queue_full' })
+    t.after(() => testDb.close())
+    const db = testDb.db
     const attemptsRepo = new RequestAttemptsRepo(db)
     const f = fixture({
       native,
@@ -4836,7 +4978,7 @@ test('503 queue_full with omitted retryable defaults to retryable=false and skip
     const rows = attemptsRepo.list(`req-2286-${native}`)
     assert.equal(rows.length, 1, `native=${native}: must not same_account_retry queue_full`)
     assert.equal(rows[0].action, 'stop', `native=${native}`)
-    db.close()
+    await testDb.close()
 
     // With a second account available, queue_full still fails over cleanly (failoverable defaults to true).
     let attempt = 0
@@ -5145,9 +5287,10 @@ for (const scenario of [
 ]) {
   test(scenario.name, async (t) => {
     const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gem-tail-close-'))
-    const store = new RequestLogStore({ dataDir, mode: 'normal' })
-    t.after(() => {
-      store.close()
+    const testDb = await openTestDatabase({ prefix: 'gemini_native_log' })
+    const store = new RequestLogStore({ dataDir, mode: 'normal', db: testDb.db, forceSyncWrite: true })
+    t.after(async () => {
+      await testDb.close()
       fs.rmSync(dataDir, { recursive: true, force: true })
     })
 
@@ -5251,9 +5394,10 @@ for (const scenario of [
 
 test('Gemini public handler persists one 200 verified row on post-res.end() close-before-finish without abort wipe (#2370)', async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gem-post-end-close-'))
-  const store = new RequestLogStore({ dataDir, mode: 'normal' })
-  t.after(() => {
-    store.close()
+  const testDb = await openTestDatabase({ prefix: 'gemini_native_log' })
+  const store = new RequestLogStore({ dataDir, mode: 'normal', db: testDb.db, forceSyncWrite: true })
+  t.after(async () => {
+    await testDb.close()
     fs.rmSync(dataDir, { recursive: true, force: true })
   })
   let abortCalls = 0

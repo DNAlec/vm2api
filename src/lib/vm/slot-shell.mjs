@@ -321,7 +321,7 @@ export function createSlotShell({
   let sessions = 0
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1 << 20 })
 
-  async function issueTicket(vmId, { login = false } = {}) {
+  async function issueTicket(vmId, { login = false, actor = null } = {}) {
     const vm = getVm(projectRoot, vmId)
     if (!vm) return refuse(404, 'vm_not_found', 'vm not found')
     if (isCodexVm(vm)) return refuse(409, 'no_container', 'GPT 槽没有容器，无法打开终端')
@@ -335,8 +335,8 @@ export function createSlotShell({
     for (const [t, v] of tickets) if (v.exp <= now) tickets.delete(t)
     if (tickets.size >= MAX_TICKETS) return refuse(429, 'shell_limit', '终端 ticket 过多，请稍后再试')
     const ticket = crypto.randomBytes(24).toString('base64url')
-    tickets.set(ticket, { vmId: vm.id, exp: now + TICKET_TTL_MS, login })
-    return { ok: true, ticket, expires_in: TICKET_TTL_MS / 1000, cli_bin: terminalClaudeBin(vm) }
+    tickets.set(ticket, { vmId: vm.id, exp: now + TICKET_TTL_MS, login, actor: actor || null })
+    return { ok: true, ticket, expires_in: TICKET_TTL_MS / 1000, cli_bin: terminalClaudeBin(vm, { projectRoot }) }
   }
 
   /** Single use: the ticket is burned whether or not it matches. */
@@ -386,6 +386,7 @@ export function createSlotShell({
       cols: clampInt(url.searchParams.get('cols'), 10, 500, 80),
       rows: clampInt(url.searchParams.get('rows'), 5, 200, 24),
       login: entry.login,
+      actor: entry.actor || null,
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
       sessions += 1
@@ -405,7 +406,7 @@ export function createSlotShell({
     let syncTimer
     let syncing = false
     let lastSyncError = ''
-    const sessionCli = terminalClaudeBin(vm)
+    const sessionCli = terminalClaudeBin(vm, { projectRoot })
     const configDir = `/tmp/kin-auth-${token}`
     let released = false
     const release = () => {
@@ -619,6 +620,8 @@ export function createSlotShell({
                 oauth,
                 source: oauth.source,
                 fromNativeLogin: true,
+                loadSource: 'native_login',
+                actor: size.actor || 'operator',
               })
             })(),
             remainingMs(),

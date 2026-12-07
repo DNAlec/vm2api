@@ -142,6 +142,23 @@ export function VmActionMenu({
             </DropdownMenuItem>
           ) : null}
           <DropdownMenuSeparator />
+          {env.auth_method !== 'api_key' ? (
+            <DropdownMenuItem onSelect={() => actions.openReauth(vm)}>
+              <Link2 />
+              重新授权
+            </DropdownMenuItem>
+          ) : null}
+          {admin &&
+          env.auth_method !== 'api_key' &&
+          actions.downloadGeminiJson ? (
+            <DropdownMenuItem
+              disabled={actions.downloadingJsonId === vm.id}
+              onSelect={() => actions.downloadGeminiJson?.(vm)}
+            >
+              <Download />
+              下载原始 JSON
+            </DropdownMenuItem>
+          ) : null}
           <DropdownMenuItem
             disabled={!canUsage || usageProbe.isPending}
             onSelect={() => usageProbe.mutate(vm)}
@@ -206,8 +223,17 @@ export function VmActionMenu({
             <RotateCcw />
             恢复状态
           </DropdownMenuItem>
-          {actions.disableGemini || actions.remove ? (
+          {actions.disableGemini || actions.enableGemini || actions.remove ? (
             <DropdownMenuSeparator />
+          ) : null}
+          {actions.enableGemini && env.auth_state === 'disabled' ? (
+            <DropdownMenuItem
+              disabled={actions.enablingId === vm.id}
+              onSelect={() => actions.enableGemini?.(vm)}
+            >
+              <Play className='text-[color:var(--status-ok)]' />
+              启用
+            </DropdownMenuItem>
           ) : null}
           {actions.disableGemini ? (
             <DropdownMenuItem

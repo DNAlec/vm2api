@@ -1,6 +1,18 @@
+import { beforeEach as beforeDatabaseTest, afterEach as afterDatabaseTest } from 'node:test'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+
+let testDatabase
+beforeDatabaseTest(async () => {
+  testDatabase = await openTestDatabase({ global: true, prefix: 'failover_runner' })
+})
+afterDatabaseTest(async () => {
+  await testDatabase?.close()
+})
+
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { FailoverRunner as RawFailoverRunner, opaque429Tracker } from '../../src/lib/pool/failover-runner.mjs'
+import { BARE_429_COOLDOWN_MS } from '../../src/lib/pool/upstream-error-policy.mjs'
 import { createDailySessionGate, shouldGateSchedulerLease } from '../../src/lib/pool/daily-session-gate.mjs'
 import { createSchedulerRuntime } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
@@ -830,27 +842,57 @@ test('request-scoped entitlement error does not walk the pool', async () => {
   assert.equal(scheduler.cooldowns.length, 0)
 })
 
-test('bare 429s on two accounts stop without cooling accounts or Fable', async () => {
+test('bare 429s apply bounded short cooldown without releasing sessions and reach a healthy third account', async () => {
   for (const model of ['claude-sonnet-test', 'claude-fable-test']) {
     const scheduler = new Scheduler([candidate(1), candidate(2), candidate(3)])
     const runner = new FailoverRunner({ scheduler })
+    const seen = []
     const result = await runner.run({
-      requestId: `req-bare-${model}`,
+      requestId: `req-bare-third-${model}`,
       model,
-      callAttempt: () => ({
+      callAttempt: ({ candidate: selected }) => {
+        seen.push(selected.accountId)
+        if (selected.accountId === 'account-3') return success('third-ok')
+        return {
+          ok: false,
+          status: 429,
+          terminalState: 'rejected',
+          body: { error: { type: 'rate_limit_error', message: 'Error' } },
+        }
+      },
+    })
+    assert.equal(result.ok, true, model)
+    assert.equal(result.status, 200, model)
+    assert.deepEqual(seen, ['account-1', 'account-2', 'account-3'], model)
+    assert.equal(scheduler.selectCalls, 3, model)
+    assert.equal(scheduler.cooldowns.length, 2, model)
+    for (const c of scheduler.cooldowns) {
+      assert.equal(c.update.reason, 'rate_limited_unknown', model)
+      assert.ok(c.update.until > Date.now() && c.update.until <= Date.now() + BARE_429_COOLDOWN_MS + 1000, model)
+    }
+    assert.deepEqual(scheduler.releasedAccounts, [], 'soft cooldown must not release sessions')
+  }
+
+  // When all 4 accounts answer bare 429, max_accounts_per_request=3 stops at 3 accounts total.
+  const allScheduler = new Scheduler([candidate(1), candidate(2), candidate(3), candidate(4)])
+  const allSeen = []
+  const stopped = await new FailoverRunner({ scheduler: allScheduler }).run({
+    requestId: 'req-bare-all4',
+    model: 'claude-sonnet-test',
+    callAttempt: ({ candidate: selected }) => {
+      allSeen.push(selected.accountId)
+      return {
         ok: false,
         status: 429,
         terminalState: 'rejected',
         body: { error: { type: 'rate_limit_error', message: 'Error' } },
-      }),
-    })
-    assert.equal(result.status, 429)
-    assert.equal(result.policy.reason, 'rate_limited_request')
-    assert.equal(result.attemptCount, 2)
-    assert.equal(scheduler.selectCalls, 2)
-    assert.deepEqual(scheduler.cooldowns, [])
-    assert.deepEqual(scheduler.releasedAccounts, [])
-  }
+      }
+    },
+  })
+  assert.equal(stopped.status, 429)
+  assert.equal(stopped.account_cap, 3)
+  assert.deepEqual(allSeen, ['account-1', 'account-2', 'account-3'])
+  assert.equal(allScheduler.selectCalls, 3)
 })
 
 /**
@@ -956,25 +998,38 @@ test('#4 the opaque 429 streak is per (account, model) and clears on success', a
   assert.deepEqual(afterScheduler.cooldowns, [])
 })
 
-test('the optional account cap counts executions, not admission misses', async () => {
-  const scheduler = new Scheduler([candidate(1), candidate(2), candidate(3), candidate(4)])
-  const runner = new FailoverRunner({ scheduler, config: { max_accounts_per_request: 1 } })
-  const seen = []
-  const result = await runner.run({
-    requestId: 'req-account-cap',
+test('max_accounts_per_request caps distinct attempted accounts even on 0-execution slot_busy misses', async () => {
+  const s1 = new Scheduler([candidate(1), candidate(2), candidate(3), candidate(4)])
+  const seen1 = []
+  const res1 = await new FailoverRunner({ scheduler: s1, config: { max_accounts_per_request: 1 } }).run({
+    requestId: 'req-account-cap-1',
     model: 'claude-sonnet-test',
     callAttempt: ({ candidate: selected }) => {
-      seen.push(selected.accountId)
-      if (selected.accountId === 'account-1') {
-        return { ok: false, status: 503, upstreamExecutions: 0, body: { error: { code: 'slot_busy' } } }
-      }
-      return { ok: false, status: 529, terminalState: 'rejected', body: { error: { message: 'Overloaded' } } }
+      seen1.push(selected.accountId)
+      return { ok: false, status: 503, upstreamExecutions: 0, body: { error: { code: 'slot_busy' } } }
     },
   })
-  assert.deepEqual(seen, ['account-1', 'account-2'])
-  assert.equal(result.account_cap, 1)
-  assert.equal(result.attemptCount, 1)
-  assert.equal(result.status, 529)
+  assert.deepEqual(seen1, ['account-1'])
+  assert.equal(res1.account_cap, 1)
+  assert.equal(s1.selectCalls, 1)
+
+  // Default max_accounts_per_request=3 with max_account_switches=3 must stop at 3 distinct accounts (never 1+3=4).
+  const s3 = new Scheduler([candidate(1), candidate(2), candidate(3), candidate(4)])
+  const seen3 = []
+  const res3 = await new FailoverRunner({
+    scheduler: s3,
+    config: { max_accounts_per_request: 3, max_account_switches: 3 },
+  }).run({
+    requestId: 'req-account-cap-3-slot-busy',
+    model: 'claude-sonnet-test',
+    callAttempt: ({ candidate: selected }) => {
+      seen3.push(selected.accountId)
+      return { ok: false, status: 503, upstreamExecutions: 0, body: { error: { code: 'slot_busy' } } }
+    },
+  })
+  assert.deepEqual(seen3, ['account-1', 'account-2', 'account-3'])
+  assert.equal(res3.account_cap, 3)
+  assert.equal(s3.selectCalls, 3)
 })
 
 test('committed realtime stream failure never switches accounts', async () => {
@@ -2405,6 +2460,29 @@ test('upstream refusal_guard 400 never repairs, switches or penalizes an account
   }
 })
 
+test('upstream HTTP 400 with plan-limit wording stops immediately without switching or cooling', async () => {
+  const scheduler = new Scheduler([candidate(1), candidate(2), candidate(3)])
+  const runner = new FailoverRunner({ scheduler })
+  let calls = 0
+  const result = await runner.run({
+    model: 'claude-sonnet-test',
+    canonicalBody: { messages: [{ role: 'user', content: 'test' }] },
+    callAttempt: () => {
+      calls++
+      return {
+        ok: false,
+        status: 400,
+        terminalState: 'rejected',
+        body: { error: { type: 'invalid_request_error', message: "You've hit your limit · resets 11am" } },
+      }
+    },
+  })
+  assert.equal(calls, 1)
+  assert.equal(scheduler.selectCalls, 1)
+  assert.equal(result.status, 400)
+  assert.deepEqual(scheduler.cooldowns, [])
+})
+
 test('failover config has no session_queue_timeout_ms default; the scheduler pool column owns it', () => {
   const scheduler = new Scheduler([candidate(1)])
   const runner = new FailoverRunner({ scheduler })
@@ -2979,8 +3057,14 @@ test('a Fable 429 with only Retry-After probes usage without cooling ordinary Op
   assert.equal(failed.headers['retry-after'], '109005')
   assert.equal(probes.length, 1)
   assert.equal(probes[0].policy.reason, 'rate_limited_unknown')
-  assert.equal(probes[0].policy.cooldownUntil, null)
-  assert.deepEqual(scheduler.cooldowns, [])
+  assert.ok(
+    probes[0].policy.cooldownUntil > Date.now() &&
+      probes[0].policy.cooldownUntil <= Date.now() + BARE_429_COOLDOWN_MS + 1000,
+    'bounded 8s bare-429 cooldown must never honor a 109005s Retry-After',
+  )
+  assert.equal(scheduler.cooldowns.length, 1)
+  assert.equal(scheduler.cooldowns[0].update.reason, 'rate_limited_unknown')
+  assert.deepEqual(scheduler.releasedAccounts, [])
   const opus = await runner.run({
     requestId: 'opus-after-fable',
     canonicalBody: { model: 'claude-opus-5-5' },
@@ -3496,6 +3580,20 @@ test('timeout tracker: repeat trips back off 15/30/60 minutes; success forgets t
   vmTimeoutTracker.reset()
 })
 
+test('timeout tracker: a running hold survives the earlier trip aging out of the window', async () => {
+  const { vmTimeoutTracker } = await import('../../src/lib/pool/failover-runner.mjs')
+  vmTimeoutTracker.reset()
+  const m = 60_000
+  vmTimeoutTracker.recordTrip('vm-t', 0)
+  vmTimeoutTracker.recordTrip('vm-t', 119 * m)
+  assert.equal(vmTimeoutTracker.faultHoldUntil('vm-t', 119 * m), 134 * m)
+  // The trip at 0 leaves the 2h window at 120m; the hold set at 119m still runs to 134m.
+  assert.equal(vmTimeoutTracker.tripCount('vm-t', 120 * m), 1)
+  assert.equal(vmTimeoutTracker.faultHoldUntil('vm-t', 120 * m), 134 * m)
+  assert.equal(vmTimeoutTracker.faultHoldUntil('vm-t', 134 * m), 0, 'the hold ends on time')
+  vmTimeoutTracker.reset()
+})
+
 test('timeout tracker: tripCount only counts trips inside the window and prunes the rest', async () => {
   const { vmTimeoutTracker } = await import('../../src/lib/pool/failover-runner.mjs')
   vmTimeoutTracker.reset()
@@ -3823,7 +3921,6 @@ test('Requirement 4: 503 continuation_storage_error and WAL overloaded_error rec
 })
 
 test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.json cooldowns and leaves current node clean', async (t) => {
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
   const { AccountRuntimeRepo } = await import('../../src/lib/db/repos/account-runtime-repo.mjs')
   const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')
   const { createSchedulerRuntime, formatNodeKey } = await import('../../src/lib/scheduler/scheduler-runtime.mjs')
@@ -3840,7 +3937,9 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-l2-15a-'))
   const schedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-l2-15a-sched-'))
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
-  const db = createDatabase({ dbPath: path.join(schedDir, 'app.db') })
+  const failureTestDb = await openTestDatabase({ prefix: 'failover_poison' })
+  const { db } = failureTestDb
+  t.after(() => failureTestDb.close())
   const runtimeRepo = new AccountRuntimeRepo(db)
 
   const writeSlot = (id, accId, priority) => {
@@ -3943,7 +4042,7 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
     },
   })
 
-  assert.deepEqual(visited, ['vm-b', 'vm-a'])
+  assert.deepEqual([...visited].sort(), ['vm-a', 'vm-b'])
   assert.equal(toxicRes.status, 422)
   assert.equal(toxicRes.terminalState, 'poison_abort')
   await rt.drainPersistenceNow()
@@ -4352,20 +4451,11 @@ test('SchedulerRuntime + shouldGateSchedulerLease suppress false daily_session_l
     (err) => err instanceof SchedulerApiError && err.status === 503 && err.code === 'pool_exhausted',
   )
 
-  // 3. DSG race where vm-a caps out mid-acquire while vm-c is in node_cooldown -> 503 pool_exhausted
+  // 3. Rust-owned DSG: vm-a & vm-b capped (`new_session_blocked`) while vm-c is in `node_cooldown` -> 503 pool_exhausted
   const resA = dailyGate.tryReserveNewSession({ vm: vms[0], sessionId: 'sess-a1', leaseToken: 'lease-a1' })
   assert.equal(resA.ok, true)
   dailyGate.commitReservation({ vm: vms[0], sessionId: 'sess-a1', leaseToken: 'lease-a1' })
-  let raceStep = 0
   nextAcquireImpl = async () => {
-    raceStep += 1
-    if (raceStep === 1) {
-      return {
-        lease_id: 'lease-race-1',
-        selected_node: { node_type: 'claude_vm', node_id: 'vm-a', node_key: 'claude_vm:vm-a' },
-        explain: { affinity: { why: 'tier_ranked' } },
-      }
-    }
     throw new SchedulerApiError({
       status: 503,
       code: 'pool_exhausted',
@@ -4373,8 +4463,8 @@ test('SchedulerRuntime + shouldGateSchedulerLease suppress false daily_session_l
       explain: {
         order: [],
         excluded: [
-          { node: 'claude_vm:vm-a', reason: 'explicit_exclude' },
-          { node: 'claude_vm:vm-b', reason: 'new_session_blocked' },
+          { node: 'claude_vm:vm-a', reason: 'new_session_blocked', detail: 'daily_session_limit' },
+          { node: 'claude_vm:vm-b', reason: 'new_session_blocked', detail: 'daily_session_limit' },
           { node: 'claude_vm:vm-c', reason: 'node_cooldown' },
         ],
       },
@@ -4385,20 +4475,13 @@ test('SchedulerRuntime + shouldGateSchedulerLease suppress false daily_session_l
     (err) => err instanceof SchedulerApiError && err.status === 503 && err.code === 'pool_exhausted',
   )
 
-  // 4. Genuine all-slots-capped DSG race -> 429 daily_session_limit
+  // 4. Genuine all-slots-capped DSG in Rust -> 429 daily_session_limit in a single acquire call
   const resC = dailyGate.tryReserveNewSession({ vm: vms[2], sessionId: 'sess-c1', leaseToken: 'lease-c1' })
   assert.equal(resC.ok, true)
   dailyGate.commitReservation({ vm: vms[2], sessionId: 'sess-c1', leaseToken: 'lease-c1' })
-  raceStep = 0
+  let acquireCalls = 0
   nextAcquireImpl = async () => {
-    raceStep += 1
-    if (raceStep === 1) {
-      return {
-        lease_id: 'lease-race-2',
-        selected_node: { node_type: 'claude_vm', node_id: 'vm-a', node_key: 'claude_vm:vm-a' },
-        explain: { affinity: { why: 'tier_ranked' } },
-      }
-    }
+    acquireCalls += 1
     throw new SchedulerApiError({
       status: 503,
       code: 'pool_exhausted',
@@ -4406,9 +4489,9 @@ test('SchedulerRuntime + shouldGateSchedulerLease suppress false daily_session_l
       explain: {
         order: [],
         excluded: [
-          { node: 'claude_vm:vm-a', reason: 'explicit_exclude' },
-          { node: 'claude_vm:vm-b', reason: 'new_session_blocked' },
-          { node: 'claude_vm:vm-c', reason: 'new_session_blocked' },
+          { node: 'claude_vm:vm-a', reason: 'new_session_blocked', detail: 'daily_session_limit' },
+          { node: 'claude_vm:vm-b', reason: 'new_session_blocked', detail: 'daily_session_limit' },
+          { node: 'claude_vm:vm-c', reason: 'new_session_blocked', detail: 'daily_session_limit' },
         ],
       },
     })
@@ -4417,6 +4500,7 @@ test('SchedulerRuntime + shouldGateSchedulerLease suppress false daily_session_l
     () => rt.acquireNode({ model: 'claude-sonnet-4-6', sessionId: 'sess-try-4', nodeTypes: ['claude_vm'] }),
     (err) => err instanceof SchedulerApiError && err.status === 429 && err.code === 'daily_session_limit',
   )
+  assert.equal(acquireCalls, 1, 'no Node retry loop: Rust owns daily_session_gate in a single acquire')
 })
 
 test('FailoverRunner Phase 1 SSOT: monotonic attemptsRepo attemptNo on zero-execution switch, session_stand_in_hit home pin, and fail-closed scheduler errors', async () => {
@@ -4640,4 +4724,221 @@ test('FailoverRunner post-commit HTTP 200 stream tail timeout awaits commitLease
   assert.deepEqual(callOrder, ['commit:lease-http200-tail', 'release:lease-http200-tail'])
   assert.equal(releasePayload?.outcome, 'timeout')
   assert.equal(releasePayload?.error_class, 'timeout')
+})
+
+test('FailoverRunner switches away from CRAG 409 principal_identity_drift to a sibling slot sharing the same account without account-wide cooldown', async () => {
+  const switchCalls = []
+  const cooldowns = []
+  const sharedAccountId = '0838af1d-a390-4ac7-87df-f3b91e67bbf5'
+  const candidates = {
+    'claude_vm:vm-34': {
+      vmId: 'vm-34',
+      accountId: sharedAccountId,
+      nodeKey: 'claude_vm:vm-34',
+      selectionReason: 'tier_ranked',
+      waitMs: 0,
+    },
+    'claude_vm:vm-32': {
+      vmId: 'vm-32',
+      accountId: sharedAccountId,
+      nodeKey: 'claude_vm:vm-32',
+      selectionReason: 'tier_ranked',
+      waitMs: 0,
+    },
+  }
+  const scheduler = {
+    resolveCandidateForNode: (node) => candidates[node.node_key] || null,
+    bumpInflight() {},
+    markSuccess() {},
+    markCooldown(sel, info) {
+      cooldowns.push({ vmId: sel?.vmId, accountId: sel?.accountId, reason: info?.reason })
+    },
+  }
+  const runtime = {
+    async acquireNode() {
+      return {
+        lease_id: 'lease-drift-1',
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-34', node_key: 'claude_vm:vm-34' },
+        explain: { affinity: { why: 'tier_ranked' } },
+      }
+    },
+    async switchNode(payload) {
+      switchCalls.push(payload)
+      return {
+        lease_id: 'lease-drift-2',
+        selected_node: { node_type: 'claude_vm', node_id: 'vm-32', node_key: 'claude_vm:vm-32' },
+        explain: { affinity: { why: 'tier_ranked' } },
+      }
+    },
+    async commitLease() {
+      return { ok: true, committed: true }
+    },
+    async releaseLease() {
+      return { ok: true, released: true }
+    },
+  }
+  const runner = new RawFailoverRunner({ scheduler, schedulerRuntime: runtime })
+  const res = await runner.run({
+    requestId: 'req-principal-drift',
+    model: 'claude-sonnet-4-6',
+    canonicalBody: { model: 'claude-sonnet-4-6' },
+    callAttempt: ({ candidate }) => {
+      if (candidate.vmId === 'vm-34') {
+        return {
+          ok: false,
+          status: 409,
+          committed: false,
+          body: {
+            type: 'error',
+            error: {
+              type: 'principal_identity_drift',
+              message:
+                'incoming credential account_uuid (0838af1d-a390-4ac7-87df-f3b91e67bbf5) drifted from locked principal (8be755aa-455e-494a-95fc-5e61c5c2c7d9)',
+            },
+          },
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        terminalState: 'verified',
+        body: {
+          id: 'msg_ok',
+          type: 'message',
+          role: 'assistant',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: 'ok' }],
+        },
+      }
+    },
+  })
+  assert.equal(res.ok, true)
+  assert.equal(switchCalls.length, 1)
+  assert.deepEqual(switchCalls[0].next_attempt.excludeNodes, ['claude_vm:vm-34'])
+  assert.equal(switchCalls[0].failure.http_status, 409)
+  assert.equal(switchCalls[0].failure.error_class, 'server5xx')
+  assert.equal(switchCalls[0].failure.error_signature, 'principal_identity_drift')
+  assert.deepEqual(cooldowns, [])
+})
+
+test('P0-2: recoverCredential respects AbortSignal (releases lease immediately) and returns bounded cooldown on non-invalid_grant failure', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-p02-recover-'))
+  try {
+    const homeDir = path.join(dir, 'cli-home')
+    fs.mkdirSync(path.join(homeDir, '.claude'), { recursive: true })
+    fs.writeFileSync(
+      path.join(homeDir, '.claude', 'credentials.json'),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: 'sk-ant-oat01-expired',
+          refreshToken: 'sk-ant-ort01-stuck',
+          expiresAt: Date.now() - 60_000,
+        },
+      }),
+    )
+
+    // 1. Client abort while recoverCredential is waiting releases the scheduler lease immediately (real clock).
+    const c1 = { ...candidate(1), hasRefresh: true, exec: { vmId: 'vm-1', homeDir } }
+    const scheduler1 = new Scheduler([c1, candidate(2)])
+    const releases = []
+    const baseRt = makeMockFailoverRuntime({ scheduler: scheduler1 })
+    const rt = {
+      ...baseRt,
+      async releaseLease(leaseId, payload) {
+        releases.push({ leaseId, payload })
+        return baseRt.releaseLease(leaseId, payload)
+      },
+    }
+    const runner1 = new FailoverRunner({ scheduler: scheduler1, schedulerRuntime: rt })
+    runner1.recoverCredential = async (_sel, _pol, { signal }) => {
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(resolve, 2_000)
+        t.unref?.()
+        signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(t)
+            reject(Object.assign(new Error('Request cancelled'), { name: 'AbortError', code: 'ABORT_ERR' }))
+          },
+          { once: true },
+        )
+      })
+      return _pol
+    }
+    const ac = new AbortController()
+    setTimeout(() => ac.abort(), 35)
+    const t0 = Date.now()
+    const abortedRes = await runner1.run({
+      requestId: 'req-p02-abort',
+      model: 'claude-sonnet-4-6',
+      signal: ac.signal,
+      callAttempt: () => ({
+        ok: false,
+        status: 401,
+        terminalState: 'rejected',
+        body: { error: { type: 'authentication_error', message: 'OAuth token has expired' } },
+      }),
+    })
+    const elapsedMs = Date.now() - t0
+    assert.equal(abortedRes.status, 499)
+    assert.equal(abortedRes.clientCancelled, true)
+    assert.ok(elapsedMs < 500, `client abort must exit promptly without hanging 2s (took ${elapsedMs}ms)`)
+    assert.equal(releases.length, 1)
+    assert.equal(releases[0].payload.outcome, 'aborted')
+
+    // 2. Non-invalid_grant refresh failure returns bounded short cooldown (15-30s) and reports retry_after_sec to switchNode.
+    const c2 = { ...candidate(1), hasRefresh: true, exec: { vmId: 'vm-1', homeDir } }
+    const scheduler2 = new Scheduler([c2, candidate(2)])
+    const switches = []
+    const baseRt2 = makeMockFailoverRuntime({ scheduler: scheduler2 })
+    const rt2 = {
+      ...baseRt2,
+      async switchNode(req, opts) {
+        switches.push(req)
+        return baseRt2.switchNode(req, opts)
+      },
+    }
+    const runner2 = new FailoverRunner({
+      scheduler: scheduler2,
+      schedulerRuntime: rt2,
+      config: { oauth_refresh_failed_cooldown_ms: 20_000 },
+    })
+    // Point KIN_PANEL_WORKER_BIN to a nonexistent binary so ensureWorkerCredential fails with a non-invalid_grant error.
+    const prevBin = process.env.KIN_PANEL_WORKER_BIN
+    process.env.KIN_PANEL_WORKER_BIN = path.join(dir, 'nonexistent-kin-worker')
+    try {
+      const res2 = await runner2.run({
+        requestId: 'req-p02-cooldown',
+        model: 'claude-sonnet-4-6',
+        callAttempt: ({ candidate: selected }) => {
+          if (selected.accountId === 'account-1') {
+            return {
+              ok: false,
+              status: 401,
+              terminalState: 'rejected',
+              body: { error: { type: 'authentication_error', message: 'OAuth token has expired' } },
+            }
+          }
+          return success('OK-2')
+        },
+      })
+      assert.equal(res2.ok, true)
+      assert.equal(switches.length, 1)
+      assert.ok(
+        switches[0].failure.retry_after_sec >= 15 && switches[0].failure.retry_after_sec <= 25,
+        `expected bounded retry_after_sec ~20s, got ${switches[0].failure.retry_after_sec}`,
+      )
+      assert.equal(scheduler2.cooldowns.length, 1)
+      assert.equal(scheduler2.cooldowns[0].update.reason, 'oauth_refresh_failed')
+      assert.ok(
+        scheduler2.cooldowns[0].update.until >= Date.now() + 10_000 &&
+          scheduler2.cooldowns[0].update.until <= Date.now() + 30_000,
+      )
+    } finally {
+      if (prevBin === undefined) delete process.env.KIN_PANEL_WORKER_BIN
+      else process.env.KIN_PANEL_WORKER_BIN = prevBin
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })

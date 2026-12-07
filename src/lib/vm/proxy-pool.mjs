@@ -449,12 +449,14 @@ export class ProxyPool extends EventEmitter {
     // that signs its certificate. Production passes neither, so the target is
     // api.anthropic.com:443 and verification uses the system trust store.
     anthropicProbe = {},
+    pgPool = null,
   } = {}) {
     super()
     // One listener per open panel stream.
     this.setMaxListeners(100)
     this.db = resolveStoreDb({ db, dataDir })
-    this.repo = new ProxiesRepo(this.db)
+    this._pgPool = pgPool || null
+    this.repo = new ProxiesRepo(this.db, this._pgPool ? { pgPool: this._pgPool } : undefined)
     this.onDisableVm = onDisableVm // (vmId, reason, proxyId) => void
     this.onDisconnectVm = onDisconnectVm // (vmId, reason, proxyId) => void — experimental tear-down
     this.onEnableVm = onEnableVm // (vmId, reason, proxyId) => void
@@ -484,6 +486,7 @@ export class ProxyPool extends EventEmitter {
     this._activeAnthropicProbes = new Map()
     // Node exits are not pool rows: px-local's geo is the control plane's, a node slot leaves elsewhere.
     this._exitGeo = new Map()
+    this._pgSaveChain = Promise.resolve()
     this.load()
   }
 
@@ -499,14 +502,25 @@ export class ProxyPool extends EventEmitter {
     this._anthropicResults?.clear()
   }
 
+  async loadAsync() {
+    try {
+      const [cfg, rows] = await Promise.all([this.repo.getConfigAsync({}), this.repo.loadAllAsync()])
+      this.state.config = { ...DEFAULT_CONFIG, ...(cfg || {}) }
+      this.state.proxies = rows.map(hydrateProxy)
+    } catch {
+      this.state = { config: { ...DEFAULT_CONFIG }, proxies: [] }
+    }
+    this._anthropicResults?.clear()
+  }
+
   reload() {
     this.load()
   }
 
   /** Re-bind to a fresh DB connection (after backup restore) and re-read. */
-  rebind(db) {
+  rebind(db, { pgPool = null } = {}) {
     this.db = db
-    this.repo = new ProxiesRepo(db)
+    this.repo = new ProxiesRepo(db, pgPool ? { pgPool } : undefined)
     this.load()
   }
 
@@ -516,14 +530,32 @@ export class ProxyPool extends EventEmitter {
       this._savePending = true
       return
     }
-    this.repo.setConfig(this.state.config)
-    this.repo.replaceAll(
-      this.state.proxies.map((p) => ({
-        ...p,
-        bound_vm_id: encodeBoundVmIds(boundVmIdsOf(p)),
-      })),
-    )
+    const configSnap = { ...this.state.config }
+    const proxiesSnap = this.state.proxies.map((p) => ({
+      ...p,
+      bound_vm_id: encodeBoundVmIds(boundVmIdsOf(p)),
+    }))
+    if (typeof this.repo?._resolvePgPool === 'function' && this.repo._resolvePgPool()) {
+      const repoRef = this.repo
+      this._pgSaveChain = this._pgSaveChain
+        .then(async () => {
+          await repoRef.setConfigAsync(configSnap)
+          await repoRef.replaceAllAsync(proxiesSnap)
+        })
+        .catch((err) => {
+          console.warn('[proxy-pool] async PG save failed:', err?.message || err)
+        })
+      this.emit('change')
+      return
+    }
+    this.repo.setConfig(configSnap)
+    this.repo.replaceAll(proxiesSnap)
     this.emit('change')
+  }
+
+  /** Wait for any in-flight async PostgreSQL persistence to finish (shutdown / tests). */
+  async flush() {
+    await this._pgSaveChain
   }
 
   /**
@@ -874,9 +906,10 @@ export class ProxyPool extends EventEmitter {
 
   /**
    * Restore pool↔VM binding after start/restart.
-   * Prefer an existing bind, then the VM's last proxy id, then a free allocate.
+   * Prefer an existing bind, then the VM's last proxy id, then a free allocate
+   * under the same ownership options as `allocateForVm`.
    */
-  ensureBoundToVm(vmId, preferredId = null) {
+  ensureBoundToVm(vmId, preferredId = null, allocation = {}) {
     if (!vmId) return null
     if (this.state.proxies.some((p) => proxyHasVm(p, vmId) && proxyBlockedReason(p, this.state.config.ipv6_enabled)))
       return null
@@ -888,7 +921,7 @@ export class ProxyPool extends EventEmitter {
       const bound = this.bind(preferredId, vmId)
       if (bound.ok) return this.getProxyForVm(vmId)
     }
-    return this.allocateForVm(vmId)
+    return this.allocateForVm(vmId, allocation)
   }
 
   /** Allocate one healthy proxy with remaining capacity and bind to vmId */

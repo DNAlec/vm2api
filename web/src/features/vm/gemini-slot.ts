@@ -25,6 +25,13 @@ type GeminiWindowPick = {
   resetAt: string | null
 }
 
+function parseResetMs(resetAt: string | null | undefined): number {
+  if (!resetAt) return NaN
+  const ms = Date.parse(resetAt)
+  // Protobuf zero timestamps (`1970-01-01T00:00:00Z`) mean window not started, not expired.
+  return Number.isFinite(ms) && ms > 0 ? ms : NaN
+}
+
 function pickTightestWindow(
   entries: ReadonlyArray<{
     remaining_fraction: number | null
@@ -32,30 +39,35 @@ function pickTightestWindow(
   }>,
   now: number
 ): GeminiWindowPick {
-  // Reset windows no longer describe current capacity. Missing reset times
-  // retain their existing meaning, matching the scheduler's quota admission.
+  // Reset windows no longer describe current capacity. Missing or zero-epoch reset
+  // times retain their existing meaning, matching the scheduler's quota admission.
   const currentEntries = entries.filter((entry) => {
-    const reset = Date.parse(entry.reset_at ?? '')
+    const reset = parseResetMs(entry.reset_at)
     return !Number.isFinite(reset) || reset > now
   })
   let minRemaining: number | null = null
   let resetAt: string | null = null
   for (const entry of currentEntries) {
     if (!isValidFraction(entry.remaining_fraction)) continue
+    const entryReset = Number.isFinite(parseResetMs(entry.reset_at))
+      ? (entry.reset_at ?? null)
+      : null
     if (minRemaining == null || entry.remaining_fraction < minRemaining) {
       minRemaining = entry.remaining_fraction
-      resetAt = entry.reset_at ?? null
+      resetAt = entryReset
     } else if (
       entry.remaining_fraction === minRemaining &&
       !resetAt &&
-      entry.reset_at
+      entryReset
     ) {
-      resetAt = entry.reset_at
+      resetAt = entryReset
     }
   }
   if (minRemaining == null) {
     const fallbackReset =
-      currentEntries.find((entry) => entry.reset_at)?.reset_at ?? null
+      currentEntries.find((entry) =>
+        Number.isFinite(parseResetMs(entry.reset_at))
+      )?.reset_at ?? null
     return { utilization: null, resetAt: fallbackReset }
   }
   return {
@@ -127,10 +139,10 @@ export function geminiQuotaWindows(environment: GeminiEnvironment): {
     weekly:
       weekly ??
       pickTightestWindow(
-        quotas.filter(
-          (entry) =>
-            Date.parse(entry.reset_at ?? '') - now > LONG_HORIZON_WINDOW_MS
-        ),
+        quotas.filter((entry) => {
+          const reset = parseResetMs(entry.reset_at)
+          return Number.isFinite(reset) && reset - now > LONG_HORIZON_WINDOW_MS
+        }),
         now
       ),
   }
@@ -162,16 +174,46 @@ export function geminiSlot(
       : null
   const persistedUnsched = environment.unschedulable ?? null
   const accountError = geminiAccountErrorText(account)
+  // Transitional schedule_state aligned with Frozen Contract §5:
+  // 'on' whenever availability_state === 'available' (restricted lives inside available);
+  // 'off' | 'unschedulable' when unavailable.
   const scheduleState: ScheduleState =
-    auth === 'disabled' || environment.schedulable === false
-      ? 'off'
-      : auth === 'reauth_required' ||
-          Boolean(persistedUnsched) ||
-          Boolean(status.blocker)
-        ? 'unschedulable'
-        : status.group === 'restricted' || status.group === 'quota_exhausted'
-          ? 'restricted'
-          : 'on'
+    auth === 'authorized' && persistedUnsched?.reason
+      ? 'unschedulable'
+      : auth === 'disabled' || environment.schedulable === false
+        ? 'off'
+        : auth === 'reauth_required' ||
+            Boolean(persistedUnsched) ||
+            Boolean(status.blocker)
+          ? 'unschedulable'
+          : status.availability === 'unavailable'
+            ? 'off'
+            : 'on'
+  const restrictReasons = environment.restrict_reasons?.length
+    ? environment.restrict_reasons
+    : status.restricted
+      ? [
+          ...(environment.quota_status?.state === 'exhausted'
+            ? ['quota_gate_reached']
+            : []),
+          ...(circuit || restriction ? ['rate_limited_429'] : []),
+        ]
+      : []
+  const unavailableReasons = environment.unavailable_reasons?.length
+    ? environment.unavailable_reasons
+    : status.availability === 'unavailable'
+      ? [
+          ...(auth === 'disabled' || environment.schedulable === false
+            ? ['disabled']
+            : auth === 'reauth_required'
+              ? ['auth_dead']
+              : persistedUnsched?.reason
+                ? ['permanent_ban']
+                : environment.proxy_ready === false
+                  ? ['proxy_not_ready']
+                  : ['disabled']),
+        ]
+      : []
   const unschedulableReason =
     persistedUnsched?.reason ??
     (auth === 'reauth_required'
@@ -226,6 +268,18 @@ export function geminiSlot(
         }
       : {}),
     origin: environment.owner_user_id ? 'admin_assigned' : 'platform',
+    main_pool: 'google',
+    availability_state: status.availability,
+    restricted: status.restricted,
+    restrict_reasons: restrictReasons,
+    unavailable_reasons: unavailableReasons,
+    weight:
+      typeof environment.weight === 'number' &&
+      Number.isInteger(environment.weight) &&
+      environment.weight >= 1 &&
+      environment.weight <= 100
+        ? environment.weight
+        : 10,
     schedulable,
     schedule_state: scheduleState,
     schedule_level:
@@ -249,7 +303,12 @@ export function geminiSlot(
               }
             : {}),
         }
-      : {}),
+      : status.restricted && status.restrictReason
+        ? {
+            restriction_reason: restrictReasons[0] ?? 'quota_gate_reached',
+            restriction_text: status.restrictReason,
+          }
+        : {}),
     ...(circuit ? { circuit } : {}),
     email:
       environment.email ||
@@ -270,6 +329,9 @@ export function geminiSlot(
       : {}),
     ...(environment.credential_history !== undefined
       ? { credential_history: environment.credential_history }
+      : {}),
+    ...(environment.auto_stop !== undefined
+      ? { auto_stop: environment.auto_stop }
       : {}),
     // Same pool row a normal slot carries, so ProxyChip renders one way for both.
     proxy: proxies?.find((p) => p.id === environment.proxy_id) ?? {

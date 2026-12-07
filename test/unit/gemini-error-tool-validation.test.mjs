@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { sanitizeErrorDetailsForLog } from '../../src/lib/core/errors.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
@@ -113,9 +114,10 @@ test('pool exhaustion preserves scheduler explain internally and Retry-After wit
 
 test('normal logs persist exclusion counts and upstream reasons without enabling body capture', async (t) => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-error-diagnostics-'))
-  const store = new RequestLogStore({ dataDir, mode: 'normal' })
-  t.after(() => {
-    store.db.close()
+  const testDb = await openTestDatabase({ prefix: 'gemini_error_validation' })
+  const store = new RequestLogStore({ dataDir, mode: 'normal', db: testDb.db, forceSyncWrite: true })
+  t.after(async () => {
+    await testDb.close()
     fs.rmSync(dataDir, { recursive: true, force: true })
   })
   const runtime = createMockSchedulerRuntime()
@@ -184,30 +186,35 @@ test('scheduler diagnostic counts are bounded and contain only safe identifiers 
   assert.ok(Object.keys(bounded.scheduler_exclusions || {}).length <= 8)
 })
 
-test('parsed parameter schema rejection stops retries without penalizing the account', async () => {
-  const released = []
-  const rt = createMockSchedulerRuntime()
-  const runtime = {
-    ...rt,
-    async releaseLease(id, payload) {
-      released.push(payload)
-      return rt.releaseLease(id, payload)
-    },
-  }
-  const app = fixture({
-    runtime,
-    frames: [
-      frame({
-        error: {
-          code: 'gemini_inference_failed',
-          message:
-            'invalid parameter schema: draft2020-12 metaschema validation failed at /required: items at 1 and 3 are equal',
-        },
-      }),
-    ],
+for (const upstreamStatus of [null, 400, 502]) {
+  test(`parsed parameter schema rejection stays request-scoped (upstream status: ${upstreamStatus})`, async () => {
+    const released = []
+    const rt = createMockSchedulerRuntime()
+    const runtime = {
+      ...rt,
+      async releaseLease(id, payload) {
+        released.push(payload)
+        return rt.releaseLease(id, payload)
+      },
+    }
+    const app = fixture({
+      runtime,
+      frames: [
+        frame({
+          error: {
+            code: 'gemini_inference_failed',
+            ...(upstreamStatus ? { upstream_status: upstreamStatus } : {}),
+            message:
+              'invalid parameter schema: draft2020-12 metaschema validation failed at /required: items at 1 and 3 are equal',
+          },
+        }),
+      ],
+    })
+    const res = await app.call(requestBody())
+    assert.equal(res.status, 400)
+    assert.doesNotMatch(res.text, /refusal_guard|上游不支持/)
+    assert.equal(app.logs[0].error_code, 'gemini_invalid_request')
+    assert.equal(app.calls, 1)
+    assert.equal(released.at(-1)?.error_class, 'request_protocol')
   })
-  const res = await app.call(requestBody())
-  assert.equal(res.status, 400)
-  assert.equal(app.calls, 1)
-  assert.equal(released.at(-1)?.error_class, 'request_protocol')
-})
+}

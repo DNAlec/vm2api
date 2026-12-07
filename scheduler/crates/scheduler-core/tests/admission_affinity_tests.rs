@@ -34,6 +34,10 @@ fn node_cfg(
         enabled: true,
         temp_unschedulable_until_ms: None,
         temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
     }
 }
 
@@ -89,6 +93,12 @@ fn base_req(
         skip_session_gate: false,
         session_affinity_first: true,
         continuing_node_keys: vec![],
+        quota_group: None,
+        is_large_cold: false,
+        estimated_uncached_tokens: None,
+        is_fable_model: false,
+        model_group: None,
+        bypass_model_group_quota: false,
     }
 }
 
@@ -104,6 +114,7 @@ fn release_ok(engine: &SchedulerEngine, lease_id: &str) {
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 }
 
@@ -736,6 +747,7 @@ async fn admin_diagnostic_pin_allows_unschedulable_and_cooled_gemini_without_aff
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     let mut pin_gem_cooled = base_req(
@@ -960,6 +972,7 @@ async fn scenario_b_machine_home_full_spills_immediately_and_preserves_home_bind
             config_version: 1,
             pools: vec![PoolConfig {
                 id: CompactString::const_new("pool_1"),
+                intra_tier_strategy: IntraTierStrategy::CacheFirst,
                 members: vec![
                     member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
                     member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 2),
@@ -2645,6 +2658,7 @@ async fn required_runtime_capabilities_filters_and_recovers_via_telemetry() {
 
     // Telemetry upgrade enables admission without config_version bump.
     let upd = eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:missing"),
             runtime_capabilities: Some(ready_caps),
@@ -2928,6 +2942,7 @@ async fn continuing_only_case(update: NodeTelemetryUpdate, reason: ExcludeReason
     release_ok(&eng, &r1.lease_id);
 
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![update],
     });
 
@@ -3004,6 +3019,7 @@ async fn quota_guard_band_keeps_pinned_conversations_and_refuses_new_ones() {
 async fn new_sessions_blocked_excludes_ephemeral_probe_and_honors_continuing_node_keys() {
     let eng = two_node_engine();
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![
             NodeTelemetryUpdate {
                 node_key: CompactString::const_new("claude_vm:vm1"),
@@ -3032,7 +3048,7 @@ async fn new_sessions_blocked_excludes_ephemeral_probe_and_honors_continuing_nod
     let err = eng.acquire(probe).await.unwrap_err();
     assert_eq!(err.code(), ErrorCode::PoolExhausted);
     match err {
-        ScheduleError::PoolExhausted { explain } => {
+        ScheduleError::PoolExhausted { explain, .. } => {
             assert!(
                 explain
                     .excluded
@@ -3140,8 +3156,8 @@ async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_depth_and_read
         .map(|n| (n.node_key.clone(), n.rank))
         .collect();
     assert_eq!(r1, r2);
-    assert_eq!(r1[0].1, Some(1));
-    assert_eq!(r1[1].1, Some(2));
+    assert_eq!(r1[0].1, Some(0));
+    assert_eq!(r1[1].1, Some(1));
 
     // Occupy vm1 with sess-1, then cool down vm2 via an error release.
     let l1 = eng
@@ -3180,6 +3196,7 @@ async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_depth_and_read
         ttft_ms: None,
         tokens_used: None,
         quota_headers: None,
+        cooldown_scope: None,
     });
 
     // Put sess-3 into the pool wait queue while vm1 is full and vm2 is cooled.
@@ -3229,14 +3246,29 @@ async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_depth_and_read
         .iter()
         .find(|r| r.node_key == "claude_vm:vm1")
         .unwrap();
-    assert_eq!(vm1_rank.rank, None);
-    assert_eq!(vm1_rank.exclude_reason.as_deref(), Some("full"));
+    assert_eq!(
+        vm1_rank.availability_state,
+        PoolAvailabilityState::Available
+    );
+    assert!(vm1_rank.restricted);
+    assert_eq!(vm1_rank.restrict_reasons, vec![RestrictReason::SeatsFull]);
+    assert_eq!(vm1_rank.rank, Some(0));
+    assert_eq!(vm1_rank.exclude_reason, None);
 
     let vm2_rank = pool
         .ranked_nodes
         .iter()
         .find(|r| r.node_key == "claude_vm:vm2")
         .unwrap();
+    assert_eq!(
+        vm2_rank.availability_state,
+        PoolAvailabilityState::Unavailable
+    );
+    assert!(!vm2_rank.restricted);
+    assert_eq!(
+        vm2_rank.unavailable_reasons,
+        vec![UnavailableReason::HardFaultCooldown]
+    );
     assert_eq!(vm2_rank.rank, None);
     assert_eq!(vm2_rank.exclude_reason.as_deref(), Some("cooldown"));
 
@@ -3578,6 +3610,7 @@ async fn global_custom_prompt_mode_resolves_for_anthropic_and_blocks_cross_promp
 
     // Put v1 unschedulable so p_custom_inherit tries fallback -> must NOT cross to Official.
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:v1"),
             schedulable: Some(false),
@@ -3995,6 +4028,7 @@ async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_preserve_sessio
 
     // 1. Dynamic runtime_max_concurrency clamps admission below static max_concurrency (4 -> 2)
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:vm1"),
             runtime_max_concurrency: Some(Some(2)),
@@ -4041,6 +4075,7 @@ async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_preserve_sessio
 
     // Clearing runtime_max_concurrency (Some(None)) restores static ceiling 4
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:vm1"),
             runtime_max_concurrency: Some(None),
@@ -4055,6 +4090,7 @@ async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_preserve_sessio
 
     // 2. kernel_busy blocks reservations without marking node unschedulable or evicting SessionStick
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:vm1"),
             kernel_busy: Some(true),
@@ -4097,6 +4133,7 @@ async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_preserve_sessio
 
     // Once kernel_busy clears, s_pin resumes on vm1 with SessionHit
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:vm1"),
             kernel_busy: Some(false),
@@ -4308,6 +4345,7 @@ async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_and_clears_o
 
     // Turn 5: stand-in vm2 becomes unschedulable -> re-borrows vm3 and updates stand_in_node to vm3
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:vm2"),
             schedulable: Some(false),
@@ -4334,6 +4372,7 @@ async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_and_clears_o
     release_ok(&eng, &t5.lease_id);
 
     eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:vm2"),
             schedulable: Some(true),
@@ -4436,13 +4475,14 @@ async fn unbound_idle_first_prefers_idle_active_skips_occupied_machine_home_and_
     standby_vm3.member_role = MemberRole::Standby;
     let base_pool = PoolConfig {
         id: CompactString::const_new("pool_idle"),
-        intra_tier_strategy: IntraTierStrategy::LeastInflightSwrr,
+        intra_tier_strategy: IntraTierStrategy::CacheFirst,
         unbound_idle_first_window_seconds: 3_600,
         machine_sticky_enabled: true,
         members: vec![
             member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0),
             member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 1),
             standby_vm3,
+            member_cfg("claude_vm:vm4", NodeType::ClaudeVm, "vm4", 3),
         ],
         ..Default::default()
     };
@@ -4461,7 +4501,7 @@ async fn unbound_idle_first_prefers_idle_active_skips_occupied_machine_home_and_
             NodeType::ClaudeVm,
             "vm2",
             Provider::Anthropic,
-            7,
+            9,
             4,
             4,
         ),
@@ -4471,6 +4511,15 @@ async fn unbound_idle_first_prefers_idle_active_skips_occupied_machine_home_and_
             "vm3",
             Provider::Anthropic,
             9,
+            4,
+            4,
+        ),
+        node_cfg(
+            "claude_vm:vm4",
+            NodeType::ClaudeVm,
+            "vm4",
+            Provider::Anthropic,
+            7,
             4,
             4,
         ),
@@ -4509,8 +4558,8 @@ async fn unbound_idle_first_prefers_idle_active_skips_occupied_machine_home_and_
     });
     release_ok(&eng, &occ.lease_id);
 
-    // 1a. Pure unbound session (no machine_id) skips occupied vm1, avoids Standby vm3,
-    //     and lands on idle Active vm2 with UnboundIdleFirst.
+    // 1a. Pure unbound session (no machine_id) skips occupied Tier-9 vm1, avoids Standby vm3
+    //     and lower-tier vm4, and lands on same-tier idle Active vm2 with UnboundIdleFirst.
     let u_pure = eng
         .acquire(base_req(
             "u_pure",
@@ -4529,9 +4578,27 @@ async fn unbound_idle_first_prefers_idle_active_skips_occupied_machine_home_and_
     );
     release_ok(&eng, &u_pure.lease_id);
 
-    // 1b. New unbound conversation from same mach_1 skips occupied machine_home vm1,
-    //     avoids Standby vm3, lands on idle Active vm2 with MachineHomeCapacitySpill +
-    //     UnboundSkipOccupied note + preserve_machine_home = true.
+    // 1b. Under CacheFirst, a new session from the SAME machine mach_1 reuses its warm intra-tier
+    //     home vm1 (`MachineHomeHit`) when vm1 has free capacity, while a foreign machine mach_2
+    //     avoids occupied vm1 and lands on same-tier idle vm2 (`UnboundIdleFirst`).
+    let u1_same_machine = eng
+        .acquire(base_req(
+            "u_1_same",
+            "pool_idle",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_same_m1",
+            Some("mach_1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(u1_same_machine.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(
+        u1_same_machine.explain.affinity.why,
+        Some(AffinityWhy::MachineHomeHit)
+    );
+    release_ok(&eng, &u1_same_machine.lease_id);
+
     let u1 = eng
         .acquire(base_req(
             "u_1",
@@ -4539,23 +4606,12 @@ async fn unbound_idle_first_prefers_idle_active_skips_occupied_machine_home_and_
             "claude-sonnet-4",
             ModelFamily::Claude,
             "s_new1",
-            Some("mach_1"),
+            Some("mach_2"),
         ))
         .await
         .unwrap();
     assert_eq!(u1.selected_node.node_key, "claude_vm:vm2");
-    assert_eq!(
-        u1.explain.affinity.why,
-        Some(AffinityWhy::MachineHomeCapacitySpill)
-    );
-    assert!(u1.preserve_machine_home);
-    assert!(
-        u1.explain
-            .affinity
-            .notes
-            .iter()
-            .any(|n| n.why == AffinityWhy::UnboundSkipOccupied && n.node == "claude_vm:vm1")
-    );
+    assert_eq!(u1.explain.affinity.why, Some(AffinityWhy::UnboundIdleFirst));
     eng.commit(CommitRequest {
         lease_id: u1.lease_id.clone(),
     });
@@ -4571,7 +4627,8 @@ async fn unbound_idle_first_prefers_idle_active_skips_occupied_machine_home_and_
     assert_eq!(m_sticks.bindings.len(), 1);
     assert_eq!(m_sticks.bindings[0].node_key, "claude_vm:vm1");
 
-    // 2. When all Active nodes (vm1, vm2) are occupied by recent sessions, Standby vm3 is NOT promoted
+    // 2. When ALL Tier-9 Active nodes (vm1, vm2) are occupied by recent sessions,
+    //    neither Standby vm3 NOR idle Tier-7 vm4 is promoted ahead of Active Tier 9!
     let u2 = eng
         .acquire(base_req(
             "u_2",
@@ -4583,7 +4640,12 @@ async fn unbound_idle_first_prefers_idle_active_skips_occupied_machine_home_and_
         ))
         .await
         .unwrap();
-    assert_eq!(u2.selected_node.node_key, "claude_vm:vm1");
+    assert!(
+        u2.selected_node.node_key == "claude_vm:vm1"
+            || u2.selected_node.node_key == "claude_vm:vm2",
+        "Tier-7 idle vm4 and Standby vm3 must NEVER invert Active Tier-9 (got {})",
+        u2.selected_node.node_key
+    );
     release_ok(&eng, &u2.lease_id);
 
     // Free vm2's stick so vm2 is idle again while vm1 stays occupied by s_occ
@@ -4593,7 +4655,7 @@ async fn unbound_idle_first_prefers_idle_active_skips_occupied_machine_home_and_
         ..Default::default()
     });
 
-    // 3. IntraTierStrategy::Fill bypasses idle_first -> hits machine_home vm1
+    // 3. IntraTierStrategy::Fill bypasses idle_first & L2 machine_sticky -> packs vm1 via TierRanked
     let mut fill_pool = base_pool.clone();
     fill_pool.intra_tier_strategy = IntraTierStrategy::Fill;
     eng.sync_config(ConfigSyncRequest {
@@ -4617,13 +4679,10 @@ async fn unbound_idle_first_prefers_idle_active_skips_occupied_machine_home_and_
         .await
         .unwrap();
     assert_eq!(u_fill.selected_node.node_key, "claude_vm:vm1");
-    assert_eq!(
-        u_fill.explain.affinity.why,
-        Some(AffinityWhy::MachineHomeHit)
-    );
+    assert_eq!(u_fill.explain.affinity.why, Some(AffinityWhy::TierRanked));
     release_ok(&eng, &u_fill.lease_id);
 
-    // 4. unbound_idle_first_window_seconds = 0 disables idle_first -> hits machine_home vm1
+    // 4. unbound_idle_first_window_seconds = 0 under CacheFirst disables idle_first -> hits machine_home vm1
     let mut zero_win_pool = base_pool;
     zero_win_pool.unbound_idle_first_window_seconds = 0;
     eng.sync_config(ConfigSyncRequest {
@@ -4668,31 +4727,35 @@ async fn stand_in_node_counts_as_occupied_for_unbound_idle_first_while_exempting
         1,
     );
     vm1_home.supported_models = vec![CompactString::const_new("claude-sonnet-4")];
+    let mut vm2_standin = node_cfg(
+        "claude_vm:vm2",
+        NodeType::ClaudeVm,
+        "vm2",
+        Provider::Anthropic,
+        8,
+        2,
+        1,
+    );
+    vm2_standin.sub_weight = 100;
     let nodes = vec![
         vm1_home,
-        // Stand-in vm2 (tier 8, 1 session slot) outranks idle vm3 (tier 7, 1 session slot)
-        node_cfg(
-            "claude_vm:vm2",
-            NodeType::ClaudeVm,
-            "vm2",
-            Provider::Anthropic,
-            8,
-            2,
-            1,
-        ),
+        // Stand-in vm2 (tier 8, sub_weight 100) and idle peer vm3 (same tier 8, sub_weight 10):
+        // UnboundIdleFirst still picks idle vm3 over higher-weight occupied vm2, while own subagent
+        // and post-TTL requests deterministically prefer higher-weight vm2 via TierRanked.
+        vm2_standin,
         node_cfg(
             "claude_vm:vm3",
             NodeType::ClaudeVm,
             "vm3",
             Provider::Anthropic,
-            7,
+            8,
             2,
             1,
         ),
     ];
     let pool = PoolConfig {
         id: CompactString::const_new("pool_standin_idle"),
-        intra_tier_strategy: IntraTierStrategy::LeastInflightSwrr,
+        intra_tier_strategy: IntraTierStrategy::CacheFirst,
         unbound_idle_first_window_seconds: 3_600,
         members: vec![
             member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0),

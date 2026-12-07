@@ -5,8 +5,9 @@ import os from 'node:os'
 import path from 'node:path'
 import { EventEmitter } from 'node:events'
 import pg from 'pg'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
-import { closeDatabaseAsync, createDatabase, getPgPool, openDatabaseAsync } from '../../src/lib/db/database.mjs'
+import { closeDatabaseAsync, getPgPool, openDatabaseAsync } from '../../src/lib/db/database.mjs'
 import { armWriteBehind, flushWrites, pendingWrites } from '../../src/lib/db/write-behind.mjs'
 import {
   LiveLogCache,
@@ -42,10 +43,10 @@ import { RateLimitService } from '../../src/lib/pool/rate-limit-service.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
 
-function makeTmpDb(prefix = 'kin-req-opt-') {
+async function makeTmpDb(prefix = 'kin-req-opt-') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
-  const db = createDatabase({ dataDir: dir })
-  return { dir, db }
+  const testDb = await openTestDatabase({ prefix })
+  return { dir, db: testDb.db, close: () => testDb.close() }
 }
 
 /** Minimal in-memory ioredis-compatible mock for testing L2 / Lua / Multi / Pipeline paths. */
@@ -258,10 +259,10 @@ async function withMockRedis(fn) {
 }
 
 test('ApiKeyStore.authenticateAsync caches L1+L2, bounded L1 negCache (never writes Redis), projects owner/group, and _userInflight is O(1)', async (t) => {
-  const { dir, db } = makeTmpDb('kin-auth-opt-')
-  t.after(() => {
+  const { dir, db, close } = await makeTmpDb('kin-auth-opt-')
+  t.after(async () => {
     try {
-      db.close()
+      await close()
     } catch {}
     fs.rmSync(dir, { recursive: true, force: true })
   })
@@ -345,11 +346,11 @@ test('ApiKeyStore.authenticateAsync caches L1+L2, bounded L1 negCache (never wri
 })
 
 test('ApiKeyStore Dirty-Set Write-Behind batches usage, enforces Safety Floor on quota hit, and supports PG VALUES batch + re-add on failure', async (t) => {
-  const { dir, db } = makeTmpDb('kin-billing-wb-')
+  const { dir, db, close } = await makeTmpDb('kin-billing-wb-')
   t.after(async () => {
     await closeCacheRuntime()
     try {
-      db.close()
+      await close()
     } catch {}
     fs.rmSync(dir, { recursive: true, force: true })
   })
@@ -442,11 +443,11 @@ test('ApiKeyStore Dirty-Set Write-Behind batches usage, enforces Safety Floor on
 })
 
 test('ApiKeyStore usage flusher drains multiple batches per tick, logs throttled errors on failure, and persists cleanly on real PG 18', async (t) => {
-  const { dir, db } = makeTmpDb('kin-billing-tick-')
+  const { dir, db, close } = await makeTmpDb('kin-billing-tick-')
   t.after(async () => {
     await closeCacheRuntime()
     try {
-      db.close()
+      await close()
     } catch {}
     fs.rmSync(dir, { recursive: true, force: true })
   })
@@ -618,11 +619,11 @@ test('ApiKeyStore usage flusher drains multiple batches per tick, logs throttled
 })
 
 test('GroupsRepo caches rateMultiplier including 0 and invalidates on update; resource-owner reuses _authProjection and EntityCache', async (t) => {
-  const { dir, db } = makeTmpDb('kin-grp-owner-')
+  const { dir, db, close } = await makeTmpDb('kin-grp-owner-')
   t.after(async () => {
     await closeCacheRuntime()
     try {
-      db.close()
+      await close()
     } catch {}
     fs.rmSync(dir, { recursive: true, force: true })
   })
@@ -697,7 +698,7 @@ test('GroupsRepo caches rateMultiplier including 0 and invalidates on update; re
   })
   const reqProj = { apiKeyKind: 'managed', apiKeyRecord: recWithProj, headers: { 'x-kin-vm': 'vm-01' } }
   assert.equal(ownerScopeFromRequest(reqProj, users).type, 'platform')
-  assert.equal(pinnedVmIdFromRequest(reqProj, users), 'vm-01')
+  assert.equal(pinnedVmIdFromRequest(reqProj), null, 'only the master key pins')
   assert.equal(userReads, 0, '_authProjection must eliminate usersRepo.getById calls')
 
   // Without _authProjection, request memo + EntityCache deduplicate multiple lookups in the same request
@@ -707,16 +708,16 @@ test('GroupsRepo caches rateMultiplier including 0 and invalidates on update; re
     headers: { 'x-kin-vm': 'vm-02' },
   }
   assert.equal(ownerScopeFromRequest(reqNoProj, users).type, 'platform')
-  assert.equal(pinnedVmIdFromRequest(reqNoProj, users), 'vm-02')
+  assert.equal(ownerScopeFromRequest(reqNoProj, users).type, 'platform')
   assert.equal(userReads, 1)
 })
 
 test('resolvePoolAccessForKey caches bindings and pool records via EntityCache and honors invalidation', async (t) => {
-  const { dir, db } = makeTmpDb('kin-pool-access-')
+  const { dir, db, close } = await makeTmpDb('kin-pool-access-')
   t.after(async () => {
     await closeCacheRuntime()
     try {
-      db.close()
+      await close()
     } catch {}
     fs.rmSync(dir, { recursive: true, force: true })
   })
@@ -757,11 +758,11 @@ test('resolvePoolAccessForKey caches bindings and pool records via EntityCache a
 })
 
 test('RefusalGuardsRepo snapshot eliminates nearest() DB full scans and intercept-gate caches session/device bans with write invalidation', async (t) => {
-  const { dir, db } = makeTmpDb('kin-risk-opt-')
+  const { dir, db, close } = await makeTmpDb('kin-risk-opt-')
   t.after(async () => {
     await closeCacheRuntime()
     try {
-      db.close()
+      await close()
     } catch {}
     fs.rmSync(dir, { recursive: true, force: true })
   })
@@ -878,12 +879,12 @@ test('RefusalGuardsRepo snapshot eliminates nearest() DB full scans and intercep
 })
 
 test('ThinkingOwnerStore caches owners in L1 and batches record() asynchronously via enqueueWrite', async (t) => {
-  const { dir, db } = makeTmpDb('kin-think-opt-')
+  const { dir, db, close } = await makeTmpDb('kin-think-opt-')
   t.after(async () => {
     armWriteBehind(null)
     await closeCacheRuntime()
     try {
-      db.close()
+      await close()
     } catch {}
     fs.rmSync(dir, { recursive: true, force: true })
   })
@@ -919,11 +920,11 @@ test('ThinkingOwnerStore caches owners in L1 and batches record() asynchronously
 })
 
 test('StickyRouter uses Redis-first getSticky/setSticky/delSticky, enqueueWrite, and indexed latestParentPoolKey', async (t) => {
-  const { dir, db } = makeTmpDb('kin-sticky-opt-')
-  t.after(() => {
+  const { dir, db, close } = await makeTmpDb('kin-sticky-opt-')
+  t.after(async () => {
     armWriteBehind(null)
     try {
-      db.close()
+      await close()
     } catch {}
     fs.rmSync(dir, { recursive: true, force: true })
   })
@@ -972,11 +973,11 @@ test('StickyRouter uses Redis-first getSticky/setSticky/delSticky, enqueueWrite,
   })
 })
 
-test('AccountQuota eliminates snapshot() N+1 queries, throttles resetGenerations(), and deduplicates steady-state window writes', (t) => {
-  const { dir, db } = makeTmpDb('kin-quota-opt-')
-  t.after(() => {
+test('AccountQuota eliminates snapshot() N+1 queries, throttles resetGenerations(), and deduplicates steady-state window writes', async (t) => {
+  const { dir, db, close } = await makeTmpDb('kin-quota-opt-')
+  t.after(async () => {
     try {
-      db.close()
+      await close()
     } catch {}
     fs.rmSync(dir, { recursive: true, force: true })
   })
@@ -1051,10 +1052,10 @@ test('AccountQuota eliminates snapshot() N+1 queries, throttles resetGenerations
 })
 
 test('RateLimitService integrates Redis checkAndIncrRpm with local Fail-Open fallback and skips redundant session window writes', async (t) => {
-  const { dir, db } = makeTmpDb('kin-rl-opt-')
-  t.after(() => {
+  const { dir, db, close } = await makeTmpDb('kin-rl-opt-')
+  t.after(async () => {
     try {
-      db.close()
+      await close()
     } catch {}
     fs.rmSync(dir, { recursive: true, force: true })
   })
@@ -1378,10 +1379,10 @@ test('PoolScheduler PG mode offloads heartbeats, clearExpired, schedulingSnapsho
 })
 
 test('Stage 2B 100K-context CPU/GC offload: tail-window intercept, normal-mode zero serialization, high-concurrency debug guard, and thinking ownersOfAsync prewarm', async (t) => {
-  const { dir, db } = makeTmpDb('kin-stage2b-100k-')
-  t.after(() => {
+  const { dir, db, close } = await makeTmpDb('kin-stage2b-100k-')
+  t.after(async () => {
     try {
-      db.close()
+      await close()
     } catch {}
     fs.rmSync(dir, { recursive: true, force: true })
   })

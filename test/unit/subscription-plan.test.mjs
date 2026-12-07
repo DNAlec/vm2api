@@ -1,3 +1,4 @@
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -305,13 +306,13 @@ test('probeAccount, collectOfficialCcAccount, and persistVmSubscription backfill
 test('panel list and detail attach slot_code, slot_seq, credential_lifecycle, history, and lifecycle lifetime_usage', async (t) => {
   const root = project(t)
   persistVmSubscription(root, 'vm-01', { ...maxProfile, email: 'alice@anthropic.test', account_uuid: 'acc-1' })
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
   const { createCredentialLifecycleTracker, deriveCredentialKey } = await import(
     '../../src/lib/stats/credential-lifecycle-tracker.mjs'
   )
-  const db = createDatabase({ dbPath: path.join(root, 'test.db') })
-  t.after(() => db.close())
+  const isolated = await openTestDatabase()
+  const db = isolated.db
+  t.after(() => isolated.close())
   const slotRegistry = createSlotIdentityRegistry({ db })
   const lifecycleTracker = createCredentialLifecycleTracker({ db, slotRegistry, flushIntervalMs: 0 })
   slotRegistry.ensureSlot({ rawId: 'vm-01', provider: 'anthropic', email: 'alice@anthropic.test' })
@@ -362,13 +363,13 @@ test('migrateHistoricalVmRecords appends slot_code/slot_seq, resets legacy defau
     JSON.stringify({ id: 'vm-31', name: 'vm-31', platform: 'openai', family: 'codex', codex_kernel: true, codex: {} }),
   )
 
-  const { createDatabase } = await import('../../src/lib/db/database.mjs')
   const { VmsRepo } = await import('../../src/lib/db/repos/vms-repo.mjs')
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
   const { listVms, migrateHistoricalVmRecords } = await import('../../src/lib/vm/vm-registry.mjs')
 
-  const db = createDatabase({ dbPath: path.join(root, 'hist.sqlite') })
-  t.after(() => db.close())
+  const isolated = await openTestDatabase()
+  const db = isolated.db
+  t.after(() => isolated.close())
   const vmsRepo = new VmsRepo(db)
   const slotRegistry = createSlotIdentityRegistry({ db })
 
@@ -431,12 +432,97 @@ test('migrateHistoricalVmRecords appends slot_code/slot_seq, resets legacy defau
   assert.deepEqual(second, { checked: 3, migrated: 0, namesReset: 0, codesAppended: 0 })
   assert.equal(dbSyncCount, 0)
 
-  // Rebuild SQLite from disk vms/*.json: persisted codes remain 100% deterministic.
-  const db2 = createDatabase({ dbPath: path.join(root, 'rebuild.sqlite') })
-  t.after(() => db2.close())
+  // Rebuild the PostgreSQL schema from disk vms/*.json: persisted codes remain 100% deterministic.
+  const rebuilt = await openTestDatabase()
+  const db2 = rebuilt.db
+  t.after(() => rebuilt.close())
   const rebuiltRegistry = createSlotIdentityRegistry({ db: db2 })
   rebuiltRegistry.backfillSlots({ vms: listVms(root) })
   assert.equal(rebuiltRegistry.getBySlotId('vm-01').slot_code, 'vm-a-01')
   assert.equal(rebuiltRegistry.getBySlotId('vm-02').slot_code, 'vm-a-02')
   assert.equal(rebuiltRegistry.getBySlotId('vm-31').slot_code, 'vm-c-01')
+})
+
+test('commitImportedOauth triggers probeUsageOne when official_cc is skipped for canOfficialUsage modes (#3067)', async (t) => {
+  const root = project(t)
+  const vmId = 'vm-01'
+  const vmPath = path.join(root, 'vms', `${vmId}.json`)
+  fs.mkdirSync(path.join(root, 'vms', vmId, 'cli-home'), { recursive: true })
+  const existing = {
+    id: vmId,
+    status: 'running',
+    dataplane: 'crag',
+    runtime: { worker_socket: path.join(root, 'vms', vmId, 'worker.sock') },
+    policy: { maxConcurrency: 5, concurrencyOverride: false },
+  }
+  fs.writeFileSync(vmPath, JSON.stringify(existing))
+
+  const probed = []
+  const prevMock = process.env.KIN_CRS_MOCK
+  process.env.KIN_CRS_MOCK = '1'
+  t.after(() => {
+    if (prevMock === undefined) delete process.env.KIN_CRS_MOCK
+    else process.env.KIN_CRS_MOCK = prevMock
+  })
+
+  const { commitImportedOauth } = createImportCommit({
+    cfg: { paths: { project: root } },
+    routingConfig: {},
+    probeUsageOne: (id) => {
+      probed.push(id)
+      return Promise.resolve({ ok: true })
+    },
+  })
+
+  // 1. setup-token mode skips official_cc -> must trigger probeUsageOne
+  const setupRes = await commitImportedOauth({
+    vmId,
+    vmPath,
+    existing: { ...existing },
+    oauth: {
+      type: 'setup-token',
+      mode: 'setup-token',
+      access_token: 'at-setup',
+      refresh_token: 'rt-setup',
+      expires_in: 3600,
+    },
+    fromNativeLogin: true,
+  })
+  assert.equal(setupRes.ok, true)
+  assert.equal(setupRes.official_cc_bootstrap.scheduled, false)
+  assert.deepEqual(probed, [vmId])
+
+  // 2. OAuth JSON import with skipOfficialCc: true -> must trigger probeUsageOne
+  probed.length = 0
+  const jsonRes = await commitImportedOauth({
+    vmId,
+    vmPath,
+    existing: { ...existing },
+    oauth: {
+      access_token: 'at-oauth',
+      refresh_token: 'rt-oauth',
+      expires_in: 3600,
+    },
+    skipOfficialCc: true,
+    fromNativeLogin: true,
+  })
+  assert.equal(jsonRes.ok, true)
+  assert.equal(jsonRes.official_cc_bootstrap.scheduled, false)
+  assert.deepEqual(probed, [vmId])
+
+  // 3. official-setup-token (inference-only, !canOfficialUsage) -> must NOT trigger probeUsageOne
+  probed.length = 0
+  const officialSetupRes = await commitImportedOauth({
+    vmId,
+    vmPath,
+    existing: { ...existing },
+    oauth: {
+      type: 'official-setup-token',
+      mode: 'official-setup-token',
+      access_token: 'at-inf',
+    },
+    fromNativeLogin: true,
+  })
+  assert.equal(officialSetupRes.ok, true)
+  assert.deepEqual(probed, [])
 })

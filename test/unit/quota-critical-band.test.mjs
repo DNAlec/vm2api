@@ -1,13 +1,34 @@
+import { beforeEach as beforeDatabaseTest, afterEach as afterDatabaseTest } from 'node:test'
+
+const quotaStores = new Set()
+let testDatabase
+beforeDatabaseTest(async () => {
+  testDatabase = await openTestDatabase({ global: true, prefix: 'quota_critical_band' })
+})
+afterDatabaseTest(async () => {
+  for (const store of quotaStores) await store.close()
+  quotaStores.clear()
+  await testDatabase?.close()
+})
+
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { AccountQuota } from '../../src/lib/pool/account-quota.mjs'
+import { AccountQuota as BaseAccountQuota } from '../../src/lib/pool/account-quota.mjs'
+import { AccountsRepo } from '../../src/lib/db/repos/accounts-repo.mjs'
+
+class AccountQuota extends BaseAccountQuota {
+  constructor(options) {
+    super(options)
+    quotaStores.add(this)
+  }
+}
 import { officialMessagesBody } from '../../src/lib/protocol/anthropic-messages.mjs'
 import { PoolScheduler } from '../../src/lib/pool/pool-scheduler.mjs'
 import { FailoverRunner } from '../../src/lib/pool/failover-runner.mjs'
-import { createDatabase } from '../../src/lib/db/database.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   SchedulerApiError,
   VIRTUAL_POOL_IDS,
@@ -568,7 +589,7 @@ test('admission and the panel agree near the gate (vm-10: pro, 7d 90% of a 95% l
       'anthropic-ratelimit-unified-7d-utilization': String(u7),
       'anthropic-ratelimit-unified-7d-status': 'allowed_warning',
     })
-    const acc = q.repo.get('vm10')
+    const acc = q.getAccountCached('vm10')
     const now = Date.now()
     return evaluateAccount({
       vm: { id: 'vm-10', schedulable: true },
@@ -614,14 +635,18 @@ function resolveSchedulerBin() {
 
 async function bootQuotaRuntime(t, { vms, routing, accounts = {} }) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-band-rt-'))
-  const db = createDatabase({ dbPath: path.join(tmp, 'kin.db') })
+  const testDb = await openTestDatabase({ prefix: 'quota_critical_band' })
+  const { db } = testDb
   const state = { vms, routing }
+  const accountsRepo = new AccountsRepo(db)
+  for (const account of Object.values(accounts)) accountsRepo.insert(account)
   const accountQuota = {
     repo: { get: (id) => accounts[id] || null, list: () => Object.values(accounts) },
     snapshot: () => ({ accounts: Object.values(accounts) }),
   }
   const rt = createSchedulerRuntime({
     getDb: () => db,
+    pgPool: testDb.pgPool,
     getVms: () => state.vms,
     getRoutingConfig: () => state.routing,
     accountQuota,
@@ -636,7 +661,7 @@ async function bootQuotaRuntime(t, { vms, routing, accounts = {} }) {
   })
   t.after(async () => {
     await rt.shutdown({ drain: false, stopProcess: true })
-    db.close()
+    await testDb.close()
     fs.rmSync(tmp, { recursive: true, force: true })
   })
   await rt.start({ waitMs: 5_000, startLoops: false })
@@ -744,6 +769,7 @@ test('SchedulerRuntime enforces quota.guard_large_cold in GATE_DRAINING and retu
   )
 
   soleState.routing.quota.guard_large_cold = false
+  await soleRt.syncConfigNow('test_guard_disabled')
   const disabledGuardLease = await soleRt.acquireNode({
     requestId: 'band-large-off',
     originPoolId: VIRTUAL_POOL_IDS.claude,

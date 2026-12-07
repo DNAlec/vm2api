@@ -570,7 +570,8 @@ test('parseInboundToGemini + buildGeminiRequest convert all 4 protocols with his
   assert.equal(respGemini.contents[2].parts[0].functionResponse.id, 'fc_unanswered')
   assert.match(respGemini.contents[2].parts[0].functionResponse.response.output, /interrupted/i)
 
-  // 3. Anthropic Messages: billing header stripped, signed tool_use ID unpacked, error tool_result
+  // 3. Anthropic Messages: Google direct (`target: 'gemini'`) exempts billing header from WAF stripping
+  //    while CRAGGemini (`target: 'antigravity'`) strips it; signed tool_use ID unpacked, error tool_result
   const anthSig = Buffer.from('anth-sig').toString('base64')
   const signedAnthId = signedToolCallId('toolu_9', anthSig)
   const anthIr = parseInboundToGemini('anthropic', {
@@ -604,7 +605,9 @@ test('parseInboundToGemini + buildGeminiRequest convert all 4 protocols with his
     ],
   })
   const anthGemini = buildGeminiRequest(anthIr, { target: 'gemini' })
-  assert.equal(anthGemini.systemInstruction.parts[0].text, 'Real system prompt')
+  assert.equal(anthGemini.systemInstruction.parts[0].text, 'x-anthropic-billing-header: cc=123\nReal system prompt')
+  const anthAntigravity = buildGeminiRequest(anthIr, { target: 'antigravity', model: 'gemini-2.5-pro' })
+  assert.equal(anthAntigravity.systemInstruction.parts[0].text, 'Real system prompt')
   assert.equal(anthGemini.generationConfig.thinkingConfig.thinkingBudget, 6000)
   assert.equal(anthGemini.contents[1].parts[0].functionCall.id, 'toolu_9')
   assert.equal(anthGemini.contents[1].parts[0].thoughtSignature, anthSig)
@@ -893,6 +896,63 @@ test('error formatting produces protocol-native JSON and SSE errors', () => {
   assert.equal(
     parseGeminiSseFrame('data: {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"slow down"}}\n\n').status,
     429,
+  )
+
+  // context_length_exceeded maps to protocol-standard compact-trigger errors across all 4 protocols.
+  const overflowDetails = { reason: 'context_length_exceeded', retryable: false }
+  const overflowMsg = 'The input token count exceeds the maximum number of tokens allowed for this model.'
+  const chatOverflow = formatGeminiProtocolError(
+    'openai-chat',
+    400,
+    'gemini_invalid_request',
+    overflowMsg,
+    overflowDetails,
+  )
+  assert.equal(chatOverflow.error.type, 'invalid_request_error')
+  assert.equal(chatOverflow.error.code, 'context_length_exceeded')
+  assert.equal(chatOverflow.error.message, overflowMsg)
+
+  const respOverflow = formatGeminiProtocolError(
+    'openai-responses',
+    400,
+    'gemini_invalid_request',
+    overflowMsg,
+    overflowDetails,
+  )
+  assert.equal(respOverflow.error.type, 'invalid_request_error')
+  assert.equal(respOverflow.error.code, 'context_length_exceeded')
+
+  const anthOverflow = formatGeminiProtocolError(
+    'anthropic',
+    400,
+    'gemini_invalid_request',
+    overflowMsg,
+    overflowDetails,
+  )
+  assert.equal(anthOverflow.type, 'error')
+  assert.equal(anthOverflow.error.type, 'invalid_request_error')
+  assert.equal(anthOverflow.error.code, 'context_length_exceeded')
+  assert.equal(anthOverflow.error.message, `prompt is too long: ${overflowMsg}`)
+
+  const anthAlreadyPrefixed = formatGeminiProtocolError(
+    'anthropic',
+    400,
+    'context_length_exceeded',
+    'prompt is too long: 210000 tokens > 200000 maximum',
+  )
+  assert.equal(anthAlreadyPrefixed.error.message, 'prompt is too long: 210000 tokens > 200000 maximum')
+
+  const gemOverflow = formatGeminiProtocolError('gemini', 400, 'gemini_invalid_request', overflowMsg, overflowDetails)
+  assert.equal(gemOverflow.error.code, 400)
+  assert.equal(gemOverflow.error.status, 'INVALID_ARGUMENT')
+
+  assert.match(
+    formatGeminiProtocolStreamError('openai-chat', 400, 'gemini_invalid_request', overflowMsg, overflowDetails),
+    /"code":"context_length_exceeded"/,
+  )
+  assert.match(
+    formatGeminiProtocolStreamError('anthropic', 400, 'gemini_invalid_request', overflowMsg, overflowDetails),
+    /"message":"prompt is too long: /,
   )
 })
 
@@ -3386,7 +3446,7 @@ test('ACP 190K truncation alignment, K2 FIFO unconsumedByName + scoped continuat
 })
 
 test('adaptive thinking omits hardcoded medium effort and respects injected defaultEffort & thinkingDisabled across protocols', () => {
-  assert.equal(DEFAULT_GEMINI_EFFORT, 'low')
+  assert.equal(DEFAULT_GEMINI_EFFORT, 'medium')
 
   // 1. Anthropic `thinking: { type: 'adaptive' }` without `output_config.effort` leaves `effort: ''` so runtime default takes effect.
   const adaptiveNoEffort = parseInboundToGemini('anthropic', {
@@ -3401,7 +3461,7 @@ test('adaptive thinking omits hardcoded medium effort and respects injected defa
   assert.equal(adaptiveNoEffort.thinkingDisabled, false)
   assert.deepEqual(buildThinkingConfig(adaptiveNoEffort, 'gemini-3-flash'), {
     includeThoughts: true,
-    thinkingLevel: 'low',
+    thinkingLevel: 'medium',
   })
   assert.deepEqual(buildThinkingConfig(adaptiveNoEffort, 'gemini-3-flash', { defaultEffort: 'minimal' }), {
     includeThoughts: true,
@@ -3410,7 +3470,7 @@ test('adaptive thinking omits hardcoded medium effort and respects injected defa
   assert.deepEqual(
     buildGeminiRequest(adaptiveNoEffort, { target: 'antigravity', includeThinkingConfig: true }).generationConfig
       .thinkingConfig,
-    { includeThoughts: true, thinkingLevel: 'low' },
+    { includeThoughts: true, thinkingLevel: 'medium' },
   )
 
   // Explicit `output_config.effort` still takes precedence over runtime default.
@@ -3441,7 +3501,7 @@ test('adaptive thinking omits hardcoded medium effort and respects injected defa
     thinkingLevel: 'low',
   })
 
-  // 3. `buildThinkingConfig()` omits thinking when `defaultEffort: 'off'` or on non-thinking image models, and defaults `'auto'` to `low`.
+  // 3. `buildThinkingConfig()` omits thinking when `defaultEffort: 'off'` or on non-thinking image models, and defaults `'auto'` to the medium policy default.
   const bareIr = parseInboundToGemini('openai-chat', {
     model: 'gemini-3-flash',
     messages: [{ role: 'user', content: 'hi' }],
@@ -3449,7 +3509,7 @@ test('adaptive thinking omits hardcoded medium effort and respects injected defa
   assert.equal(buildThinkingConfig(bareIr, 'gemini-3-flash', { defaultEffort: 'off' }), null)
   assert.deepEqual(buildThinkingConfig(bareIr, 'gemini-3-flash', { defaultEffort: 'auto' }), {
     includeThoughts: true,
-    thinkingLevel: 'low',
+    thinkingLevel: 'medium',
   })
   assert.deepEqual(buildThinkingConfig(bareIr, 'gemini-3-flash', { defaultEffort: 'high' }), {
     includeThoughts: true,
@@ -3589,7 +3649,7 @@ test('capability-driven buildThinkingConfig & buildGeminiRequest convert thinkin
   })
   assert.deepEqual(buildThinkingConfig(haikuIr, 'claude-haiku-4-5', { target: 'antigravity' }), {
     includeThoughts: true,
-    thinkingBudget: 4096,
+    thinkingBudget: 8192,
   })
   const gpt3pIr = parseInboundToGemini('openai-chat', {
     model: 'gpt-oss-120b-medium',
@@ -4249,4 +4309,58 @@ test('Responses replay opt-in never rewrites native Gemini history or agent_mess
     assert.match(sse, mode === '1' ? /rs_gemini_[a-f0-9]{20}/ : /rs_[a-f0-9]{20}/)
     assert.match(direct.output[0].id, mode === '1' ? /^rs_gemini_[a-f0-9]{24}$/ : /^rs_[a-f0-9]{24}$/)
   }
+})
+
+test('parseInboundToGemini accepts OpenAI Responses compaction items (opaque encrypted_content and readable summary/content)', () => {
+  const ir = parseInboundToGemini('openai-responses', {
+    model: 'gemini-4-carbon-high',
+    input: [
+      { type: 'compaction', encrypted_content: 'gAAAAAB_opaque_openai_compaction_blob' },
+      { type: 'compaction', content: 'Compacted conversation summary string.' },
+      { type: 'compaction', summary: [{ type: 'summary_text', text: 'Compacted summary array.' }] },
+      { role: 'user', content: [{ type: 'input_text', text: 'Continue with the analysis.' }] },
+    ],
+  })
+  const geminiBody = buildGeminiRequest(ir, { target: 'antigravity', upstreamModel: 'gemini-4-carbon-high' })
+  const allText = geminiBody.contents
+    .flatMap((c) => c.parts || [])
+    .map((part) => part.text || '')
+    .join('\n')
+  assert.match(allText, /Compacted conversation summary string\./)
+  assert.match(allText, /Compacted summary array\./)
+  assert.match(allText, /Continue with the analysis\./)
+  assert.doesNotMatch(allText, /gAAAAAB_opaque_openai_compaction_blob/)
+})
+
+test('parseInboundToGemini normalizes ultra reasoning effort to xhigh across inbound dialects', () => {
+  const responsesIr = parseInboundToGemini('openai-responses', {
+    model: 'gemini-4-neon',
+    reasoning: { effort: 'ultra' },
+    input: [{ role: 'user', content: [{ type: 'input_text', text: 'Solve this.' }] }],
+  })
+  assert.equal(responsesIr.thinking?.enabled, true)
+  assert.equal(responsesIr.thinking?.effort, 'xhigh')
+
+  const chatIr = parseInboundToGemini('openai-chat', {
+    model: 'gemini-4-neon',
+    reasoning_effort: 'ultra',
+    messages: [{ role: 'user', content: 'Solve this.' }],
+  })
+  assert.equal(chatIr.thinking?.enabled, true)
+  assert.equal(chatIr.thinking?.effort, 'xhigh')
+
+  const anthropicIr = parseInboundToGemini('anthropic', {
+    model: 'gemini-4-neon',
+    output_config: { effort: 'ultra' },
+    messages: [{ role: 'user', content: 'Solve this.' }],
+  })
+  assert.equal(anthropicIr.thinking?.enabled, true)
+  assert.equal(anthropicIr.thinking?.effort, 'xhigh')
+
+  const parenIr = parseInboundToGemini('openai-responses', {
+    model: 'gemini-4-neon(ultra)',
+    input: 'Solve this.',
+  })
+  assert.equal(parenIr.model, 'gemini-4-neon')
+  assert.equal(parenIr.thinking?.effort, 'xhigh')
 })
