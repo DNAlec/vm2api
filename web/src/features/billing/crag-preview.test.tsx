@@ -283,6 +283,76 @@ describe('access-pass quote preview', () => {
     }
   )
 
+  it.each([true, false])(
+    'quotes the selected fixed plan for a grandfathered buyer when custom_enabled=%s',
+    (customEnabled) => {
+      const quote = quoteFrom(
+        renderToStaticMarkup(
+          <PreviewCanvas
+            draft={{
+              plans: [fixedPlan],
+              commerce: { ...commerce, custom_enabled: customEnabled },
+            }}
+            product='craggemini'
+            selected='fixed'
+            viewerMode='grandfathered'
+            onPick={vi.fn()}
+          />
+        )
+      )
+      expect(quote).toContain('老用户豁免（¥0）')
+      expect(quote).toContain('固定套餐（固定月卡）')
+      expect(quote).toContain('<dd>¥500</dd>')
+      expect(quote).toContain('老用户仅买套餐应付（预览）')
+      expect(quote).not.toContain('新用户一次结账应付（预览）')
+      expect(quote).not.toContain('¥600')
+      expect(quote).not.toContain('¥20')
+      expect(quote).toContain('后续续费仅按套餐锁定原价（¥500）计算')
+    }
+  )
+
+  it.each([
+    { plans: [fixedPlan], sku: 'fixed', amount: '¥500' },
+    { plans: [{ ...fixedPlan, remaining: 0 }], sku: 'custom', amount: '¥20' },
+  ])(
+    'selects an available purchase option when the grandfathered view hides the access pass: $sku',
+    ({ plans, sku, amount }) => {
+      const html = renderToStaticMarkup(
+        <PreviewCanvas
+          draft={{ plans, commerce }}
+          product='craggemini'
+          selected='access_pass'
+          viewerMode='grandfathered'
+          onPick={vi.fn()}
+        />
+      )
+      expect(html).toContain(`data-sku="${sku}" data-active="true"`)
+      expect(html).not.toContain('data-sku="access_pass"')
+      expect(quoteFrom(html)).toContain(`<dd>${amount}</dd>`)
+      expect(quoteFrom(html)).not.toContain('新用户应付（预览）')
+    }
+  )
+
+  it('does not quote a hidden access pass when a grandfathered buyer has no extension options', () => {
+    const quote = quoteFrom(
+      renderToStaticMarkup(
+        <PreviewCanvas
+          draft={{
+            plans: [],
+            commerce: { ...commerce, custom_enabled: false },
+          }}
+          product='craggemini'
+          selected='access_pass'
+          viewerMode='grandfathered'
+          onPick={vi.fn()}
+        />
+      )
+    )
+    expect(quote).toContain('老用户豁免（¥0）')
+    expect(quote).not.toContain('应付（预览）')
+    expect(quote).toContain('请选择可购买且已定价的套餐或使用权。')
+  })
+
   it('defaults to the first available fixed plan before custom extensions', () => {
     const html = renderToStaticMarkup(
       <PreviewCanvas
@@ -333,24 +403,28 @@ describe('access-pass quote preview', () => {
     expect(quote).toContain('后续可按需单独购买月度扩展槽位')
   })
 
-  it('does not promise a locked renewal price for a nonrenewable fixed plan', () => {
-    const quote = quoteFrom(
-      renderToStaticMarkup(
-        <PreviewCanvas
-          draft={{
-            plans: [{ ...fixedPlan, renewable: false }],
-            commerce,
-          }}
-          product='craggemini'
-          selected='fixed'
-          onPick={vi.fn()}
-        />
+  it.each(['new', 'grandfathered'] as const)(
+    'does not promise a locked renewal price for a nonrenewable fixed plan in the %s view',
+    (viewerMode) => {
+      const quote = quoteFrom(
+        renderToStaticMarkup(
+          <PreviewCanvas
+            draft={{
+              plans: [{ ...fixedPlan, renewable: false }],
+              commerce,
+            }}
+            product='craggemini'
+            selected='fixed'
+            viewerMode={viewerMode}
+            onPick={vi.fn()}
+          />
+        )
       )
-    )
-    expect(quote).toContain('¥600')
-    expect(quote).not.toContain('锁定原价')
-    expect(quote).toContain('所选购买选项不支持续费')
-  })
+      expect(quote).toContain(viewerMode === 'new' ? '¥600' : '¥500')
+      expect(quote).not.toContain('锁定原价')
+      expect(quote).toContain('所选购买选项不支持续费')
+    }
+  )
 
   it.each([
     { selected: null, plans: [], custom_enabled: false },
@@ -603,7 +677,7 @@ describe('draft canvas shared presentation', () => {
     expect(combinedHtml).toContain('赠送 2 个槽位 · 30 天有效')
     expect(combinedHtml).toContain('¥20')
     expect(combinedHtml).toContain('¥120')
-    expect(combinedHtml).toContain('老用户豁免')
+    expect(combinedHtml).toContain('老用户（豁免门槛）')
     expect(combinedHtml).toContain('支持整单抵扣')
     expect(combinedHtml).toContain('后续续费仅按扩展槽位锁定原价（¥20）计算')
     expect(combinedHtml).toContain('一键切机')
@@ -624,7 +698,41 @@ describe('draft canvas shared presentation', () => {
     expect(passOnlyHtml).toContain('data-sku="access_pass"')
     expect(passOnlyHtml).toContain('data-active="true"')
     expect(passOnlyHtml).toContain('新用户应付（预览）')
+    expect(passOnlyHtml).toContain('未解锁 · 需先开通使用权门槛（预览）')
+    expect(passOnlyHtml).toContain('前往开通使用权门槛（¥100）')
     expect(passOnlyHtml).not.toContain('暂无可购买的套餐')
     expect(passOnlyHtml).not.toMatch(/<button[^>]*>创建订单<\/button>/)
+
+    // Grandfathered buyer perspective hides threshold card and unlocks CF download preview.
+    const grandfatheredHtml = renderToStaticMarkup(
+      <PreviewCanvas
+        draft={{ plans: [], commerce: geminiCommerce }}
+        product='craggemini'
+        selected='custom'
+        viewerMode='grandfathered'
+        onPick={vi.fn()}
+      />
+    )
+    expect(grandfatheredHtml).toContain('老用户豁免（¥0）')
+    expect(grandfatheredHtml).toContain('老用户仅买扩展应付（预览）')
+    expect(grandfatheredHtml).toContain('¥20')
+    expect(grandfatheredHtml).not.toContain('¥120')
+    expect(grandfatheredHtml).toContain('已解锁 · CF 专线（预览）')
+    expect(grandfatheredHtml).not.toContain('首次开通使用权（一次性门槛）')
+    expect(grandfatheredHtml).not.toContain('前往开通使用权门槛')
+
+    // Edit mode exposes inline access-pass fields and price focus trigger.
+    const editHtml = renderToStaticMarkup(
+      <PreviewCanvas
+        draft={{ plans: [], commerce: geminiCommerce }}
+        product='craggemini'
+        selected='access_pass'
+        edit
+        onPick={vi.fn()}
+      />
+    )
+    expect(editHtml).toContain('编辑使用权名称')
+    expect(editHtml).toContain('编辑使用权说明')
+    expect(editHtml).toContain('aria-label="编辑使用权价格"')
   })
 })

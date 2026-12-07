@@ -35,7 +35,6 @@ import {
   formatNodeKey,
 } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 import { listVms } from '../../src/lib/vm/vm-registry.mjs'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(__dirname, '../..')

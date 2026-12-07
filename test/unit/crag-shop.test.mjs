@@ -505,6 +505,7 @@ test('PostgreSQL reservation survives restart; owners isolate retries, list, sta
   assert.deepEqual((await call({}, 'GET', '/plans')).data.plans, [PLAN])
   const failed = await call(PERSON, 'POST', '/orders', INPUT)
   assert.equal(failed.http, 503)
+  assert.equal(saved.size, 1, JSON.stringify(failed))
   const [[id, firstReceipt]] = saved
   assert.equal(JSON.stringify(failed).includes(firstReceipt), false)
   const listed = (await call(PERSON, 'GET', '/orders')).data.orders[0]

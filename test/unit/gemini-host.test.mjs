@@ -1453,7 +1453,7 @@ for (const passthrough of [false, true]) {
       }),
       {
         statusCode: 200,
-        headers: { 'content-type': 'text/event-stream' },
+        headers: { 'content-type': 'text/event-stream', 'x-kin-provider-result': '{}' },
       },
     )
     const runtime = createMockSchedulerRuntime({
@@ -1505,23 +1505,36 @@ for (const passthrough of [false, true]) {
         model,
         signal: controller.signal,
         apiKeyRecord,
-        ...(passthrough ? { inboundProtocol: 'gemini', rawInboundBody: { contents } } : { geminiBody: { contents } }),
+        ...(passthrough
+          ? { inboundProtocol: 'gemini', rawInboundBody: { model, contents } }
+          : { geminiBody: { contents } }),
       })
       .then(
         (value) => ({ value }),
         (error) => ({ error }),
       )
     t.after(async () => {
+      controller.abort()
       response.destroy()
       await outcome
     })
-    await returned
+    await Promise.race([
+      returned,
+      outcome.then(({ error }) => {
+        throw error ?? new Error('the scheduler completed without dispatching the stream')
+      }),
+    ])
     await new Promise((resolve) => setImmediate(resolve))
 
     assert.equal(response.destroyed, true, 'a pre-cancelled silent stream must not wait for a chunk or idle timeout')
     assert.equal(reads, 0)
     const { error } = await outcome
     assert.equal(error?.name, 'AbortError')
+    assert.equal(
+      Object.hasOwn(response.headers, 'x-kin-provider-result'),
+      !passthrough,
+      'the passthrough consumer must strip provider metadata even when cancelled before its first read',
+    )
     assert.equal(streamCalls, 1)
     assert.equal(cancellations.length, 1)
     assert.equal(cancellations[0].id, account.id)

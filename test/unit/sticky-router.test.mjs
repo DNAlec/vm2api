@@ -112,6 +112,8 @@ test('a declared child without parent or root is rejected as a relation', () => 
 test('bind + resolve + hits increment', async () => {
   const r = createRouter({ dataDir: tmpDir(), config: { sticky: { enabled: true, ttl_seconds: 60 } } })
   r.bind('conv-1', { accountId: 'acc-1', vmId: 'vm-1', sessionId: 'sess-9' })
+  // Verify persisted totals across completed PG writes rather than concurrent snapshots.
+  await r.flushPendingWrites()
   const hit = r.resolve('conv-1')
   assert.equal(hit.accountId, 'acc-1')
   assert.equal(hit.vmId, 'vm-1')
