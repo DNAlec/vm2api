@@ -1305,6 +1305,7 @@ def test_contract_a_oauth_refresh_classification_pre_refresh_debounce_and_enable
 
         with (
             patch.object(host_mod, "check_root_owned"),
+            patch.object(host_mod, "migrate_profile_uid"),
             patch.object(host_mod, "REAUTH_CONFIRM_DELAY_SECS", 0),
             patch.object(ContractAFixtureHost, "_profile_token_state", return_value=(True, False)),
             patch.object(
@@ -1441,6 +1442,7 @@ def test_credential_json_export_and_in_place_rt_reauthorization():
 
         with (
             patch.object(host_mod, "check_root_owned"),
+            patch.object(host_mod, "migrate_profile_uid"),
             patch.object(
                 host_mod,
                 "profile_secrets",

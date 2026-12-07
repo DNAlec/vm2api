@@ -138,8 +138,8 @@ for (const scenario of [
     const bundle = path.join(dest, 'bundle')
     const install = path.join(dest, 'app')
     const current = path.join(install, 'share/gemini/current')
-    fs.mkdirSync(path.join(bundle, 'deploy'), { recursive: true })
-    fs.mkdirSync(current, { recursive: true })
+    fs.mkdirSync(path.join(bundle, 'deploy'), { recursive: true, mode: 0o755 })
+    fs.mkdirSync(current, { recursive: true, mode: 0o755 })
     fs.writeFileSync(
       path.join(bundle, 'deploy/payload.json'),
       JSON.stringify({
@@ -151,7 +151,7 @@ for (const scenario of [
     if (scenario === 'directory') fs.mkdirSync(agy)
     else if (scenario === 'internal-symlink' || scenario === 'writable-link-parent') {
       const versionDir = path.join(install, 'share/gemini/versions/1.7.0')
-      fs.mkdirSync(versionDir, { recursive: true })
+      fs.mkdirSync(versionDir, { recursive: true, mode: 0o755 })
       fs.copyFileSync('/bin/true', path.join(versionDir, 'agy'))
       fs.chmodSync(path.join(versionDir, 'agy'), 0o755)
       fs.rmdirSync(current)
@@ -211,7 +211,7 @@ subprocess.run = record_execution
     )
     assert.equal(result.status, 0, result.stderr)
     const trusted = scenario === 'trusted' || scenario === 'internal-symlink'
-    assert.equal(fs.existsSync(path.join(dest, 'executed')), trusted, 'untrusted agy must never execute')
+    assert.equal(fs.existsSync(path.join(dest, 'executed')), trusted, result.stderr || 'unexpected agy execution')
     assert.equal(
       JSON.parse(fs.readFileSync(path.join(bundle, 'catalog.json')))[0].cli_version,
       trusted ? '1.7.0' : 'latest',
@@ -261,6 +261,10 @@ maint_mod = load_mod('gemini_maint_contract', 'scripts/gemini-maintenance.py')
 assert maint_mod.MIN_AGY_VERSION == '1.5.20', maint_mod.MIN_AGY_VERSION
 assert maint_mod.version_order('1.5.9') < maint_mod.version_order(maint_mod.MIN_AGY_VERSION)
 assert maint_mod.version_order('1.5.20') >= maint_mod.version_order(maint_mod.MIN_AGY_VERSION)
+assert maint_mod.version_order('2.0.16') < maint_mod.version_order('2.0.16-nekocloud.1')
+assert maint_mod.version_order('2.0.16-nekocloud.1') < maint_mod.version_order('2.0.16-nekocloud.2')
+assert maint_mod.version_order('2.0.16-nekocloud.2') < maint_mod.version_order('2.0.17')
+assert maint_mod.version_order('2.0.16-nekocloud.1/unsafe') is None
 import tempfile
 with tempfile.TemporaryDirectory(prefix='maint-drift-') as td:
     td_path = pathlib.Path(td)
@@ -274,6 +278,13 @@ with tempfile.TemporaryDirectory(prefix='maint-drift-') as td:
     m_obj.bundle = bnd
     assert m_obj.bundle_version() == '1.5.094', m_obj.bundle_version()
     assert m_obj.control_plane_version() == '1.5.114', m_obj.control_plane_version()
+    assert maint_mod.version_order(m_obj.bundle_version()) < maint_mod.version_order(m_obj.control_plane_version())
+    fork_bnd = td_path / 'bundle-v2.0.16-nekocloud.1.AbCdEf'
+    fork_bnd.mkdir()
+    m_obj.bundle = fork_bnd
+    (inst / 'VERSION').write_text('2.0.16-nekocloud.2\\n', encoding='utf-8')
+    assert m_obj.bundle_version() == '2.0.16-nekocloud.1', m_obj.bundle_version()
+    assert m_obj.control_plane_version() == '2.0.16-nekocloud.2', m_obj.control_plane_version()
     assert maint_mod.version_order(m_obj.bundle_version()) < maint_mod.version_order(m_obj.control_plane_version())
 print('PY_CONTRACT_OK')
 `

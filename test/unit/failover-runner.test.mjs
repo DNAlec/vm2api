@@ -630,13 +630,22 @@ test('account1 quota exhausted rotates to account2 and commits final sticky', as
   assert.equal(attempts.items[1].terminalState, 'verified')
 })
 
-test('slot_busy spill serves the turn elsewhere but keeps the session pinned', async (t) => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-slot-busy-'))
-  const sticky = new StickyRouter({ dataDir, config: { sticky: { enabled: true } } })
-  t.after(() => {
-    sticky.db.close()
-    fs.rmSync(dataDir, { recursive: true, force: true })
+async function createTestStickyRouter(t, prefix) {
+  const testDb = await openTestDatabase({ prefix })
+  const sticky = new StickyRouter({
+    db: testDb.db,
+    pgPool: testDb.pgPool,
+    config: { sticky: { enabled: true } },
   })
+  t.after(async () => {
+    await sticky.flushPendingWrites()
+    await testDb.close()
+  })
+  return sticky
+}
+
+test('slot_busy spill serves the turn elsewhere but keeps the session pinned', async (t) => {
+  const sticky = await createTestStickyRouter(t, 'failover_slot_busy')
   const callerSession = 'slot-busy-caller'
   const stickyKey = sticky.canonicalSessionKey(callerSession)
   sticky.bind(stickyKey, { accountId: 'account-1', vmId: 'vm-01', sessionId: 'stored-home' }, { countHit: false })
@@ -695,12 +704,7 @@ test('slot_busy spill serves the turn elsewhere but keeps the session pinned', a
 })
 
 test('a late device-affinity hop does not overwrite a newer cross-account session pin', async (t) => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-device-move-race-'))
-  const sticky = new StickyRouter({ dataDir, config: { sticky: { enabled: true } } })
-  t.after(() => {
-    sticky.db.close()
-    fs.rmSync(dataDir, { recursive: true, force: true })
-  })
+  const sticky = await createTestStickyRouter(t, 'failover_device_move')
   const callerSession = 'device-move-race'
   const stickyKey = sticky.canonicalSessionKey(callerSession)
   sticky.bind(stickyKey, { accountId: 'account-1', vmId: 'vm-01', sessionId: 'old-outbound' }, { countHit: false })
@@ -2960,6 +2964,49 @@ test('a slot that cannot refresh its credential hops and cools down', async () =
   assert.equal(scheduler.cooldowns[0].update.status, 'cooldown')
 })
 
+test('credential_ensure_failed 400 reports auth_error (not client4xx) with 600s retry_after_sec to switchNode (#3123)', async () => {
+  const scheduler = new Scheduler([candidate(1), candidate(2)])
+  const switches = []
+  const baseRt = makeMockFailoverRuntime({ scheduler })
+  const rt = {
+    ...baseRt,
+    async switchNode(req, opts) {
+      switches.push(req)
+      return baseRt.switchNode(req, opts)
+    },
+  }
+  const runner = new FailoverRunner({ scheduler, schedulerRuntime: rt })
+  const result = await runner.run({
+    requestId: 'req-credential-ensure-rust-report',
+    canonicalBody: { model: 'claude-opus-test' },
+    model: 'claude-opus-test',
+    callAttempt: ({ candidate: selected }) => {
+      if (selected.accountId === 'account-1') {
+        return {
+          ok: false,
+          status: 400,
+          credential_ensure_failed: true,
+          terminalState: 'rejected',
+          body: {
+            type: 'error',
+            error: { type: 'worker_error', code: 'refresh_failed', message: 'OAuth refresh failed' },
+          },
+        }
+      }
+      return success()
+    },
+  })
+  assert.equal(result.ok, true)
+  assert.equal(result.accountId, 'account-2')
+  assert.equal(switches.length, 1)
+  assert.equal(switches[0].failure.http_status, 400)
+  assert.equal(switches[0].failure.error_class, 'auth_error')
+  assert.ok(
+    switches[0].failure.retry_after_sec >= 595 && switches[0].failure.retry_after_sec <= 605,
+    `expected ~600s retry_after_sec, got ${switches[0].failure.retry_after_sec}`,
+  )
+})
+
 test('signature 400 on a hop that replayed foreign thinking is stripped and retried with the switch off', async () => {
   const scheduler = new Scheduler([candidate(1)])
   const runner = new FailoverRunner({ scheduler })
@@ -3339,12 +3386,7 @@ test('successes that pass through the runner raise the floor, so an incident can
 })
 
 test('#1562: CRAG pre-first-frame SOCKS5/transport_error 502 fails over across sticky/affinity slots without ping-pong', async (t) => {
-  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-1562-socks5-'))
-  const sticky = new StickyRouter({ dataDir, config: { sticky: { enabled: true } } })
-  t.after(() => {
-    sticky.db.close()
-    fs.rmSync(dataDir, { recursive: true, force: true })
-  })
+  const sticky = await createTestStickyRouter(t, 'failover_1562_socks5')
 
   const createAffinityScheduler = () => {
     const cooled = new Map()
@@ -3920,6 +3962,87 @@ test('Requirement 4: 503 continuation_storage_error and WAL overloaded_error rec
   assert.equal(switchFailures[0].error_signature, 'continuation_storage_error')
 })
 
+test('503 CRAG runtime queue rejection is reported to Rust as kernel_busy', async () => {
+  const scheduler = new Scheduler([candidate(1), candidate(2)])
+  const baseRuntime = makeMockFailoverRuntime({ scheduler })
+  const failures = []
+  const schedulerRuntime = {
+    ...baseRuntime,
+    async switchNode(params, opts) {
+      failures.push(params.failure)
+      return baseRuntime.switchNode(params, opts)
+    },
+  }
+  const runner = new FailoverRunner({ scheduler, schedulerRuntime, config: { same_account_retry_delay_ms: 0 } })
+  const result = await runner.run({
+    requestId: 'req-kernel-busy',
+    canonicalBody: { model: 'claude-sonnet-test' },
+    model: 'claude-sonnet-test',
+    callAttempt: ({ candidate: selected }) =>
+      selected.accountId === 'account-1'
+        ? {
+            ok: false,
+            status: 503,
+            upstreamExecutions: 0,
+            terminalState: 'rejected',
+            body: {
+              type: 'error',
+              error: { code: 'slot_busy', type: 'overloaded_error', message: 'runtime queue is full' },
+            },
+          }
+        : success(),
+  })
+  assert.equal(result.ok, true)
+  assert.equal(failures.length, 1)
+  assert.equal(failures[0].http_status, 503)
+  assert.equal(failures[0].error_signature, 'runtime_queue_full')
+  assert.equal(failures[0].error_class, 'kernel_busy')
+})
+
+test('a CRAG host admission 403 before dispatch is reported to Rust as kernel_busy, not auth_error', async () => {
+  for (const code of ['license_crag_host_usage_unverified', 'license_crag_host_over_quota']) {
+    const scheduler = new Scheduler([candidate(1), candidate(2)])
+    const baseRuntime = makeMockFailoverRuntime({ scheduler })
+    const failures = []
+    const schedulerRuntime = {
+      ...baseRuntime,
+      async switchNode(params, opts) {
+        failures.push(params.failure)
+        return baseRuntime.switchNode(params, opts)
+      },
+    }
+    const runner = new FailoverRunner({ scheduler, schedulerRuntime, config: { same_account_retry_delay_ms: 0 } })
+    const result = await runner.run({
+      requestId: `req-${code}`,
+      canonicalBody: { model: 'claude-sonnet-test' },
+      model: 'claude-sonnet-test',
+      callAttempt: ({ candidate: selected }) =>
+        selected.accountId === 'account-1'
+          ? {
+              ok: false,
+              status: 403,
+              upstreamExecutions: 0,
+              committed: false,
+              terminalState: 'rejected',
+              // admitInference: the host lock outlived the 15 s wait budget.
+              retryAfterSec: 15,
+              body: {
+                type: 'error',
+                error: { type: 'permission_error', code, details: { retryable: true } },
+              },
+            }
+          : success(),
+    })
+    assert.equal(result.ok, true, code)
+    assert.equal(result.accountId, 'account-2', code)
+    assert.equal(failures.length, 1, code)
+    assert.equal(failures[0].http_status, 403, code)
+    assert.equal(failures[0].error_signature, code)
+    assert.equal(failures[0].error_class, 'kernel_busy', code)
+    assert.deepEqual(scheduler.cooldowns, [], code)
+  }
+})
+
 test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.json cooldowns and leaves current node clean', async (t) => {
   const { AccountRuntimeRepo } = await import('../../src/lib/db/repos/account-runtime-repo.mjs')
   const { PoolScheduler } = await import('../../src/lib/pool/pool-scheduler.mjs')
@@ -3937,9 +4060,8 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-l2-15a-'))
   const schedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-l2-15a-sched-'))
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })
-  const failureTestDb = await openTestDatabase({ prefix: 'failover_poison' })
-  const { db } = failureTestDb
-  t.after(() => failureTestDb.close())
+  const testDb = await openTestDatabase({ prefix: 'failover_l2_15a' })
+  const db = testDb.db
   const runtimeRepo = new AccountRuntimeRepo(db)
 
   const writeSlot = (id, accId, priority) => {
@@ -3989,7 +4111,7 @@ test('L2-15a real bin/kin-scheduler: PoisonAbort rolls back prior hop DB and vm.
       await rt.shutdown({ drain: false, stopProcess: true })
     } catch {}
     try {
-      db.close()
+      await testDb.close()
     } catch {}
     fs.rmSync(root, { recursive: true, force: true })
     fs.rmSync(schedDir, { recursive: true, force: true })

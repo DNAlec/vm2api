@@ -25,6 +25,7 @@ export type ReleaseStatus = {
   latest: string | null
   latest_tag: string | null
   update_available: boolean | null
+  comparison_error?: string | null
   check_status: 'ok' | 'failed'
   html_url: string
   published_at: string | null
@@ -35,7 +36,7 @@ export type ReleaseStatus = {
   db_engine?: string
   pg_migration_required?: boolean
   pg_only_min_version?: string
-  sqlite_last_tag?: string
+  sqlite_last_tag?: string | null
   upgrade_command: string
   migrate_pg_command?: string
   keep_sqlite_command?: string

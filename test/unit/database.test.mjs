@@ -1,9 +1,7 @@
-import { test, beforeEach, afterEach } from 'node:test'
-import assert from 'node:assert/strict'
+import { test, describe, beforeEach, afterEach } from 'node:test'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import crypto from 'node:crypto'
 import {
   openDatabase,
   closeDatabaseAsync,
@@ -13,6 +11,10 @@ import {
   getDbPath,
   withTransaction,
 } from '../../src/lib/db/database.mjs'
+import { applyPgMigrations } from '../../src/lib/db/pg/migrations-runner.mjs'
+import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   canonicalSlotId,
   createSlotIdentityRegistry,
@@ -28,8 +30,6 @@ import {
   deriveCredentialKey,
   formatLifecycleSummary,
 } from '../../src/lib/stats/credential-lifecycle-tracker.mjs'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
-import { applyPgMigrations } from '../../src/lib/db/pg/migrations-runner.mjs'
 import { SlotIdentitiesRepo, upsertSlotIdentitiesBatchPgAsync } from '../../src/lib/db/repos/slot-identities-repo.mjs'
 import {
   CredentialLifecyclesRepo,
@@ -41,217 +41,6 @@ import {
   summarizeCredentialLifecyclesPgAsync,
   upsertCredentialLifecyclesBatchPgAsync,
 } from '../../src/lib/db/repos/credential-lifecycles-repo.mjs'
-
-let tmp
-let isolated
-
-beforeEach(async () => {
-  isolated = await openTestDatabase({ global: true })
-  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-db-test-'))
-})
-
-afterEach(async () => {
-  await isolated.close()
-  fs.rmSync(tmp, { recursive: true, force: true })
-  delete process.env.KIN_DB_PATH
-})
-
-test('PostgreSQL runtime applies the complete control-plane schema', () => {
-  const db = getDb()
-  assert.ok(isDbOpen())
-  assert.equal(getDbPath(), null)
-  const tables = db
-    .prepare('SELECT tablename AS name FROM pg_tables WHERE schemaname=current_schema()')
-    .all()
-    .map((r) => r.name)
-  for (const t of [
-    'settings',
-    'api_keys',
-    'accounts',
-    'account_allocations',
-    'sticky_sessions',
-    'proxies',
-    'vms',
-    'usage_logs',
-    'request_log_debug',
-    'backup_records',
-    'account_runtime',
-    'request_attempts',
-    'schema_migrations',
-    'api_endpoints',
-    'api_endpoint_keys',
-    'api_endpoint_models',
-    'users',
-    'groups',
-    'account_groups',
-    'redeem_codes',
-  ]) {
-    assert.ok(tables.includes(t), `missing table ${t}`)
-  }
-  const keyCols = db
-    .prepare('PRAGMA table_info(api_keys)')
-    .all()
-    .map((r) => r.name)
-  assert.ok(keyCols.includes('category'), 'api_keys missing category')
-})
-
-test('PostgreSQL schema retains protocol usage alignment and scheduling window columns', () => {
-  const db = getDb()
-  const cols = (table) =>
-    db
-      .prepare(`PRAGMA table_info(${table})`)
-      .all()
-      .map((r) => r.name)
-  const reqCols = cols('usage_logs')
-  for (const c of [
-    'cache_creation_5m_tokens',
-    'cache_creation_1h_tokens',
-    'requested_model',
-    'upstream_model',
-    'model_mismatch',
-    'first_token_ms',
-    'stop_reason',
-    'input_cost',
-    'output_cost',
-    'cache_read_cost',
-    'cache_creation_cost',
-    'total_cost',
-    'pricing_model',
-    'service_tier',
-    'speed',
-    'long_context',
-  ])
-    assert.ok(reqCols.includes(c), `usage_logs missing ${c}`)
-  for (const c of ['cache_read_tokens', 'cache_creation_tokens']) {
-    assert.ok(cols('accounts').includes(c), `accounts missing ${c}`)
-    assert.ok(cols('api_keys').includes(c), `api_keys missing ${c}`)
-  }
-  // The accounts table is the source of truth for scheduling windows.
-  const accCols = cols('accounts')
-  for (const c of [
-    'rate_limited_at',
-    'rate_limit_reset_at',
-    'overload_until',
-    'session_window_start',
-    'session_window_end',
-    'session_window_status',
-    'schedulable',
-    'priority',
-  ])
-    assert.ok(accCols.includes(c), `accounts missing ${c}`)
-})
-
-test('openDatabase is idempotent singleton; getDb throws when closed', async () => {
-  const a = getDb()
-  const b = openDatabase()
-  assert.equal(a, b)
-  await closeDatabaseAsync()
-  assert.throws(() => getDb(), /not opened/)
-})
-
-test('migrations are idempotent across reopen', async () => {
-  getDb()
-  await closeDatabaseAsync()
-  const db = await openDatabaseAsync({ connectionString: isolated.schemaUrl, enableAggregator: false })
-  const rows = db.prepare('SELECT version FROM schema_migrations').all()
-  assert.equal(rows.length, new Set(rows.map((r) => r.version)).size)
-})
-
-test('checksum mismatch on applied migration throws', async () => {
-  const migDir = path.join(tmp, 'migs')
-  fs.mkdirSync(migDir, { recursive: true })
-  fs.writeFileSync(path.join(migDir, '901_a.sql'), 'CREATE TABLE t1 (a TEXT);')
-  await applyPgMigrations(isolated.pgPool, { migrationsDir: migDir })
-  fs.writeFileSync(path.join(migDir, '901_a.sql'), 'CREATE TABLE t1 (a TEXT, b TEXT);')
-  await assert.rejects(() => applyPgMigrations(isolated.pgPool, { migrationsDir: migDir }), /checksum mismatch/)
-})
-
-test('CRLF-applied checksum of the same SQL is accepted and rewritten', async () => {
-  const migDir = path.join(tmp, 'migs')
-  fs.mkdirSync(migDir, { recursive: true })
-  const lf = 'CREATE TABLE t1 (a TEXT);\n'
-  const crlf = lf.replace(/\n/g, '\r\n')
-  fs.writeFileSync(path.join(migDir, '901_a.sql'), lf)
-  const db = getDb()
-  await applyPgMigrations(isolated.pgPool, { migrationsDir: migDir })
-  const crlfHash = crypto.createHash('sha256').update(crlf).digest('hex')
-  db.prepare('UPDATE schema_migrations SET checksum = ? WHERE version = ?').run(crlfHash, '901')
-  await assert.doesNotReject(() => applyPgMigrations(isolated.pgPool, { migrationsDir: migDir }))
-  const stored = db.prepare('SELECT checksum FROM schema_migrations WHERE version = ?').get('901').checksum
-  assert.notEqual(stored, crlfHash)
-  assert.equal(stored.length, 64)
-})
-
-test('new migration files apply in order and record checksums', async () => {
-  const migDir = path.join(tmp, 'migs')
-  fs.mkdirSync(migDir, { recursive: true })
-  fs.writeFileSync(path.join(migDir, '901_a.sql'), 'CREATE TABLE t1 (a TEXT);')
-  const db = getDb()
-  let applied = await applyPgMigrations(isolated.pgPool, { migrationsDir: migDir })
-  assert.deepEqual(applied, ['901_a.sql'])
-  fs.writeFileSync(path.join(migDir, '902_b.sql'), 'ALTER TABLE t1 ADD COLUMN b TEXT;')
-  applied = await applyPgMigrations(isolated.pgPool, { migrationsDir: migDir })
-  assert.deepEqual(applied, ['902_b.sql'])
-  const rows = db
-    .prepare("SELECT version, checksum FROM schema_migrations WHERE version >= '901' ORDER BY version")
-    .all()
-  assert.equal(rows.length, 2)
-  assert.ok(rows.every((r) => /^[0-9a-f]{64}$/.test(r.checksum)))
-})
-
-test('failed migration rolls back and is not recorded', async () => {
-  const migDir = path.join(tmp, 'migs')
-  fs.mkdirSync(migDir, { recursive: true })
-  fs.writeFileSync(path.join(migDir, '901_bad.sql'), 'CREATE TABLE ok1 (a TEXT); THIS IS NOT SQL;')
-  const db = getDb()
-  await assert.rejects(() => applyPgMigrations(isolated.pgPool, { migrationsDir: migDir }), /901_bad\.sql failed/)
-  const tables = db
-    .prepare('SELECT tablename AS name FROM pg_tables WHERE schemaname=current_schema()')
-    .all()
-    .map((r) => r.name)
-  assert.ok(!tables.includes('ok1'), 'rollback should drop partial table')
-  assert.equal(db.prepare("SELECT COUNT(*) c FROM schema_migrations WHERE version >= '901'").get().c, 0)
-})
-
-test('withTransaction commits and rolls back', () => {
-  const db = getDb()
-  withTransaction(db, () => {
-    db.prepare("INSERT INTO settings (key, value) VALUES ('a', '1')").run()
-  })
-  assert.ok(db.prepare("SELECT * FROM settings WHERE key='a'").get())
-  assert.throws(
-    () =>
-      withTransaction(db, () => {
-        db.prepare("INSERT INTO settings (key, value) VALUES ('b', '2')").run()
-        throw new Error('boom')
-      }),
-    /boom/,
-  )
-  assert.equal(db.prepare("SELECT * FROM settings WHERE key='b'").get(), undefined)
-})
-
-test('withTransaction only runs inline for a real outer transaction', async () => {
-  const db = getDb()
-  db.exec('BEGIN')
-  withTransaction(db, () => {
-    db.prepare("INSERT INTO settings (key, value) VALUES ('nested', '1')").run()
-  })
-  assert.equal(db.isTransaction, true)
-  db.exec('ROLLBACK')
-  assert.equal(db.prepare("SELECT * FROM settings WHERE key='nested'").get(), undefined)
-
-  const closed = db
-  await closeDatabaseAsync()
-  let called = false
-  assert.throws(
-    () =>
-      withTransaction(closed, () => {
-        called = true
-      }),
-    /not open|closed/i,
-  )
-  assert.equal(called, false)
-})
 
 test('slot-code helpers format, parse, and canonicalize across anthropic/openai/gemini', () => {
   assert.equal(formatSlotCode('anthropic', 1), 'vm-a-01')
@@ -280,7 +69,11 @@ test('slot-code helpers format, parse, and canonicalize across anthropic/openai/
   for (const legacy of ['', '   ', null, undefined, '01', '31', 'vm-01', 'VM-31']) {
     assert.equal(isLegacyDefaultVmName(legacy, 'vm-01'), true, `expected legacy default: ${String(legacy)}`)
   }
-  assert.equal(isLegacyDefaultVmName('MyCustomId', 'mycustomid'), true)
+  assert.equal(isLegacyDefaultVmName('vm-codex-01', 'vm-codex-01'), true)
+  assert.equal(isLegacyDefaultVmName('gemini-aaaaaaaaaaaaaaaaaaaaaaaa', 'gemini-aaaaaaaaaaaaaaaaaaaaaaaa'), true)
+  // #2987: an explicit custom name matching a non-auto slot ID (e.g. `gpt-demo`) is NOT a legacy auto name
+  assert.equal(isLegacyDefaultVmName('gpt-demo', 'gpt-demo'), false)
+  assert.equal(isLegacyDefaultVmName('MyCustomId', 'mycustomid'), false)
   for (const custom of ['公司主力', '主号-Pro', 'prod-1', 'team-us', 'vm-a-01', 'vm-c-01']) {
     assert.equal(isLegacyDefaultVmName(custom, 'vm-01'), false, `expected custom name preserved: ${custom}`)
   }
@@ -289,13 +82,16 @@ test('slot-code helpers format, parse, and canonicalize across anthropic/openai/
   assert.equal(resolveMigratedVmName('31', 'vm-31', 'vm-c-01'), 'vm-c-01')
   assert.equal(resolveMigratedVmName('vm-01', 'vm-01', 'vm-a-01'), 'vm-a-01')
   assert.equal(resolveMigratedVmName('VM-31', 'vm-31', 'vm-c-01'), 'vm-c-01')
+  assert.equal(resolveMigratedVmName('gpt-demo', 'gpt-demo', 'vm-c-01'), 'gpt-demo')
+  assert.equal(resolveMigratedVmName('gpt-demo-team', 'gpt-demo', 'vm-c-01'), 'gpt-demo-team')
   assert.equal(resolveMigratedVmName('公司主力', 'vm-01', 'vm-a-01'), '公司主力')
   assert.equal(resolveMigratedVmName('prod-1', 'vm-31', 'vm-c-01'), 'prod-1')
   assert.equal(resolveMigratedVmName('01', 'vm-01', null), '01')
 })
 
-test('createSlotIdentityRegistry allocates monotonic codes, preserves historical codes on inactive/migrate, and backfills deterministically', () => {
-  const db = getDb()
+test('createSlotIdentityRegistry allocates monotonic codes, preserves historical codes on inactive/migrate, and backfills deterministically', async (t) => {
+  const { db, close } = await openTestDatabase({ prefix: 'db_slot_reg' })
+  t.after(async () => await close())
   const reg = createSlotIdentityRegistry({ db })
 
   // Deterministic backfill across mixed unsorted VMs + Gemini envs
@@ -370,8 +166,9 @@ test('createSlotIdentityRegistry allocates monotonic codes, preserves historical
   assert.equal(reg.getCounters().gemini, 2)
 })
 
-test('backfillSlots honors pre-existing persisted slot_code/slot_seq without drift across DB rebuilds', () => {
-  const db = getDb()
+test('backfillSlots honors pre-existing persisted slot_code/slot_seq without drift across DB rebuilds', async (t) => {
+  const { db, close } = await openTestDatabase({ prefix: 'db_slot_backfill' })
+  t.after(async () => await close())
   const reg = createSlotIdentityRegistry({ db })
 
   const res = reg.backfillSlots({
@@ -427,15 +224,15 @@ test('deriveCredentialKey produces deterministic secret-free keys across all 3 p
   assert.ok(!gemKey.includes('AIzaSy'))
 })
 
-test('createCredentialLifecycleTracker tracks load, active_ms, requests, attempt errors, swaps, Gemini migrations, backfill, and DB persistence', async () => {
-  const db = getDb()
+test('createCredentialLifecycleTracker tracks load, active_ms, requests, attempt errors, swaps, Gemini migrations, backfill, and DB persistence', async (t) => {
+  const { db, close } = await openTestDatabase({ prefix: 'db_lc_tracker' })
+  t.after(async () => await close())
   const slotRegistry = createSlotIdentityRegistry({ db })
   slotRegistry.ensureSlot({ rawId: 'vm-01', provider: 'anthropic', email: 'u1@example.com' })
   slotRegistry.ensureSlot({ rawId: 'gemini-old111111111111111111111', provider: 'gemini', email: 'g1@example.com' })
 
   const tracker = createCredentialLifecycleTracker({ db, slotRegistry, flushIntervalMs: 0 })
   try {
-    await tracker.hydrateAsync()
     const t0 = '2026-12-01T00:00:00.000Z'
     const t1 = '2026-12-01T00:01:00.000Z' // +60s
     const t2 = '2026-12-01T00:03:00.000Z' // +180s
@@ -593,7 +390,6 @@ test('createCredentialLifecycleTracker tracks load, active_ms, requests, attempt
 
     // Restart hydration preserves active lifecycles without duplicating on backfill
     const tracker2 = createCredentialLifecycleTracker({ db, slotRegistry, flushIntervalMs: 0 })
-    await tracker2.hydrateAsync()
     assert.equal(tracker2.getSlotLifecycleSummary('vm-01')?.lifecycle_id, lc2.lifecycle_id)
     assert.equal(
       tracker2.getSlotLifecycleSummary('gemini:gemini-new222222222222222222222')?.lifecycle_id,
@@ -780,32 +576,37 @@ test('PostgreSQL UNNEST batch helpers and tracker PG async flush + error recover
   assert.match(pgEventListSql, /ILIKE/)
 
   // Tracker with mock PG pool: recovers cleanly from transient flush error without losing live stats
-  const db = getDb()
-  const pgTracker = createCredentialLifecycleTracker({ db, pgPool: mockPgPool, flushIntervalMs: 0 })
-  pgTracker.onCredentialLoaded({
-    slotId: 'vm-31',
-    provider: 'openai',
-    credentialKey: 'openai:acc-pg',
-    email: 'pg@example.com',
-  })
-  pgTracker.recordRequest({ vm_id: 'vm-31', status: 200, input_tokens: 400, output_tokens: 100, total_cost: 0.04 })
+  const { db, close } = await openTestDatabase({ prefix: 'db_lc_pg' })
+  try {
+    const pgTracker = createCredentialLifecycleTracker({ db, pgPool: mockPgPool, flushIntervalMs: 0 })
+    pgTracker.onCredentialLoaded({
+      slotId: 'vm-31',
+      provider: 'openai',
+      credentialKey: 'openai:acc-pg',
+      email: 'pg@example.com',
+    })
+    pgTracker.recordRequest({ vm_id: 'vm-31', status: 200, input_tokens: 400, output_tokens: 100, total_cost: 0.04 })
 
-  failNext = true
-  await assert.rejects(() => pgTracker.flush(), /simulated pg transient error/)
-  assert.equal(pgTracker.getSlotLifecycleSummary('vm-31')?.requests, 1)
-  assert.equal(pgTracker.pendingCounts().pendingStructural, 1)
-  assert.equal(pgTracker.pendingCounts().pendingDeltas, 1)
+    failNext = true
+    await assert.rejects(() => pgTracker.flush(), /simulated pg transient error/)
+    assert.equal(pgTracker.getSlotLifecycleSummary('vm-31')?.requests, 1)
+    assert.equal(pgTracker.pendingCounts().pendingStructural, 1)
+    assert.equal(pgTracker.pendingCounts().pendingDeltas, 1)
 
-  const flushed = await pgTracker.flush()
-  assert.deepEqual(flushed, { structural: 1, deltas: 1, events: 1 })
-  assert.equal(pgTracker.pendingCounts().pendingStructural, 0)
-  assert.equal(pgTracker.pendingCounts().pendingDeltas, 0)
-  assert.equal(pgTracker.pendingCounts().pendingEvents, 0)
-  await pgTracker.stop()
+    const flushed = await pgTracker.flush()
+    assert.deepEqual(flushed, { structural: 1, deltas: 1, events: 1 })
+    assert.equal(pgTracker.pendingCounts().pendingStructural, 0)
+    assert.equal(pgTracker.pendingCounts().pendingDeltas, 0)
+    assert.equal(pgTracker.pendingCounts().pendingEvents, 0)
+    await pgTracker.stop()
+  } finally {
+    await close()
+  }
 })
 
-test('credential lifecycles 084 metadata, owner_user_id tenant isolation & backfill, summary overlay, events dedup, banned status, and multicast ended listeners', async () => {
-  const db = getDb()
+test('credential lifecycles 084 metadata, owner_user_id tenant isolation & backfill, summary overlay, events dedup, banned status, and multicast ended listeners', async (t) => {
+  const { db, close } = await openTestDatabase({ prefix: 'db_lc_084' })
+  t.after(async () => await close())
   const slotRegistry = createSlotIdentityRegistry({ db })
   slotRegistry.ensureSlot({ rawId: 'vm-11', provider: 'anthropic', email: 'alice@tenant-a.test' })
   slotRegistry.ensureSlot({ rawId: 'vm-21', provider: 'openai', email: 'bob@tenant-b.test' })
@@ -846,10 +647,9 @@ test('credential lifecycles 084 metadata, owner_user_id tenant isolation & backf
     end_reason: 'reauth_required',
   })
 
-  // PostgreSQL startup hydration backfills historical lifecycle ownership.
+  // Creating tracker runs best-effort backfillMissingOwnerUserIds automatically
   const tracker = createCredentialLifecycleTracker({ db, slotRegistry, flushIntervalMs: 0 })
   try {
-    await tracker.hydrateAsync()
     assert.equal(repo.get('lc-legacy-vm')?.owner_user_id, 'tenant-a')
     assert.equal(repo.get('lc-legacy-gem')?.owner_user_id, 'tenant-b')
 
@@ -1039,4 +839,217 @@ test('credential lifecycles 084 metadata, owner_user_id tenant isolation & backf
   } finally {
     await tracker.stop()
   }
+})
+
+describe('PostgreSQL runtime and migration recovery', () => {
+  let tmp
+  let isolated
+
+  beforeEach(async () => {
+    isolated = await openTestDatabase({ global: true })
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-db-test-'))
+  })
+
+  afterEach(async () => {
+    await isolated.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+    delete process.env.KIN_DB_PATH
+  })
+
+  test('PostgreSQL runtime applies the complete control-plane schema', () => {
+    const db = getDb()
+    assert.ok(isDbOpen())
+    assert.equal(getDbPath(), null)
+    const tables = db
+      .prepare('SELECT tablename AS name FROM pg_tables WHERE schemaname=current_schema()')
+      .all()
+      .map((r) => r.name)
+    for (const t of [
+      'settings',
+      'api_keys',
+      'accounts',
+      'account_allocations',
+      'sticky_sessions',
+      'proxies',
+      'vms',
+      'usage_logs',
+      'request_log_debug',
+      'backup_records',
+      'account_runtime',
+      'request_attempts',
+      'schema_migrations',
+      'api_endpoints',
+      'api_endpoint_keys',
+      'api_endpoint_models',
+      'users',
+      'groups',
+      'account_groups',
+      'redeem_codes',
+    ]) {
+      assert.ok(tables.includes(t), `missing table ${t}`)
+    }
+    const keyCols = db
+      .prepare('PRAGMA table_info(api_keys)')
+      .all()
+      .map((r) => r.name)
+    assert.ok(keyCols.includes('category'), 'api_keys missing category')
+  })
+
+  test('PostgreSQL schema retains protocol usage alignment and scheduling window columns', () => {
+    const db = getDb()
+    const cols = (table) =>
+      db
+        .prepare(`PRAGMA table_info(${table})`)
+        .all()
+        .map((r) => r.name)
+    const reqCols = cols('usage_logs')
+    for (const c of [
+      'cache_creation_5m_tokens',
+      'cache_creation_1h_tokens',
+      'requested_model',
+      'upstream_model',
+      'model_mismatch',
+      'first_token_ms',
+      'stop_reason',
+      'input_cost',
+      'output_cost',
+      'cache_read_cost',
+      'cache_creation_cost',
+      'total_cost',
+      'pricing_model',
+      'service_tier',
+      'speed',
+      'long_context',
+    ])
+      assert.ok(reqCols.includes(c), `usage_logs missing ${c}`)
+    for (const c of ['cache_read_tokens', 'cache_creation_tokens']) {
+      assert.ok(cols('accounts').includes(c), `accounts missing ${c}`)
+      assert.ok(cols('api_keys').includes(c), `api_keys missing ${c}`)
+    }
+    // The accounts table is the source of truth for scheduling windows.
+    const accCols = cols('accounts')
+    for (const c of [
+      'rate_limited_at',
+      'rate_limit_reset_at',
+      'overload_until',
+      'session_window_start',
+      'session_window_end',
+      'session_window_status',
+      'schedulable',
+      'priority',
+    ])
+      assert.ok(accCols.includes(c), `accounts missing ${c}`)
+  })
+
+  test('openDatabase is idempotent singleton; getDb throws when closed', async () => {
+    const a = getDb()
+    const b = openDatabase()
+    assert.equal(a, b)
+    await closeDatabaseAsync()
+    assert.throws(() => getDb(), /not opened/)
+  })
+
+  test('migrations are idempotent across reopen', async () => {
+    getDb()
+    await closeDatabaseAsync()
+    const db = await openDatabaseAsync({ connectionString: isolated.schemaUrl, enableAggregator: false })
+    const rows = db.prepare('SELECT version FROM schema_migrations').all()
+    assert.equal(rows.length, new Set(rows.map((r) => r.version)).size)
+  })
+
+  test('checksum mismatch on applied migration throws', async () => {
+    const migDir = path.join(tmp, 'migs')
+    fs.mkdirSync(migDir, { recursive: true })
+    fs.writeFileSync(path.join(migDir, '901_a.sql'), 'CREATE TABLE t1 (a TEXT);')
+    await applyPgMigrations(isolated.pgPool, { migrationsDir: migDir })
+    fs.writeFileSync(path.join(migDir, '901_a.sql'), 'CREATE TABLE t1 (a TEXT, b TEXT);')
+    await assert.rejects(() => applyPgMigrations(isolated.pgPool, { migrationsDir: migDir }), /checksum mismatch/)
+  })
+
+  test('CRLF-applied checksum of the same SQL is accepted and rewritten', async () => {
+    const migDir = path.join(tmp, 'migs')
+    fs.mkdirSync(migDir, { recursive: true })
+    const lf = 'CREATE TABLE t1 (a TEXT);\n'
+    const crlf = lf.replace(/\n/g, '\r\n')
+    fs.writeFileSync(path.join(migDir, '901_a.sql'), lf)
+    const db = getDb()
+    await applyPgMigrations(isolated.pgPool, { migrationsDir: migDir })
+    const crlfHash = crypto.createHash('sha256').update(crlf).digest('hex')
+    db.prepare('UPDATE schema_migrations SET checksum = ? WHERE version = ?').run(crlfHash, '901')
+    await assert.doesNotReject(() => applyPgMigrations(isolated.pgPool, { migrationsDir: migDir }))
+    const stored = db.prepare('SELECT checksum FROM schema_migrations WHERE version = ?').get('901').checksum
+    assert.notEqual(stored, crlfHash)
+    assert.equal(stored.length, 64)
+  })
+
+  test('new migration files apply in order and record checksums', async () => {
+    const migDir = path.join(tmp, 'migs')
+    fs.mkdirSync(migDir, { recursive: true })
+    fs.writeFileSync(path.join(migDir, '901_a.sql'), 'CREATE TABLE t1 (a TEXT);')
+    const db = getDb()
+    let applied = await applyPgMigrations(isolated.pgPool, { migrationsDir: migDir })
+    assert.deepEqual(applied, ['901_a.sql'])
+    fs.writeFileSync(path.join(migDir, '902_b.sql'), 'ALTER TABLE t1 ADD COLUMN b TEXT;')
+    applied = await applyPgMigrations(isolated.pgPool, { migrationsDir: migDir })
+    assert.deepEqual(applied, ['902_b.sql'])
+    const rows = db
+      .prepare("SELECT version, checksum FROM schema_migrations WHERE version >= '901' ORDER BY version")
+      .all()
+    assert.equal(rows.length, 2)
+    assert.ok(rows.every((r) => /^[0-9a-f]{64}$/.test(r.checksum)))
+  })
+
+  test('failed migration rolls back and is not recorded', async () => {
+    const migDir = path.join(tmp, 'migs')
+    fs.mkdirSync(migDir, { recursive: true })
+    fs.writeFileSync(path.join(migDir, '901_bad.sql'), 'CREATE TABLE ok1 (a TEXT); THIS IS NOT SQL;')
+    const db = getDb()
+    await assert.rejects(() => applyPgMigrations(isolated.pgPool, { migrationsDir: migDir }), /901_bad\.sql failed/)
+    const tables = db
+      .prepare('SELECT tablename AS name FROM pg_tables WHERE schemaname=current_schema()')
+      .all()
+      .map((r) => r.name)
+    assert.ok(!tables.includes('ok1'), 'rollback should drop partial table')
+    assert.equal(db.prepare("SELECT COUNT(*) c FROM schema_migrations WHERE version >= '901'").get().c, 0)
+  })
+
+  test('withTransaction commits and rolls back', () => {
+    const db = getDb()
+    withTransaction(db, () => {
+      db.prepare("INSERT INTO settings (key, value) VALUES ('a', '1')").run()
+    })
+    assert.ok(db.prepare("SELECT * FROM settings WHERE key='a'").get())
+    assert.throws(
+      () =>
+        withTransaction(db, () => {
+          db.prepare("INSERT INTO settings (key, value) VALUES ('b', '2')").run()
+          throw new Error('boom')
+        }),
+      /boom/,
+    )
+    assert.equal(db.prepare("SELECT * FROM settings WHERE key='b'").get(), undefined)
+  })
+
+  test('withTransaction only runs inline for a real outer transaction', async () => {
+    const db = getDb()
+    db.exec('BEGIN')
+    withTransaction(db, () => {
+      db.prepare("INSERT INTO settings (key, value) VALUES ('nested', '1')").run()
+    })
+    assert.equal(db.isTransaction, true)
+    db.exec('ROLLBACK')
+    assert.equal(db.prepare("SELECT * FROM settings WHERE key='nested'").get(), undefined)
+
+    const closed = db
+    await closeDatabaseAsync()
+    let called = false
+    assert.throws(
+      () =>
+        withTransaction(closed, () => {
+          called = true
+        }),
+      /not open|closed/i,
+    )
+    assert.equal(called, false)
+  })
 })

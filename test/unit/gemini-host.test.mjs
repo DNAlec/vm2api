@@ -1,4 +1,3 @@
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash, generateKeyPairSync, sign } from 'node:crypto'
@@ -7,6 +6,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+import { Readable } from 'node:stream'
 import test, { after } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { authorizePanelRoute } from '../../src/lib/admin/panel-acl.mjs'
@@ -23,6 +23,7 @@ import {
   withHostConnectRetry,
 } from '../../src/lib/gemini/host-client.mjs'
 import { createMockSchedulerRuntime } from '../helpers/mock-scheduler-runtime.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { dispatchGeminiNativeTurn, prepareGeminiNativeTurn } from '../../src/lib/gemini/native-turn.mjs'
 import { AGY_SHA256, installGeminiPayload, readSignedGeminiManifest } from '../../src/lib/gemini/payload.mjs'
 import {
@@ -152,6 +153,24 @@ test('the native transport uses the internal Unix socket and returns Gemini SSE 
 
 const testComputersDir = mkdtempSync(path.join(os.tmpdir(), 'gemini-host-computers-'))
 after(() => rmSync(testComputersDir, { recursive: true, force: true }))
+
+function sseInferResponse(text, usage = { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 }) {
+  const chunk = JSON.stringify({
+    candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }],
+    usageMetadata: usage,
+  })
+  return Object.assign(Readable.from([`data: ${chunk}\n\n`]), {
+    statusCode: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  })
+}
+
+function errorInferResponse(statusCode, payload) {
+  return Object.assign(Readable.from([JSON.stringify(payload)]), {
+    statusCode,
+    headers: { 'content-type': 'application/json' },
+  })
+}
 
 function setup(callHost, proxy = bound, getProxyUrl = () => proxyUrl, extra = {}) {
   const response = { setHeader() {} }
@@ -320,6 +339,52 @@ test('Gemini inventory hides evidence after same-ID endpoint or credential edits
   assert.deepEqual((await read()).last_inference, evidence)
 })
 
+test('cached Gemini inventory keeps disabled proxies visible and hides evidence after credential rotation', async () => {
+  const proxy = { ...bound }
+  let current = proxyUrl
+  let listed = 0
+  const evidence = {
+    state: 'completed',
+    model,
+    started_at: '2030-01-01T00:00:00+00:00',
+    finished_at: '2030-01-01T00:00:01+00:00',
+    error_code: null,
+  }
+  const run = setup(
+    () => {
+      listed++
+      return {
+        environments: [
+          {
+            ...record,
+            auth_state: 'authorized',
+            last_inference: evidence,
+            last_inference_proxy_sha256: createHash('sha256').update(proxyUrl).digest('hex'),
+          },
+        ],
+      }
+    },
+    proxy,
+    () => current,
+    { inventorySwrMs: 10_000, now: () => 1_000 },
+  )
+  const check = async (ready, expectedEvidence) => {
+    const { body } = await run('GET', root)
+    assert.equal(body.data.available, true)
+    assert.equal(body.data.environments[0].proxy_ready, ready)
+    assert.deepEqual(body.data.environments[0].last_inference, expectedEvidence)
+    assert.doesNotMatch(JSON.stringify(body), /fixture:private|fixture:rotated|last_inference_proxy_sha256/)
+    assert.equal(listed, 1, 'reads within one cache window must never fetch the host again')
+  }
+  await check(true, evidence)
+  proxy.enabled = false
+  await check(false, null)
+  proxy.enabled = true
+  await check(true, evidence)
+  current = proxyUrl.replace('private', 'rotated')
+  await check(true, null)
+})
+
 test('Gemini host inference evidence follows admitted runs and their bindings', { timeout: 15_000 }, () => {
   execFileSync('python3', ['-B', fileURLToPath(new URL('./gemini-host-evidence.py', import.meta.url))], {
     stdio: 'pipe',
@@ -453,6 +518,8 @@ test('only explicit platform SOCKS5 environments are created and credentials sta
   assert.deepEqual(result.body.data, {
     ...record,
     main_pool: 'google',
+    status: 'unverified',
+    google_account_status: 'unavailable',
     auth_method: 'oauth',
     schedulable: true,
     availability_state: 'unavailable',
@@ -498,12 +565,28 @@ test('only explicit platform SOCKS5 environments are created and credentials sta
 test('Gemini routes mirror pool policy: fail stays schedulable, dead is unavailable except probe', async () => {
   {
     const operations = []
+    const authorized = { ...record, auth_state: 'authorized', models_discovered: true, models: [model] }
     const run = setup(
       (operation, payload) => {
         operations.push([operation, payload])
-        return operation === 'get' ? record : { ok: false, latency_ms: 14, code: 'private', detail: proxyUrl }
+        return operation === 'get' ? authorized : { ok: false, latency_ms: 14, code: 'private', detail: proxyUrl }
       },
       { ...bound, status: 'fail' },
+      () => proxyUrl,
+      {
+        testChatLoopback: {
+          baseUrl: 'http://127.0.0.1:8787',
+          apiKey: 'test-master-key',
+          fetchImpl: async () =>
+            new Response(
+              `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: 'pong' }] }, finishReason: 'STOP' }] })}\n\n`,
+              {
+                status: 200,
+                headers: { 'content-type': 'text/event-stream' },
+              },
+            ),
+        },
+      },
     )
     const probe = await run('POST', `${environmentPath}/proxy/probe`, { proxy_id: 'untrusted', proxy_url: 'untrusted' })
     assert.deepEqual(probe, {
@@ -511,13 +594,13 @@ test('Gemini routes mirror pool policy: fail stays schedulable, dead is unavaila
       body: { ok: true, data: { ok: false, latency_ms: 14, code: 'gemini_proxy_probe_failed' } },
     })
     const allowed = await run('POST', `${environmentPath}/test-chat`, { model, prompt: 'ping' })
-    assert.notEqual(allowed.status, 409)
+    assert.equal(allowed.status, 200)
     const rebindFail = await run('PUT', `${environmentPath}/proxy`, { proxy_id: bound.id })
     assert.equal(rebindFail.status, 409)
     assert.equal(rebindFail.body.error.code, 'gemini_proxy_unavailable')
     assert.deepEqual(
       operations.map(([operation]) => operation),
-      ['get', 'proxy-probe', 'get', 'test-chat', 'get'],
+      ['get', 'proxy-probe', 'get', 'get'],
     )
   }
   {
@@ -626,56 +709,89 @@ test('Gemini rebind and model discovery use trusted proxy arguments and return o
   }
 })
 
-test('Gemini test-chat validates bytes and IDs before dispatch and polls or cancels without a proxy', async () => {
+test('Gemini test-chat validates bytes and IDs before dispatch, fails closed without loopback, and never calls host test-chat directly', async () => {
   const route = `${environmentPath}/test-chat`
-  const poll = `${route}/${runId}`
   const prompt = '😺'.repeat(1024)
   const operations = []
-  const start = setup((operation, payload) => {
+  const authorized = { ...record, auth_state: 'authorized', models_discovered: true, models: [model] }
+  const startWithoutLoopback = setup((operation, payload) => {
     operations.push([operation, payload])
-    return operation === 'get' ? record : { run_id: runId, proxy_url: proxyUrl }
+    return operation === 'get' ? authorized : assert.fail(`unexpected direct host op: ${operation}`)
   })
-  assert.equal((await start('POST', route, { model: [model], prompt })).body.error.code, 'gemini_invalid_model')
+  assert.equal(
+    (await startWithoutLoopback('POST', route, { model: [model], prompt })).body.error.code,
+    'gemini_invalid_model',
+  )
   for (const invalid of [123, '  ', `${prompt}x`, '\ud800']) {
-    assert.equal((await start('POST', route, { model, prompt: invalid })).body.error.code, 'gemini_invalid_prompt')
+    assert.equal(
+      (await startWithoutLoopback('POST', route, { model, prompt: invalid })).body.error.code,
+      'gemini_invalid_prompt',
+    )
   }
-  assert.equal((await start('GET', `${route}/${runId.toUpperCase()}`)).body.error.code, 'gemini_invalid_run_id')
-  const invalidProxy = await start('PUT', `${environmentPath}/proxy`, { proxy_id: [bound.id] })
+  assert.equal(
+    (await startWithoutLoopback('GET', `${route}/${runId.toUpperCase()}`)).body.error.code,
+    'gemini_invalid_run_id',
+  )
+  const invalidProxy = await startWithoutLoopback('PUT', `${environmentPath}/proxy`, { proxy_id: [bound.id] })
   assert.equal(invalidProxy.body.error.code, 'gemini_invalid_proxy_id')
   assert.deepEqual(operations, [])
 
-  const started = await start('POST', route, { model, prompt, proxy_id: 'untrusted', proxy_url: 'untrusted' })
-  assert.deepEqual(started.body.data, { run_id: runId })
-  assert.deepEqual(operations, [
-    ['get', { id: record.id }],
-    ['test-chat', { id: record.id, proxy_id: bound.id, proxy_url: proxyUrl, model, prompt }],
-  ])
+  // Fail closed when loopback is unavailable — never fall back to direct callHost('test-chat')
+  const noLoopbackRes = await startWithoutLoopback('POST', route, { model, prompt })
+  assert.equal(noLoopbackRes.status, 503)
+  assert.equal(noLoopbackRes.body.error.code, 'gemini_loopback_unavailable')
+  assert.deepEqual(operations, [['get', { id: record.id }]])
 
-  const status = createGeminiPanelHandler({
-    json: (_res, httpStatus, body) => ({ status: httpStatus, body }),
-    readBody: () => assert.fail('poll and cancel must not read a request body'),
-    proxyPool: () => assert.fail('poll and cancel must not look up a proxy'),
-    callHost(operation, payload) {
-      assert.deepEqual(payload, { id: record.id, run_id: runId })
-      if (operation === 'test-chat-cancel') return { cancelled: true, proxy_url: proxyUrl }
-      assert.equal(operation, 'test-chat-status')
-      return {
-        state: 'failed',
-        text: `${proxyUrl} ${'x'.repeat(16384)}`,
-        usage: { input_tokens: 4, output_tokens: -1, total_tokens: 8, raw: proxyUrl },
-        error: { code: 'gemini_proxy_error', message: proxyUrl },
-      }
+  // Unknown run_id must return 404 without falling back to callHost('test-chat-status' / 'test-chat-cancel')
+  const unknownStatus = await startWithoutLoopback('GET', `${route}/${runId}`)
+  assert.equal(unknownStatus.status, 404)
+  assert.equal(unknownStatus.body.error.code, 'gemini_run_not_found')
+  const unknownCancel = await startWithoutLoopback('DELETE', `${route}/${runId}`)
+  assert.equal(unknownCancel.status, 404)
+  assert.equal(unknownCancel.body.error.code, 'gemini_run_not_found')
+
+  // With loopback configured, test-chat goes through /v1beta/models/... and sanitizes errors/text
+  const loopbackCalls = []
+  const start = setup(
+    (operation) => {
+      if (operation === 'get') return authorized
+      assert.fail(`unexpected direct host op: ${operation}`)
     },
-  })
-  const response = { setHeader() {} }
-  const result = await status({ method: 'GET' }, response, poll)
+    bound,
+    () => proxyUrl,
+    {
+      testChatLoopback: {
+        baseUrl: 'http://127.0.0.1:8787',
+        apiKey: 'test-master-key',
+        fetchImpl: async (url, init) => {
+          loopbackCalls.push({ url, headers: init.headers })
+          return new Response(
+            JSON.stringify({
+              error: { code: 'gemini_proxy_error', message: proxyUrl },
+            }),
+            { status: 502, headers: { 'content-type': 'application/json' } },
+          )
+        },
+      },
+    },
+  )
+  const started = await start('POST', route, { model, prompt, proxy_id: 'untrusted', proxy_url: 'untrusted' })
+  assert.equal(started.status, 200)
+  const startedRunId = started.body.data.run_id
+  assert.match(startedRunId, /^[a-f0-9]{32}$/)
+  assert.equal(loopbackCalls.length, 1)
+  assert.match(loopbackCalls[0].url, /\/v1beta\/models\/.*:streamGenerateContent\?alt=sse$/)
+  let result = null
+  for (let i = 0; i < 40; i++) {
+    result = await start('GET', `${route}/${startedRunId}`)
+    if (result.body?.data?.state !== 'running') break
+    await new Promise((r) => setTimeout(r, 10))
+  }
   assert.equal(result.status, 200)
   assert.equal(result.body.data.state, 'failed')
-  assert.equal(result.body.data.text.length, 16384)
-  assert.deepEqual(result.body.data.usage, { input_tokens: 4, total_tokens: 8 })
   assert.equal(result.body.data.error.code, 'gemini_proxy_error')
   assert.doesNotMatch(JSON.stringify(result), /private|192\.0\.2\.11/)
-  assert.deepEqual((await status({ method: 'DELETE' }, response, poll)).body.data, { cancelled: true })
+  assert.deepEqual((await start('DELETE', `${route}/${startedRunId}`)).body.data, { cancelled: true })
 })
 
 test('Gemini diagnostics use fixed HTTP statuses and messages for known host errors', async () => {
@@ -690,7 +806,7 @@ test('Gemini diagnostics use fixed HTTP statuses and messages for known host err
     const run = setup(() => {
       throw Object.assign(new Error(proxyUrl), { code, status: 400 })
     })
-    const { body, status } = await run('GET', `${environmentPath}/test-chat/${runId}`)
+    const { body, status } = await run('GET', `${environmentPath}`)
     assert.equal(status, expected)
     assert.equal(body.error.code, code)
     assert.doesNotMatch(JSON.stringify(body), /private/)
@@ -1085,16 +1201,23 @@ test('the public scheduler completes one turn through the host socket', async ()
     request.on('data', (chunk) => chunks.push(chunk))
     request.on('end', () => {
       const body = JSON.parse(Buffer.concat(chunks).toString() || '{}')
+      if (request.url === '/infer') {
+        assert.equal(body.body?.contents?.[0]?.parts?.[0]?.text, 'hello')
+        response.writeHead(200, { 'Content-Type': 'text/event-stream' })
+        response.end(
+          `data: ${JSON.stringify({
+            candidates: [{ content: { role: 'model', parts: [{ text: 'ready' }] }, finishReason: 'STOP' }],
+            usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
+          })}\n\n`,
+        )
+        return
+      }
       const payload =
         request.url === '/list'
           ? { payload_state: 'installed', environments: [account] }
           : request.url === '/get'
             ? account
-            : request.url === '/test-chat' && body.prompt === 'hello'
-              ? { run_id: runId }
-              : request.url === '/test-chat-status'
-                ? { state: 'completed', text: 'ready', usage: { input_tokens: 1, output_tokens: 1 } }
-                : null
+            : null
       response.writeHead(payload ? 200 : 404, { 'Content-Type': 'application/json' })
       response.end(JSON.stringify(payload || { code: 'gemini_host_protocol_error' }))
     })
@@ -1149,7 +1272,10 @@ test('Gemini gateway uses shared account reservations and each selected environm
     index,
   }))
   const started = []
-  let finish = false
+  let releaseStreams
+  const gate = new Promise((resolve) => {
+    releaseStreams = resolve
+  })
   let resolveFirst
   let resolveBoth
   const firstStarted = new Promise((resolve) => {
@@ -1167,21 +1293,29 @@ test('Gemini gateway uses shared account reservations and each selected environm
     callHost: async (operation, input) => {
       if (operation === 'list') return { payload_state: 'installed', environments }
       if (operation === 'get') return environments.find((environment) => environment.id === input.id)
-      if (operation === 'test-chat') {
-        started.push(input)
-        if (started.length === 1) resolveFirst()
-        if (started.length === 2) resolveBoth()
-        return { run_id: started.length === 1 ? 'a'.repeat(32) : 'b'.repeat(32) }
-      }
-      if (operation === 'test-chat-status')
-        return finish
-          ? {
-              state: 'completed',
-              text: input.run_id[0] === 'a' ? 'reply one' : 'reply two',
-              usage: { input_tokens: 3, output_tokens: 2, total_tokens: 5 },
-            }
-          : { state: 'running' }
       throw new Error(`unexpected Gemini host operation: ${operation}`)
+    },
+    callHostStream: async (operation, input) => {
+      assert.equal(operation, 'infer')
+      started.push(input)
+      const idx = started.length
+      if (idx === 1) resolveFirst()
+      if (idx === 2) resolveBoth()
+      const stream = new Readable({ read() {} })
+      gate.then(() => {
+        const chunk = JSON.stringify({
+          candidates: [
+            {
+              content: { role: 'model', parts: [{ text: idx === 1 ? 'reply one' : 'reply two' }] },
+              finishReason: 'STOP',
+            },
+          ],
+          usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 2, totalTokenCount: 5 },
+        })
+        stream.push(`data: ${chunk}\n\n`)
+        stream.push(null)
+      })
+      return Object.assign(stream, { statusCode: 200, headers: { 'content-type': 'text/event-stream' } })
     },
   })
   const first = scheduler.complete({ model, text: 'hello' })
@@ -1194,7 +1328,7 @@ test('Gemini gateway uses shared account reservations and each selected environm
     ['px-2', 'socks5h://192.0.2.12:1080'],
   ])
   assert.equal(runtime.inflightCount(), 2)
-  finish = true
+  releaseStreams()
   const results = await Promise.all([first, second])
   assert.deepEqual(new Set(results.map((result) => result.text)), new Set(['reply one', 'reply two']))
   assert.equal(runtime.inflightCount(), 0)
@@ -1221,11 +1355,12 @@ test('a selected Gemini location rejection stays HTTP 403 and is reported to the
       if (operation === 'list') return { payload_state: 'installed', environments: [account] }
       assert.equal(input.id, account.id)
       if (operation === 'get') return account
-      if (operation === 'test-chat') return { run_id: runId }
-      if (operation === 'test-chat-status') {
-        return { state: 'failed', text: '', error: { code: 'gemini_location_unsupported' } }
-      }
       assert.fail(`unexpected Gemini host operation: ${operation}`)
+    },
+    callHostStream: async (operation, input) => {
+      assert.equal(operation, 'infer')
+      assert.equal(input.id, account.id)
+      return errorInferResponse(403, { code: 'gemini_location_unsupported' })
     },
   })
   const handle = createGeminiPublicHandler({
@@ -1290,16 +1425,17 @@ test('client disconnect cancels the Gemini run without recording a circuit failu
     callHost: async (operation) => {
       if (operation === 'list') return { payload_state: 'installed', environments: [account] }
       if (operation === 'get') return account
-      if (operation === 'test-chat') return { run_id: runId }
-      if (operation === 'test-chat-status') {
-        resolveStatusPoll()
-        return { state: 'running' }
-      }
-      if (operation === 'test-chat-cancel') {
+      if (operation === 'infer-cancel') {
         events.hostCancelled += 1
         return { cancelled: true }
       }
       throw new Error(`unexpected Gemini host operation: ${operation}`)
+    },
+    callHostStream: async (operation) => {
+      assert.equal(operation, 'infer')
+      const stream = new Readable({ read() {} })
+      resolveStatusPoll()
+      return Object.assign(stream, { statusCode: 200, headers: { 'content-type': 'text/event-stream' } })
     },
   })
   const handle = createGeminiPublicHandler({
@@ -1333,6 +1469,131 @@ test('client disconnect cancels the Gemini run without recording a circuit failu
   assert.equal(events.reservationReleased, 1)
 })
 
+for (const passthrough of [false, true]) {
+  test(`Gemini ${passthrough ? 'passthrough' : 'decoded'} stream closes immediately when cancelled before consumption`, {
+    timeout: 2000,
+  }, async (t) => {
+    const account = {
+      id: `gemini-pre-abort-${passthrough ? 'passthrough' : 'decoded'}`,
+      auth_state: 'authorized',
+      auth_method: 'oauth',
+      proxy_id: 'px-pre-abort',
+      models_discovered: true,
+      models: [model],
+    }
+    const controller = new AbortController()
+    const releases = []
+    const cancellations = []
+    const apiKeyRecord = { id: 'key-pre-abort', group_type: 'gemini' }
+    const apiKeyEvents = { acquired: 0, released: 0, usage: 0 }
+    let commits = 0
+    let reads = 0
+    let streamCalls = 0
+    let streamReturned
+    const returned = new Promise((resolve) => {
+      streamReturned = resolve
+    })
+    const response = Object.assign(
+      new Readable({
+        read() {
+          reads += 1
+        },
+      }),
+      {
+        statusCode: 200,
+        headers: { 'content-type': 'text/event-stream', 'x-kin-provider-result': '{}' },
+      },
+    )
+    const runtime = createMockSchedulerRuntime({
+      onCommit: () => {
+        commits += 1
+      },
+      onRelease: ({ payload }) => releases.push(payload),
+    })
+    const scheduler = createGeminiScheduler({
+      schedulerRuntime: runtime,
+      resolveProxy: () => proxyUrl,
+      apiKeyStore: {
+        acquire(record) {
+          assert.equal(record, apiKeyRecord)
+          apiKeyEvents.acquired += 1
+          return { ok: true }
+        },
+        release(record) {
+          assert.equal(record, apiKeyRecord)
+          apiKeyEvents.released += 1
+        },
+        recordUsage() {
+          apiKeyEvents.usage += 1
+        },
+      },
+      callHost: async (operation, input) => {
+        if (operation === 'list') return { payload_state: 'installed', environments: [account] }
+        if (operation === 'get') return account
+        if (operation === 'infer-cancel') {
+          cancellations.push(input)
+          return { cancelled: true }
+        }
+        throw new Error(`unexpected Gemini host operation: ${operation}`)
+      },
+      callHostStream: async (operation, _input, { signal }) => {
+        assert.equal(operation, 'infer')
+        assert.equal(signal, controller.signal)
+        assert.equal(runtime.inflightCount(), 1)
+        streamCalls += 1
+        // Cancel after dispatch succeeds but before either stream consumer can register its listener.
+        controller.abort()
+        streamReturned()
+        return response
+      },
+    })
+    const contents = [{ role: 'user', parts: [{ text: 'cancel before reading' }] }]
+    const outcome = scheduler
+      .stream({
+        model,
+        signal: controller.signal,
+        apiKeyRecord,
+        ...(passthrough
+          ? { inboundProtocol: 'gemini', rawInboundBody: { model, contents } }
+          : { geminiBody: { contents } }),
+      })
+      .then(
+        (value) => ({ value }),
+        (error) => ({ error }),
+      )
+    t.after(async () => {
+      controller.abort()
+      response.destroy()
+      await outcome
+    })
+    await Promise.race([
+      returned,
+      outcome.then(({ error }) => {
+        throw error ?? new Error('the scheduler completed without dispatching the stream')
+      }),
+    ])
+    await new Promise((resolve) => setImmediate(resolve))
+
+    assert.equal(response.destroyed, true, 'a pre-cancelled silent stream must not wait for a chunk or idle timeout')
+    assert.equal(reads, 0)
+    const { error } = await outcome
+    assert.equal(error?.name, 'AbortError')
+    assert.equal(
+      Object.hasOwn(response.headers, 'x-kin-provider-result'),
+      !passthrough,
+      'the passthrough consumer must strip provider metadata even when cancelled before its first read',
+    )
+    assert.equal(streamCalls, 1)
+    assert.equal(cancellations.length, 1)
+    assert.equal(cancellations[0].id, account.id)
+    assert.deepEqual(releases, [{ outcome: 'aborted' }])
+    assert.equal(runtime.inflightCount(), 0)
+    assert.deepEqual(runtime.failures, [])
+    assert.equal(commits, 0)
+    assert.deepEqual(apiKeyEvents, { acquired: 1, released: 1, usage: 0 })
+  })
+}
+
 test('Google API route uses shared pool reservation and returns Google response wire shape', async () => {
   const account = {
     id: 'gemini-0123456789abcdef01234567',
@@ -1348,20 +1609,19 @@ test('Google API route uses shared pool reservation and returns Google response 
     poolScheduler: pool,
     schedulerRuntime: runtime,
     resolveProxy: () => proxyUrl,
-    callHost: async (operation, payload) => {
+    callHost: async (operation) => {
       if (operation === 'list') return { payload_state: 'installed', environments: [account] }
       if (operation === 'get') return account
-      if (operation === 'test-chat') {
-        testChat.push(payload)
-        return { run_id: runId }
-      }
-      if (operation === 'test-chat-status')
-        return {
-          state: 'completed',
-          text: 'actual shared route',
-          usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 },
-        }
       throw new Error(`unexpected host request: ${operation}`)
+    },
+    callHostStream: async (operation, payload) => {
+      assert.equal(operation, 'infer')
+      testChat.push(payload)
+      return sseInferResponse('actual shared route', {
+        promptTokenCount: 5,
+        candidatesTokenCount: 3,
+        totalTokenCount: 8,
+      })
     },
   })
   const handle = createGeminiPublicHandler({
@@ -1519,10 +1779,18 @@ test('Gemini-compatible routes convert requests and results across supported pro
 })
 
 test('Gemini keys allow supported protocol adapters and deny other inference surfaces', () => {
-  for (const route of ['/v1/responses/compact', '/v1/completions', '/v1/images/edits', '/admin/models/refresh']) {
+  for (const route of ['/v1/completions', '/v1/images/variations', '/admin/models/refresh']) {
     assert.equal(geminiKeyAllowsPath(route, 'POST'), false)
     assert.equal(geminiKeyAllowsPath(route, 'GET'), false)
   }
+  for (const imgRoute of ['/v1/images/generations', '/v1/images/edits', '/images/generations', '/images/edits']) {
+    assert.equal(geminiKeyAllowsPath(imgRoute, 'POST'), true)
+    assert.equal(geminiKeyAllowsPath(imgRoute, 'GET'), false)
+  }
+  assert.equal(geminiKeyAllowsPath('/v1/responses/compact', 'POST'), true)
+  assert.equal(geminiKeyAllowsPath('/responses/compact', 'POST'), true)
+  assert.equal(geminiKeyAllowsPath('/v1/responses/compact', 'GET'), false)
+  assert.equal(geminiKeyAllowsPath('/responses/compact', 'GET'), false)
   assert.equal(geminiKeyAllowsPath('/v1/responses', 'POST'), true)
   assert.equal(geminiKeyAllowsPath('/responses', 'POST'), true)
   assert.equal(geminiKeyAllowsPath('/v1/chat/completions', 'POST'), true)
@@ -1970,25 +2238,21 @@ test('authorization failing stage survives allowlist and maps to stage-specific 
   assert.equal(resModelsStage.body.error.stage, 'proxy_probe')
   assert.match(resModelsStage.body.error.message, /隔离出口无法连通绑定代理/)
   assert.match(resModelsStage.body.error.message, /vm2agy\*/)
-  const panelTestChatStage = setup((op) => {
+  // #2912: panel test-chat never calls direct host 'test-chat' (fails closed without loopback)
+  const panelTestChatNoLoopback = setup((op) => {
     if (op === 'get') return authorizedRecord
-    if (op === 'test-chat') {
-      throw Object.assign(new Error('gemini_egress_setup_failed'), {
-        code: 'gemini_egress_setup_failed',
-        status: 503,
-        stage: 'proxy_probe',
-      })
-    }
-    throw new Error(`unexpected ${op}`)
+    throw new Error(`unexpected direct host op ${op}`)
   })
-  const resTestChatStage = await panelTestChatStage('POST', `/api/panel/gemini/environments/${record.id}/test-chat`, {
-    model: 'gemini-3-flash',
-    prompt: 'ping',
-  })
-  assert.equal(resTestChatStage.status, 503)
-  assert.equal(resTestChatStage.body.error.code, 'gemini_egress_setup_failed')
-  assert.equal(resTestChatStage.body.error.stage, 'proxy_probe')
-  assert.match(resTestChatStage.body.error.message, /隔离出口无法连通绑定代理/)
+  const resTestChatNoLoopback = await panelTestChatNoLoopback(
+    'POST',
+    `/api/panel/gemini/environments/${record.id}/test-chat`,
+    {
+      model: 'gemini-3-flash',
+      prompt: 'ping',
+    },
+  )
+  assert.equal(resTestChatNoLoopback.status, 503)
+  assert.equal(resTestChatNoLoopback.body.error.code, 'gemini_loopback_unavailable')
 
   // #1847 sandbox_denied / cli_early_exit stages and split sandbox error codes survive allowlist.
   for (const [newStage, pattern] of [
@@ -2082,9 +2346,9 @@ test('callGeminiHost defaults omitted or nullish payload to {} over the host Uni
   ])
 })
 
-test('synchronous host errors and polled test-chat runs report the same resident-pool copy for native worker/tty faults', async () => {
+test('synchronous host errors and polled loopback test-chat runs report the same resident-pool copy for native worker/tty faults', async () => {
   for (const code of ['gemini_native_worker_unavailable', 'gemini_native_tty_unavailable']) {
-    const run = setup((operation) => {
+    const syncRun = setup((operation) => {
       if (operation === 'get') {
         return {
           ...record,
@@ -2094,21 +2358,53 @@ test('synchronous host errors and polled test-chat runs report the same resident
           models: [model],
         }
       }
-      if (operation === 'test-chat') {
+      if (operation === 'models') {
         throw Object.assign(new Error(code), { code, status: 503 })
-      }
-      if (operation === 'test-chat-status') {
-        return { state: 'failed', text: '', error: { code } }
       }
       throw new Error(`unexpected ${operation}`)
     })
-    const startRes = await run('POST', `${environmentPath}/test-chat`, { model, prompt: 'hello' })
-    const pollRes = await run('GET', `${environmentPath}/test-chat/${runId}`)
-    assert.equal(startRes.status, 503)
-    assert.equal(startRes.body.error.code, code)
+    const syncRes = await syncRun('POST', `${environmentPath}/models`)
+    assert.equal(syncRes.status, 503)
+    assert.equal(syncRes.body.error.code, code)
+
+    const loopRun = setup(
+      (operation) => {
+        if (operation === 'get') {
+          return {
+            ...record,
+            auth_method: 'oauth',
+            auth_state: 'authorized',
+            models_discovered: true,
+            models: [model],
+          }
+        }
+        throw new Error(`unexpected direct host op: ${operation}`)
+      },
+      bound,
+      () => proxyUrl,
+      {
+        testChatLoopback: {
+          baseUrl: 'http://127.0.0.1:8787',
+          apiKey: 'test-master-key',
+          fetchImpl: async () =>
+            new Response(JSON.stringify({ error: { code, message: code } }), {
+              status: 503,
+              headers: { 'content-type': 'application/json' },
+            }),
+        },
+      },
+    )
+    const startRes = await loopRun('POST', `${environmentPath}/test-chat`, { model, prompt: 'hello' })
+    assert.equal(startRes.status, 200)
+    let pollRes = null
+    for (let i = 0; i < 40; i++) {
+      pollRes = await loopRun('GET', `${environmentPath}/test-chat/${startRes.body.data.run_id}`)
+      if (pollRes.body?.data?.state !== 'running') break
+      await new Promise((r) => setTimeout(r, 10))
+    }
     assert.equal(pollRes.status, 200)
     assert.equal(pollRes.body.data.error.code, code)
-    assert.equal(startRes.body.error.message, pollRes.body.data.error.message)
+    assert.equal(syncRes.body.error.message, pollRes.body.data.error.message)
   }
 })
 
@@ -2340,15 +2636,16 @@ test('Gemini multi-tenant proxy egress isolation, owner-aware warm/terminal, cat
   const sched = createGeminiScheduler({
     callHost: async (op, payload) => {
       schedCalls.push([op, payload])
-      if (op === 'test-chat') return { run_id: 'a'.repeat(32) }
-      if (op === 'test-chat-status') {
-        return {
-          state: 'completed',
-          text: 'from-env-2',
-          usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
-        }
-      }
-      return { ok: true }
+      throw new Error(`unexpected direct host op: ${op}`)
+    },
+    callHostStream: async (op, payload) => {
+      schedCalls.push([op, payload])
+      assert.equal(op, 'infer')
+      return sseInferResponse('from-env-2', {
+        promptTokenCount: 1,
+        candidatesTokenCount: 1,
+        totalTokenCount: 2,
+      })
     },
     resolveProxy: (proxyId, envOwner) => geminiProxyFor(pool, proxyId, { ownerUserId: envOwner }),
     resolveProxyEgressOptions: (proxyId, envOwner) =>
@@ -2390,9 +2687,54 @@ test('Gemini multi-tenant proxy egress isolation, owner-aware warm/terminal, cat
     catalogSnapshot: externalCatalog,
   })
   assert.equal(done.text, 'from-env-2')
-  const inferPayload = schedCalls.find(([op]) => op === 'test-chat')?.[1]
+  const inferPayload = schedCalls.find(([op]) => op === 'infer')?.[1]
   assert.equal(inferPayload?.id, 'env-2')
   assert.deepEqual(inferPayload?.egress_options, { domain_forward: true, dns_empty_types: [64, 65] })
+
+  // Scheduler fails closed when callHostStream is absent or /infer returns 404 (never falls back to callHost('test-chat'))
+  const noStreamHostCalls = []
+  const noStreamSched = createGeminiScheduler({
+    callHost: async (op) => {
+      noStreamHostCalls.push(op)
+      throw new Error(`unexpected direct host op: ${op}`)
+    },
+    callHostStream: null,
+    resolveProxy: () => proxyUrl,
+    schedulerRuntime: createMockSchedulerRuntime(),
+  })
+  await assert.rejects(
+    () =>
+      noStreamSched.complete({
+        model: 'gemini-3.8-flash',
+        text: 'hi',
+        allowedEnvIds: ['env-2'],
+        catalogSnapshot: externalCatalog,
+      }),
+    { code: 'gemini_host_unavailable' },
+  )
+  assert.deepEqual(noStreamHostCalls, [])
+
+  const infer404HostCalls = []
+  const infer404Sched = createGeminiScheduler({
+    callHost: async (op) => {
+      infer404HostCalls.push(op)
+      throw new Error(`unexpected direct host op: ${op}`)
+    },
+    callHostStream: async () => errorInferResponse(404, { code: 'not_found' }),
+    resolveProxy: () => proxyUrl,
+    schedulerRuntime: createMockSchedulerRuntime(),
+  })
+  await assert.rejects(
+    () =>
+      infer404Sched.complete({
+        model: 'gemini-3.8-flash',
+        text: 'hi',
+        allowedEnvIds: ['env-2'],
+        catalogSnapshot: externalCatalog,
+      }),
+    (err) => err && err.status >= 400,
+  )
+  assert.deepEqual(infer404HostCalls, [])
 
   // Should #4: syncGeminiCatalog forwards egress_options on callGeminiHost('models', ...).
   const syncCalls = []
@@ -2508,11 +2850,11 @@ test('stale inventory is never served for deterministic host errors or across ow
 })
 
 test('Gemini panel test-chat runs through full public single-call entry, obeys Antigravity V2, logs to requestLog, and allows unschedulable strict-pinned slots', async (t) => {
+  const pg = await openTestDatabase({ global: true, prefix: 'gemini_tc_e2e' })
+  t.after(() => pg.close())
   const dir = await mkdtemp(path.join(os.tmpdir(), 'kin-gemini-testchat-e2e-'))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  const fixture = await openTestDatabase({ global: true })
-  t.after(() => fixture.close())
-  const requestLog = new RequestLogStore({ dataDir: dir, db: fixture.db, mode: 'debug' })
+  const requestLog = new RequestLogStore({ db: pg.db, dataDir: dir, mode: 'debug' })
   const slotPrefs = createGeminiSlotPrefs({ filePath: path.join(dir, 'slot-prefs.json') })
   slotPrefs.patch('gemini-off', { schedulable: false })
 
@@ -3324,4 +3666,184 @@ test('#2912: a stage-only host failure keeps its stage through host-client and t
   assert.equal(res.body.error.code, 'gemini_egress_setup_failed')
   assert.equal(res.body.error.stage, 'proxy_probe')
   assert.match(res.body.error.message, /隔离出口无法连通绑定代理/)
+})
+
+test('Gemini-only /responses/compact enforces model gating, round-trips cmp_v1 summaries, and parses CC/Codex/OMP compact inputs', async () => {
+  const {
+    SELF_COMPACTION_PREFIX,
+    decodeCompactionSummary,
+    encodeCompactionSummary,
+    hasCompactHeader,
+    isCompactInboundBody,
+    isGeminiCompactModel,
+    parseInboundToGemini,
+    renderGeminiResponsesCompaction,
+  } = await import('../../src/lib/protocol/gemini-convert.mjs')
+  const { isGeminiResponsesCompactPath } = await import('../../src/lib/gemini/routes.mjs')
+
+  assert.equal(isGeminiResponsesCompactPath('/v1/responses/compact'), true)
+  assert.equal(isGeminiResponsesCompactPath('/responses/compact'), true)
+  assert.equal(isGeminiResponsesCompactPath('/v1/responses'), false)
+
+  for (const okModel of [
+    'gemini-2.5-pro',
+    'google/gemini-3.1-pro[1m]',
+    'ag-gemini-3',
+    'antigravity-pro',
+    'nano-banana-2',
+  ]) {
+    assert.equal(isGeminiCompactModel(okModel), true, okModel)
+  }
+  for (const badModel of ['claude-sonnet-4-6', 'gpt-5.4', 'codex-mini', 'o3', '']) {
+    assert.equal(isGeminiCompactModel(badModel), false, badModel)
+  }
+
+  const encoded = encodeCompactionSummary('Node handoff summary')
+  assert.ok(encoded.startsWith(SELF_COMPACTION_PREFIX))
+  assert.equal(decodeCompactionSummary(encoded), 'Node handoff summary')
+  assert.equal(decodeCompactionSummary('opaque_blob'), '')
+
+  // Round-trip top-level `compaction` (`cmp_v1:`) + message-nested `compactionSummary` (OMP) across protocols.
+  const respIr = parseInboundToGemini('openai-responses', {
+    model: 'gemini-2.5-pro',
+    input: [
+      { type: 'compaction', encrypted_content: encoded },
+      { role: 'assistant', content: [{ type: 'compactionSummary', shortSummary: 'OMP short note' }] },
+      { role: 'user', content: 'continue' },
+    ],
+  })
+  assert.equal(respIr.messages[0].parts[0].text, 'Node handoff summary')
+  assert.equal(respIr.messages[1].parts[0].text, 'OMP short note')
+
+  const chatIr = parseInboundToGemini('openai-chat', {
+    model: 'gemini-2.5-pro',
+    messages: [
+      {
+        role: 'assistant',
+        content: [{ type: 'compaction_summary', summary: [{ type: 'summary_text', text: 'Chat summary' }] }],
+      },
+      { role: 'user', content: 'next' },
+    ],
+  })
+  assert.equal(chatIr.messages[0].parts[0].text, 'Chat summary')
+
+  const anthIr = parseInboundToGemini('anthropic', {
+    model: 'gemini-2.5-pro',
+    max_tokens: 64,
+    messages: [
+      { role: 'assistant', content: [{ type: 'compactionSummary', encrypted_content: encoded }] },
+      { role: 'user', content: 'next' },
+    ],
+  })
+  assert.equal(anthIr.messages[0].parts[0].text, 'Node handoff summary')
+
+  // Header & prompt detection (CC / Codex / OMP).
+  assert.equal(hasCompactHeader({ 'X-Stainless-Helper': 'beta.messages.compaction' }), true)
+  assert.equal(hasCompactHeader({ 'x-claude-code-request-class': 'compaction' }), true)
+  assert.equal(hasCompactHeader({ 'user-agent': 'codex_cli_rs/1.0' }), false)
+  assert.equal(
+    isCompactInboundBody({
+      system: 'You are a context summarization assistant.',
+      messages: [{ role: 'user', content: '<conversation>x</conversation>\nSummarize this.' }],
+    }),
+    true,
+  )
+  assert.equal(
+    isCompactInboundBody({
+      messages: [
+        {
+          role: 'user',
+          content: '## Goal\na\n## Constraints & Preferences\nb\n## Next Steps\nc\n## Critical Context\nd',
+        },
+      ],
+    }),
+    true,
+  )
+  assert.equal(isCompactInboundBody({ input: [{ role: 'user', content: 'Normal coding request' }] }), false)
+
+  // Non-streaming rendering converts passthrough `object: 'response'` to `object: 'response.compaction'`.
+  const renderedFromPass = renderGeminiResponsesCompaction(
+    { text: '' },
+    {
+      passthroughJson: {
+        id: 'resp_node_1',
+        object: 'response',
+        created_at: 1_700_000_000,
+        output: [{ type: 'message', content: [{ type: 'output_text', text: '  Compacted OK  ' }] }],
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+      },
+    },
+  )
+  assert.equal(renderedFromPass.ok, true)
+  assert.equal(renderedFromPass.body.object, 'response.compaction')
+  assert.equal(decodeCompactionSummary(renderedFromPass.body.output[0].encrypted_content), 'Compacted OK')
+  assert.equal(renderGeminiResponsesCompaction({ text: '   ' }).status, 502)
+
+  // Public handler: rejects non-Gemini model with 404, isolates & forwards Gemini `/v1/responses/compact`.
+  const streamCalls = []
+  const handle = createGeminiPublicHandler({
+    json: (_res, status, body) => ({ status, body }),
+    readBody: async (req) => req.body,
+    scheduler: {
+      async catalog() {
+        return { models: [{ id: 'gemini-2.5-pro', object: 'model', owned_by: 'google' }] }
+      },
+      async stream(opts) {
+        streamCalls.push(opts)
+        return {
+          text: 'Gateway compact summary',
+          sawFinish: true,
+          responseId: 'resp_gw_cmp_1',
+          usage: { input_tokens: 18, output_tokens: 6, total_tokens: 24 },
+          account_id: 'gemini-a',
+          model: opts.model,
+        }
+      },
+    },
+  })
+  const makeRes = () => ({ setHeader() {}, once() {} })
+  const bad = await handle(
+    {
+      method: 'POST',
+      url: '/v1/responses/compact',
+      headers: {},
+      body: { model: 'claude-sonnet-4-6', input: [{ role: 'user', content: 'hi' }] },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { group_type: 'gemini' },
+      once() {},
+    },
+    makeRes(),
+  )
+  assert.equal(bad.status, 404)
+  assert.equal(bad.body.error.code, 'unsupported_endpoint')
+  assert.equal(streamCalls.length, 0)
+
+  const ok = await handle(
+    {
+      method: 'POST',
+      url: '/v1/responses/compact',
+      headers: { 'x-session-id': 'sess_live_1' },
+      body: {
+        model: 'gemini-2.5-pro',
+        tools: [{ type: 'function', name: 'bash', parameters: { type: 'object' } }],
+        previous_response_id: 'resp_prev_1',
+        input: [{ role: 'user', content: 'Raw turn to compact' }],
+      },
+      apiKeyKind: 'managed',
+      apiKeyRecord: { group_type: 'gemini' },
+      once() {},
+    },
+    makeRes(),
+  )
+  assert.equal(ok.status, 200)
+  assert.equal(ok.body.object, 'response.compaction')
+  assert.equal(decodeCompactionSummary(ok.body.output[0].encrypted_content), 'Gateway compact summary')
+  assert.equal(streamCalls.length, 1)
+  assert.equal(streamCalls[0].isCompact, true)
+  assert.equal(streamCalls[0].isResponsesCompact, true)
+  assert.equal(streamCalls[0].sessionEphemeral, true)
+  assert.equal(streamCalls[0].previousResponseId, null)
+  assert.equal(streamCalls[0].rawInboundBody.tools, undefined)
+  assert.equal(streamCalls[0].parsedIr.tools.length, 0)
+  assert.match(streamCalls[0].parsedIr.messages.at(-1).parts[0].text, /context checkpoint compaction/)
 })

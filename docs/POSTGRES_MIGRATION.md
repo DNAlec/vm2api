@@ -98,10 +98,10 @@ sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh \
 切换过程保证：
 1. **停服前完成全部前置校验**：依赖检查/自动补装（`postgresql-client`、`docker`/Compose、systemd 下 Node >= 22.5 + `pg`/`ioredis` + `scripts/migrate-sqlite-to-pg.mjs` 自动同步、Docker 镜像内 `migrate-sqlite-to-pg.mjs` + `pg`）、零停机 SQLite `--preflight`（表/列完整性、大小写重复用户名、外键孤儿行、目标库 `CREATE` 权限）、端口冲突检测与顺延、目标 PG `SELECT 1` 探针——任何条件不满足都在零停机下安全退出。
 2. **绝不触碰运行中的 `kin-*` 槽容器、`vms/` 目录或设备授权**；仅短暂停机 `vm2api` 控制面（兼容普通 Compose、蓝绿与 systemd/overlay 部署，自动识别 `vm2api.service` 及 `strangler.conf` 等 drop-in 的真实 `PORT`/`KIN_API_KEY`/`KIN_DB_PATH`）。
-3. 停服后先对 `kin.db` 做 `WAL checkpoint(TRUNCATE)`；若检测到旧版 SQLite（低于最低基线 `084` / 80 迁移），自动先备份原始库至 `pre-catchup/` 并使用最终 SQLite 兼容版镜像离线追平至 `084` 后再将原 `kin.db`（含 WAL/SHM）、`.env`、`VERSION`、`docker-compose.yml` 与当前镜像标签快照备份至 `data/backups/pre-pg-migration-<时间戳>/`（ARM64 源码安装位于 `.local/arm64/data/backups/`），原 SQLite 永不删除。
+3. Docker 模式从原控制面容器的挂载确定宿主 SQLite 文件，宿主和容器迁移器读取同一份库。`--sqlite` 必须与原控制面及回滚配置指向同一个文件；无法核实的卷或软链接会在停服前被拒绝。停服后先做 `WAL checkpoint(TRUNCATE)`；若旧库低于基线 `084`（80 次迁移），先备份至 `pre-catchup/`，离线追平后再备份 `kin.db`（含 WAL/SHM）、`.env`、`VERSION`、`docker-compose.yml` 及原镜像。备份放在控制面数据目录的 `backups/pre-pg-migration-<时间戳>/`（ARM64 默认 `.local/arm64/data/backups/`），原 SQLite 永不删除。
 4. 流式分批迁移全部 48 张静态活跃业务表 + `thinking_signature_owners`（共 **49 张表**；历史废弃表 `*_legacy` 自动跳过；若发现未映射新表或缺失列立即中止防止静默丢数据），清理 PostgreSQL 禁止的 UTF-8 NUL 字节，协调 `groups`/`jev_usage_meta` 预置种子行，保留原 SQLite 建库时间至 `settings.usage_logs_db_created_at` 以保持 `logCoverageStart()` 连续，重置全部 `BIGSERIAL` 序列并运行 `ANALYZE`。
 5. 自动执行 `--verify`（全表行数 + `BIGSERIAL` 序列水位 + `usage_logs` Token/费用总额 + `users.balance` + `api_keys` + `crag_shop_orders` + `vms` 精确核对）与 `--rollup`（预热仪表盘聚合表并清理过期 Outbox）。
-6. systemd 模式将数据库/Redis 连接串写入 `0600` 权限的 `.env.postgres` 并通过 `20-postgres.conf` 的 `EnvironmentFile=` 加载（含 `[Unit] After=` 启动序约束）；Docker 模式使用 `--force-recreate` 启动控制面；随后核验真实端口 `/health` 与 `/api/panel/database/metrics` 返回 `engine: "postgres"` 且 `ok: true`；在 Linux amd64 且已部署 `vm2api-gemini.service` 的宿主机上自动初始化独立 `craggemini` schema 并同步 `/etc/vm2api/gemini-postgres.env`（与主库 `public` schema 隔离以免影响逻辑备份恢复）；任意环节失败均自动触发 `ERR` 全量回滚至 SQLite。
+6. systemd 模式将数据库/Redis 连接串写入 `0600` 权限的 `.env.postgres` 并通过 `20-postgres.conf` 的 `EnvironmentFile=` 加载（含 `[Unit] After=` 启动序约束）；Docker 模式使用 `--force-recreate` 启动控制面；随后核验真实端口 `/health` 与 `/api/panel/database/metrics` 返回 `engine: "postgres"` 且 `ok: true`；在 Linux amd64 且已部署 `vm2api-gemini.service` 的宿主机上自动初始化独立 `craggemini` schema 并同步 `/etc/vm2api/gemini-postgres.env`（与主库 `public` schema 隔离以免影响逻辑备份恢复）；停服后失败通过 `EXIT` 触发恢复检查；普通迁移仅在原 SQLite 与 WAL 仍与备份一致时恢复 SQLite，无法核实时保留停止状态并报错。
 
 ### 3.3 仅执行纯数据迁移工具（开发/测试）
 
@@ -123,7 +123,7 @@ node scripts/migrate-sqlite-to-pg.mjs \
 
 ## 4. 一键回滚至 SQLite
 
-若切换后需要回退，执行以下命令即可瞬间还原切换前 `.env` / systemd drop-in 并使用 `--no-deps` 切回原 SQLite（PostgreSQL 数据保留不删）：
+若切换后需要回退，以下命令会核实最近一次迁移备份完整后还原配置并使用 `--no-deps` 切回原 SQLite。PostgreSQL 数据会保留；切换后写入 PostgreSQL 的记录不会自动合并进 SQLite。
 
 ```bash
 sudo bash /opt/vm2api/deploy/install-pg.sh --rollback
@@ -132,6 +132,10 @@ sudo bash /opt/vm2api/deploy/replace-db-to-pg.sh --rollback
 # 或
 sudo bash /opt/vm2api/deploy/install.sh db-rollback
 ```
+
+回滚先核对最新备份、原镜像、目标配置及数据库。最新目录存在 `snapshot-incomplete` 或缺少元数据时会中止，不自动改用更早的备份。普通迁移要求原 SQLite 非空，主文件和 WAL 均与备份一致；新备份还会核对原文件路径与身份。原库丢失、已被替换或写入新数据时，脚本保留当前服务。如果 Git 检出会改变有效的 Compose 覆盖文件、服务环境文件或它们所经过的链接，也会在停服前退出，请先人工核实。新生成的备份目录里的 `rollback.sh` 只接受该目录仍是最近一次可用备份的情况。对旧备份，可用新版 `replace-db-to-pg.sh --dir <安装目录> --rollback --backup-dir <备份目录>` 明确检查要回滚的迁移。
+
+如果离线追平中断，脚本会检查当前 SQLite 数据文件和 WAL 是否与已保存的追平前或追平后副本一致。无法证明安全时将保留现状，请在写入停止后把当前数据库及其 WAL 另存一份，再与迁移备份核对。
 
 ---
 

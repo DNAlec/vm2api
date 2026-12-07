@@ -97,9 +97,8 @@ test('Claude Rust takeover: soft quota never sets schedulable=false; raw util + 
 
 // #2790: missing block_on_* keys default to on (`!== false`) in both AccountQuota and Rust ConfigSnapshot.anthropic_quota.
 test('Claude ConfigSnapshot.anthropic_quota treats missing block_on_5h/7d keys as on, matching the panel', async (t) => {
-  const testDb = await openTestDatabase({ prefix: 'claude_quota' })
-  const db = testDb.db
-  t.after(() => testDb.close())
+  const { db, close } = await openTestDatabase({ prefix: 'sched_claude_quota' })
+  t.after(async () => await close())
   const { account, routing, telemetry, snapshot } = fixture()
   delete routing.quota.block_on_5h
   delete routing.quota.block_on_7d

@@ -70,6 +70,18 @@ assert pol["sticky_ttl_secs"] == 1800
 assert pol["shm_request_mb"] == 8
 assert pol["shm_response_mb"] == 32
 
+# IMG-6: sharded daemon work_dir (/accounts/<env_id>/work/.craggemini-media) is allowlisted alongside /work.
+allow_rules = set(impl.NATIVE_CLI_SETTINGS["permissions"]["allow"])
+for expected_rule in (
+    "read_file(/work/.craggemini-media)",
+    "read_file(/work/.craggemini-media/*)",
+    "read_file(/work/.craggemini-media/**)",
+    "read_file(/accounts/*/work/.craggemini-media)",
+    "read_file(/accounts/*/work/.craggemini-media/*)",
+    "read_file(/accounts/*/work/.craggemini-media/**)",
+):
+    assert expected_rule in allow_rules, f"missing NATIVE_CLI_SETTINGS allow rule: {expected_rule}"
+
 with tempfile.TemporaryDirectory(prefix="gemini-shards-") as temporary:
     directory = Path(temporary)
     # Create 55 OAuth accounts -> expects 2 shards at default accounts_per_daemon=50.
@@ -94,8 +106,8 @@ with tempfile.TemporaryDirectory(prefix="gemini-shards-") as temporary:
         host = FixtureHost(args)
         assert host.runtime_policy["accounts_per_daemon"] == 50
         assert host._use_sharded_daemon() is True
-        # UID ownership stays compatible with existing profiles, independently
-        # of the per-environment network slot.
+        # Each environment uses the upstream UID layout after legacy profile
+        # ownership is migrated on startup.
         for env in host.environments.values():
             uid = host.env_uid(env)
             assert uid == 1000 + env["slot"] % impl.ENV_UID_SLOTS

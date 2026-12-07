@@ -8,7 +8,7 @@ const ACTIONS = new Set(['diagnose', 'install', 'repair', 'recover', 'update_cli
 const MAX_RESPONSE = 256 * 1024
 const failure = (code, status = 503) => Object.assign(new Error(code), { code, status })
 const codeOf = (value) => (typeof value === 'string' && /^gemini_[a-z0-9_]{1,80}$/.test(value) ? value : null)
-const RELEASE_VERSION_RE = /^(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:-rc\.(\d{1,9}))?$/
+const RELEASE_VERSION_RE = /^(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:-(rc|nekocloud)\.(\d{1,9}))?$/
 
 function normalizeReleaseVersion(value) {
   if (typeof value !== 'string') return null
@@ -20,8 +20,16 @@ function compareReleaseVersion(left, right) {
   const a = RELEASE_VERSION_RE.exec(left || '')
   const b = RELEASE_VERSION_RE.exec(right || '')
   if (!a || !b) return null
-  const tupleA = [Number(a[1]), Number(a[2]), Number(a[3]), a[4] ? 0 : 1, a[4] ? Number(a[4]) : 0]
-  const tupleB = [Number(b[1]), Number(b[2]), Number(b[3]), b[4] ? 0 : 1, b[4] ? Number(b[4]) : 0]
+  const tuple = (match) => [
+    Number(match[1]),
+    Number(match[2]),
+    Number(match[3]),
+    match[4] === 'rc' ? 0 : 1,
+    match[4] === 'rc' ? Number(match[5]) : 0,
+    match[4] === 'nekocloud' ? Number(match[5]) : 0,
+  ]
+  const tupleA = tuple(a)
+  const tupleB = tuple(b)
   for (let i = 0; i < tupleA.length; i++) {
     if (tupleA[i] !== tupleB[i]) return tupleA[i] < tupleB[i] ? -1 : 1
   }

@@ -10,6 +10,18 @@ import {
 } from '../../src/lib/pool/upstream-error-policy.mjs'
 import { classifyErrorClass } from '../../src/lib/scheduler/scheduler-runtime.mjs'
 
+test('scheduler classifies only a full runtime queue as kernel_busy', () => {
+  assert.equal(classifyErrorClass({ status: 503, errorCode: 'runtime_queue_full' }), 'kernel_busy')
+  assert.equal(
+    classifyErrorClass({ status: 503, errorCode: 'runtime_queue_full', upstreamType: 'overloaded_error' }),
+    'kernel_busy',
+  )
+  assert.equal(classifyErrorClass({ status: 503, errorCode: 'provider_error' }), 'server5xx')
+  assert.equal(classifyErrorClass({ status: 503, errorCode: 'slot_busy' }), 'server5xx')
+  assert.equal(classifyErrorClass({ status: 504, errorCode: 'runtime_queue_timeout' }), 'timeout')
+  assert.equal(classifyErrorClass({ status: 503, errorCode: 'overloaded' }), 'overloaded529')
+})
+
 test('broken native handoff contracts stop without replaying or cooling an account', () => {
   for (const code of [
     'native_handoff_missing',
@@ -67,7 +79,17 @@ test('a locally rejected CRAG quota hop can move to another slot without cooling
     assert.equal(policy.cooldownUntil, null)
     assert.equal(classifyUpstreamResult({ ...rejected, committed: true }).action, 'stop')
     assert.equal(classifyUpstreamResult({ ...rejected, upstreamExecutions: 1 }).action, 'stop')
+    // Rust gets the same verdict: no node cooldown, not an auth_dead slot.
+    assert.equal(
+      classifyErrorClass({ status: 403, errorCode: code, reason: policy.reason, upstreamType: 'permission_error' }),
+      'kernel_busy',
+    )
   }
+  // A real 403 from the provider is still a credential answer.
+  assert.equal(
+    classifyErrorClass({ status: 403, errorCode: 'permission_error', reason: 'permission_denied' }),
+    'auth_error',
+  )
 })
 
 test('unified account 429 without reset header uses usage window then 30 minutes', () => {
@@ -1725,4 +1747,42 @@ test('CRAG 409 principal_identity_drift fails over as worker error and is not cl
   )
   assert.equal(other409.action, 'stop')
   assert.equal(other409.scope, 'request')
+})
+
+test('classifyErrorClass maps 400 credential refresh failures to auth_error without breaking client4xx (#3123)', () => {
+  for (const [errorCode, reason] of [
+    ['refresh_failed', 'credential_refresh_failed'],
+    ['credential_refresh_failed', 'credential_refresh_failed'],
+    ['oauth_refresh_failed', 'oauth_refresh_failed'],
+    ['invalid_refresh_token', ''],
+    ['credential_required', ''],
+  ]) {
+    assert.equal(
+      classifyErrorClass({
+        status: 400,
+        errorCode,
+        reason,
+        upstreamType: 'worker_error',
+      }),
+      'auth_error',
+      `expected auth_error for errorCode=${errorCode} reason=${reason}`,
+    )
+  }
+
+  for (const [errorCode, reason, upstreamType] of [
+    ['invalid_request_error', '', 'invalid_request_error'],
+    ['bad_request', 'bad_request', ''],
+    ['', '', ''],
+  ]) {
+    assert.equal(
+      classifyErrorClass({
+        status: 400,
+        errorCode,
+        reason,
+        upstreamType,
+      }),
+      'client4xx',
+      `expected client4xx for errorCode=${errorCode} reason=${reason}`,
+    )
+  }
 })

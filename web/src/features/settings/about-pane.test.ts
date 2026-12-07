@@ -47,6 +47,24 @@ function renderStatus(overrides: Partial<ReleaseStatus>) {
 }
 
 describe('release check display', () => {
+  it('never substitutes a repository when the server provides no host upgrade command', () => {
+    const html = renderStatus({ repo: 'DNAlec/vm2api', upgrade_command: '' })
+    expect(html).not.toContain('raw.githubusercontent.com')
+    expect(html).toContain('宿主机升级命令暂不可用')
+    expect(html).toMatch(
+      /<button[^>]*disabled=""[^>]*>(?:(?!<\/button>)[\s\S])*复制命令/
+    )
+  })
+
+  it('describes keeping the installed fork version when SQLite has no published pin', () => {
+    const html = renderStatus({
+      repo: 'DNAlec/vm2api',
+      pg_migration_required: true,
+      sqlite_last_tag: null,
+    })
+    expect(html).toContain('保留当前已安装版本，继续使用 SQLite')
+    expect(html).not.toContain('v1.5.160')
+  })
   it('never labels a failed check as up to date (including older API responses)', () => {
     const html = renderStatus({ source_error: 'github_http_503' })
     expect(html).not.toContain('已是最新')
@@ -71,6 +89,24 @@ describe('release check display', () => {
     expect(
       renderStatus({ update_available: true, latest_tag: 'v1.3.180' })
     ).toContain('有更新')
+  })
+
+  it('shows an unknown current version without offering an automatic upgrade', () => {
+    const html = renderStatus({
+      current: '2.0.99-dev',
+      current_tag: '',
+      latest_tag: 'v2.0.16-nekocloud.1',
+      update_available: null,
+      comparison_error: 'invalid_current_version',
+    })
+    expect(html).toContain('2.0.99-dev')
+    expect(html).toContain('v2.0.16-nekocloud.1')
+    expect(html).toContain('无法识别当前版本')
+    expect(html).not.toContain('已是最新')
+    expect(html).not.toContain('有更新')
+    expect(html).toMatch(
+      /<button[^>]*disabled=""[^>]*>(?:(?!<\/button>)[\s\S])*从面板发起/
+    )
   })
 
   it('describes cluster slot refresh with kin-worker / kin-egress instead of obsolete Go telemetry', () => {

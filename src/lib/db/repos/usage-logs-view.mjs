@@ -31,6 +31,8 @@ import {
 } from './usage-log-preds.mjs'
 import { decodeSlotIdentityRow, listSlotIdentitiesByIdsPgAsync } from './slot-identities-repo.mjs'
 import { rawIdFromSlotId } from '../../vm/slot-code.mjs'
+import { normalizeUsage } from '../../admin/pricing.mjs'
+import { disjointOpenaiUsage } from '../../protocol/openai-usage.mjs'
 
 const LIST_LIMIT_DEFAULT = 50
 const LIST_LIMIT_MAX = 100
@@ -562,13 +564,44 @@ async function loadToolContinuationsAsync(db, rows) {
   return loadToolContinuations(db, rows)
 }
 
+function rawAttemptInputTokens(attempts) {
+  if (!Array.isArray(attempts) || !attempts.length) return null
+  let chosen = null
+  for (let i = attempts.length - 1; i >= 0; i--) {
+    const a = attempts[i]
+    if (!a?.usage_json) continue
+    if (a.downstream_committed) {
+      chosen = a
+      break
+    }
+    if (!chosen) chosen = a
+  }
+  if (!chosen) return null
+  try {
+    const parsed = typeof chosen.usage_json === 'string' ? JSON.parse(chosen.usage_json) : chosen.usage_json
+    if (!parsed || typeof parsed !== 'object') return null
+    const u = normalizeUsage(disjointOpenaiUsage(parsed) || parsed)
+    const input = Math.max(0, Number(u.input_tokens) || 0)
+    const cacheRead = Math.max(0, Number(u.cache_read_tokens ?? u.cache_read_input_tokens) || 0)
+    const cacheWrite = Math.max(0, Number(u.cache_creation_tokens ?? u.cache_creation_input_tokens) || 0)
+    const total = input + cacheRead + cacheWrite
+    return total > 0 ? total : null
+  } catch {
+    return null
+  }
+}
+
 /** Raw `usage_logs` row (already `enrichLogRow`-ed) + batched names → `UsageLogRow`. */
-export function toUsageLogRow(row, names, chain = [], toolContinuations = []) {
+export function toUsageLogRow(row, names, chain = [], toolContinuations = [], rawAttempts = []) {
   const accountId = row.final_account_id || row.account_id || null
   const inputTokens = num(row.input_tokens)
   const outputTokens = num(row.output_tokens)
   const cacheCreation = nullableNum(row.cache_creation_tokens)
   const cacheRead = num(row.cache_read_tokens)
+  const billedInputTotal = inputTokens + (cacheCreation ?? 0) + cacheRead
+  const fromLiveRaw = nullableNum(row.actual_input_tokens)
+  const fromAttemptRaw = rawAttemptInputTokens(rawAttempts)
+  const actualInputTokens = Math.max(billedInputTotal, fromLiveRaw ?? 0, fromAttemptRaw ?? 0)
   const blocked = blockedBy(row)
   const errorDetails = parseErrorDetails(row.error_details)
   const slotView = resolveLogSlotView(row.vm_id, accountId, names)
@@ -600,6 +633,7 @@ export function toUsageLogRow(row, names, chain = [], toolContinuations = []) {
     statusCode: nullableNum(row.status),
     logMode: row.log_mode === 'debug' || row.log_mode === 'normal' ? row.log_mode : null,
     inputTokens,
+    actualInputTokens,
     outputTokens,
     cacheCreationInputTokens: cacheCreation,
     cacheReadInputTokens: cacheRead,
@@ -1603,9 +1637,10 @@ export class UsageLogsView {
     }
     return rows.map((row) => {
       const own = (row.request_id && chains.get(row.request_id)) || []
-      const chain = own.filter((a) => attemptWithinRow(a, row)).map((a) => toProviderChainItem(a, names))
+      const ownWithinRow = own.filter((a) => attemptWithinRow(a, row))
+      const chain = ownWithinRow.map((a) => toProviderChainItem(a, names))
       const mergedTools = (row.request_id && continuations?.get(String(row.request_id))) || []
-      return toUsageLogRow(row, names, chain, mergedTools)
+      return toUsageLogRow(row, names, chain, mergedTools, ownWithinRow)
     })
   }
 
@@ -1848,10 +1883,10 @@ export class UsageLogsView {
    */
   async filterOptionsAsync(
     { owner_user_id = null, bypass = false } = {},
-    { baseLoader = null, cache = this._cache } = {},
+    { baseLoader = null, cache = this._cache, withMeta = false } = {},
   ) {
     const ownerId = owner_user_id ? String(owner_user_id).trim() : null
-    const useCache = !bypass && shouldUseSharedCache(this.db, cache)
+    const useCache = shouldUseSharedCache(this.db, cache)
     const dashboard = useCache ? resolveCacheRuntime(cache)?.dashboard : null
 
     const load = async () => {
@@ -1884,9 +1919,11 @@ export class UsageLogsView {
         freshTtlMs: FILTER_OPTIONS_FRESH_TTL_MS,
         ttlMs: FILTER_OPTIONS_HARD_TTL_MS,
         bypass,
+        withMeta,
       })
     }
-    return load()
+    const value = await load()
+    return withMeta ? { value, etag: null, cacheStatus: 'bypass' } : value
   }
 
   /** Outbound session ids starting with `q`, most recently used first (index range scan). */
@@ -2143,7 +2180,7 @@ export class UsageLogsView {
     const n = clampInt(limit, 1, 200, 50)
     const ownerId = owner_user_id ? String(owner_user_id).trim() : null
     const runtime = resolveCacheRuntime(cache)
-    const useCache = !bypass && shouldUseSharedCache(this.db, cache)
+    const useCache = shouldUseSharedCache(this.db, cache)
     const dashboard = useCache ? runtime?.dashboard : null
     const liveLogs = runtime?.liveLogs
 
@@ -2441,7 +2478,7 @@ export class UsageLogsView {
     const zone = reportTimezone(tz)
     const ownerId = owner_user_id ? String(owner_user_id).trim() : null
     const runtime = resolveCacheRuntime(cache)
-    const useCache = !bypass && shouldUseSharedCache(this.db, cache)
+    const useCache = shouldUseSharedCache(this.db, cache)
     const dashboard = useCache ? runtime?.dashboard : null
     const liveLogs = runtime?.liveLogs
 

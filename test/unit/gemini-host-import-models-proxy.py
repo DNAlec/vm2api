@@ -163,6 +163,7 @@ def test_a_umask_0077_dir_creation_onboarding_call_models_and_self_heal():
                 patch.object(host_mod, "check_root_owned"),
                 patch.object(host_mod, "read_account", side_effect=fake_read_account),
                 patch.object(host_mod.os, "chown"),
+                patch.object(host_mod, "migrate_profile_uid"),
                 patch.object(FixtureHost, "_schedule_provision_locked"),
                 patch.object(FixtureHost, "_schedule_warm_locked"),
             ):

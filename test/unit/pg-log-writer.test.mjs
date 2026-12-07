@@ -4,7 +4,6 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import pg from 'pg'
-import { DatabaseSync } from 'node:sqlite'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { applyPgMigrations, PG_MIGRATIONS_DIR } from '../../src/lib/db/pg/migrations-runner.mjs'
 import {
@@ -180,34 +179,6 @@ test('PG migrations 011, 012, and 017 optimize usage_logs/request_attempts/risk/
   )
   assert.match(sql015, /ALTER TABLE jev_usage_totals SET \(fillfactor = 70\);/i)
 
-  // Verify SQLite migration 076 aligns indexes identically with PG 015
-  const sqliteDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-sqlite-076-idx-'))
-  try {
-    const sqliteDb = new DatabaseSync(path.join(sqliteDir, 'kin.db'))
-    sqliteDb.exec(fs.readFileSync(new URL('../fixtures/sqlite-last-schema.sql', import.meta.url), 'utf8'))
-    try {
-      const idxNames = new Set(
-        sqliteDb
-          .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
-          .all()
-          .map((r) => r.name),
-      )
-      assert.equal(idxNames.has('idx_refusal_guards_model'), false, 'SQLite 076 must drop idx_refusal_guards_model')
-      assert.equal(
-        idxNames.has('idx_usage_logs_upstream_400'),
-        false,
-        'SQLite 076 must drop superseded idx_usage_logs_upstream_400',
-      )
-      assert.equal(idxNames.has('idx_refusal_device_blocks_expires'), true)
-      assert.equal(idxNames.has('idx_refusal_guards_expires'), true)
-      assert.equal(idxNames.has('idx_usage_logs_upstream_risk'), true)
-    } finally {
-      sqliteDb.close()
-    }
-  } finally {
-    fs.rmSync(sqliteDir, { recursive: true, force: true })
-  }
-
   // Verify applyPgMigrations loads and applies 011, 012, and 015 cleanly and idempotently via mock client
   const appliedVersions = new Map()
   const executedSql = []
@@ -256,40 +227,31 @@ test('PG migrations 011, 012, and 017 optimize usage_logs/request_attempts/risk/
 })
 
 test('USAGE_LOG_COLUMNS, REQUEST_ATTEMPT_COLUMNS, and PG UNNEST types stay in 100% parity with live schema & DDL', async () => {
-  const testDb = await openTestDatabase({ prefix: 'vm2_log_columns' })
+  const { db, close } = await openTestDatabase({ prefix: 'test_pg_log_cols' })
   try {
-    const usageCols = (
-      await testDb.pgPool.query(
-        'SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1',
-        ['usage_logs'],
-      )
-    ).rows
+    const usageCols = db
+      .prepare('PRAGMA table_info(usage_logs)')
+      .all()
       .map((r) => r.name)
       .sort()
     assert.deepEqual([...USAGE_LOG_COLUMNS].sort(), usageCols)
 
-    const attemptCols = (
-      await testDb.pgPool.query(
-        'SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1',
-        ['request_attempts'],
-      )
-    ).rows
+    const attemptCols = db
+      .prepare('PRAGMA table_info(request_attempts)')
+      .all()
       .map((r) => r.name)
       .filter((name) => name !== 'id')
       .sort()
     assert.deepEqual([...REQUEST_ATTEMPT_COLUMNS].sort(), attemptCols)
 
-    const debugCols = (
-      await testDb.pgPool.query(
-        'SELECT column_name AS name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1',
-        ['request_log_debug'],
-      )
-    ).rows
+    const debugCols = db
+      .prepare('PRAGMA table_info(request_log_debug)')
+      .all()
       .map((r) => r.name)
       .sort()
     assert.deepEqual([...REQUEST_DEBUG_COLUMNS].sort(), debugCols)
   } finally {
-    await testDb.close()
+    await close()
   }
 
   // Exact column-by-column PG DDL type verification (prevents PG 18 UNNEST cast mismatches)

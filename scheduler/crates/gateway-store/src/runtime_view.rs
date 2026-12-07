@@ -352,6 +352,14 @@ impl FleetSnapshotStore for RuntimeViewStore {
             .map(|e| Arc::clone(e.value()))
     }
 
+    fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+        self.inner
+            .api_endpoints
+            .iter()
+            .map(|e| Arc::clone(e.value()))
+            .collect()
+    }
+
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
         self.read_file_cached(path)
     }
@@ -596,11 +604,21 @@ pub fn parse_vm_runtime_record(
     };
 
     let plan_tier = if is_codex {
-        Some(CompactString::const_new("codex"))
+        obj.get("codex")
+            .and_then(|c| c.get("plan_type"))
+            .or_else(|| obj.get("plan_type"))
+            .or_else(|| obj.get("chatgpt_plan_type"))
+            .or_else(|| obj.get("account_tier"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(CompactString::from)
     } else {
         obj.get("claude")
             .and_then(|c| c.get("account_tier").or_else(|| c.get("subscription_type")))
             .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(CompactString::from)
     };
 
@@ -621,10 +639,13 @@ pub fn parse_vm_runtime_record(
             })
     });
 
+    // Matches `src/lib/vm/proxy-policy.mjs` (`!proxyBlockedReason(vm.proxy)`):
+    // VMs bound via control-plane egress `proxy_id` or direct egress do not carry inline
+    // `proxy.url` or `proxy_ready` on disk and remain `proxy_ready = true` unless explicitly false.
     let proxy_ready = obj
         .get("proxy_ready")
         .and_then(|v| v.as_bool())
-        .unwrap_or_else(|| proxy_url.is_some());
+        .unwrap_or(true);
 
     let owner_id = obj
         .get("owner_user_id")
@@ -650,6 +671,25 @@ pub fn parse_vm_runtime_record(
         })
         .map(CompactString::from);
 
+    let virtual_cwd = obj
+        .get("virtual_cwd")
+        .or_else(|| obj.get("workspace_cwd"))
+        .or_else(|| obj.get("cwd"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            obj.get("fingerprint")
+                .and_then(|f| f.get("cwd").or_else(|| f.get("virtual_cwd")))
+                .and_then(|v| v.as_str())
+        })
+        .or_else(|| {
+            obj.get("machine_profile")
+                .and_then(|m| m.get("cwd").or_else(|| m.get("virtual_cwd")))
+                .and_then(|v| v.as_str())
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
     Some(VmRuntimeRecord {
         vm_id: CompactString::from(id),
         node_key,
@@ -666,6 +706,7 @@ pub fn parse_vm_runtime_record(
         owner_id,
         schedulable,
         fingerprint_machine_id,
+        virtual_cwd,
     })
 }
 

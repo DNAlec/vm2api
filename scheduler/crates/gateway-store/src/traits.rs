@@ -30,12 +30,18 @@ pub trait FleetSnapshotStore: Send + Sync {
     fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>>;
     fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>>;
     fn get_api_endpoint(&self, id: &str) -> Option<Arc<ApiEndpointRecord>>;
+    fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+        Vec::new()
+    }
     fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError>;
 }
 
 #[async_trait]
 pub trait LogSink: Send + Sync {
     fn enqueue_usage(&self, row: UsageLogRow);
+    /// Bridge a completed request summary directly into Redis `live:recent` without
+    /// enqueueing a DB `usage_logs` row (for non-persisted terminal error paths).
+    fn record_live_recent(&self, _row: &UsageLogRow, _completed_at_ms: u64) {}
     fn enqueue_attempt(&self, row: RequestAttemptRow);
     fn enqueue_debug(&self, row: RequestDebugRow);
     fn mark_inflight(&self, req_id: &str, meta: &InflightMeta);
@@ -56,6 +62,18 @@ pub trait RiskDataStore: Send + Sync {
         &self,
         event: ViolationEvent,
     ) -> Result<Option<BanRecord>, StoreError>;
+
+    async fn record_session_ban(
+        &self,
+        _principal: &RiskPrincipal,
+        _session_id: &str,
+        _request_id: &str,
+        _reason: &str,
+        _ttl_ms: u64,
+        _now_ms: u64,
+    ) -> Result<Option<BanRecord>, StoreError> {
+        Ok(None)
+    }
 }
 
 pub trait CacheInvalidator: Send + Sync + 'static {

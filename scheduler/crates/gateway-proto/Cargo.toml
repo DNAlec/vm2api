@@ -7,8 +7,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 compact_str.workspace = true
+gateway-ir.workspace = true
 http.workspace = true
 regex.workspace = true
 scheduler-proto.workspace = true

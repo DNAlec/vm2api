@@ -18,7 +18,7 @@ spec.loader.exec_module(maintenance)
 
 
 class NormalTransactionOrderTests(unittest.TestCase):
-    def run_transaction(self, action, *, cleanup_fails=False):
+    def run_transaction(self, action, *, cleanup_fails=False, preflight_fails=False, rollback_layout="upstream", installer_hook=False):
         temporary = tempfile.TemporaryDirectory(prefix="gemini-normal-transaction-")
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -30,6 +30,13 @@ class NormalTransactionOrderTests(unittest.TestCase):
         broker.transaction = broker.current.parent / ".maintenance-transaction"
         broker.backup = broker.current.parent / ".maintenance-rollback"
         broker.unit = root / "unit"
+        info = {"ActiveState": "active", "FragmentPath": str(broker.unit)}
+        if installer_hook:
+            hook = Path(str(broker.unit) + ".d/90-vm2api-prepare-uid.conf")
+            hook.parent.mkdir()
+            marker = broker.runtime / ".prepare-uid-recovery"
+            hook.write_text(f"[Service]\nExecStartPre=/bin/sh -ec 'if test -e {marker}; then exec /bin/bash {marker}; fi'\n")
+            info["DropInPaths"] = str(hook)
         broker.activation = broker.state / "activation"
         broker.pending = broker.state / "maintenance.pending"
         broker.runtime_socket = root / "control.sock"
@@ -49,7 +56,7 @@ class NormalTransactionOrderTests(unittest.TestCase):
                 f"--gateway-group root --uid-base {uid}\n"
             ).encode()
 
-        before, target_unit = unit(29000), unit(31000)
+        before, target_unit = unit(29000), unit(29000) + b"# previous unit\n"
         broker.unit.write_bytes(before)
         (broker.backup / "before").mkdir(parents=True)
         (broker.backup / "before/unit").write_bytes(target_unit)
@@ -119,11 +126,26 @@ class NormalTransactionOrderTests(unittest.TestCase):
             cleaned = True
 
         def command(argv, _timeout, code):
-            self.assertEqual(code, "network_recovery_failed")
-            self.assertEqual(argv, ["/usr/bin/python3", "-I", str(broker.bundle / "scripts/gemini-host.py"),
-                                   "--recover-networks-only", "--state", str(broker.state), "--uid-base", "29000"])
-            if cleanup_fails:
-                raise maintenance.fail(code)
+            if code == "network_recovery_failed":
+                self.assertEqual(argv, ["/usr/bin/python3", "-I", str(broker.bundle / "scripts/gemini-host.py"),
+                                       "--recover-networks-only", "--state", str(broker.state), "--uid-base", "29000"])
+                if cleanup_fails:
+                    raise maintenance.fail(code)
+            else:
+                self.assertEqual(code, "profile_uid_migration_failed")
+                operation = argv[4]
+                self.assertIn(operation, ("snapshot", "legacy", "upstream", "restore"))
+                self.assertEqual(argv, ["/usr/bin/python3", "-I", str(broker.bundle / "scripts/gemini-host.py"),
+                                       "--profile-uid-migration", operation, "--state", str(broker.state),
+                                       "--uid-base", "29000", "--manifest", str(broker.transaction / "profile-uids.json")])
+                self.assertTrue(stopped and cleaned)
+                events.append(operation)
+                if operation == "snapshot":
+                    (broker.transaction / "profile-uids.json").write_text("{}")
+                else:
+                    self.assertTrue((broker.transaction / "profile-uids.json").exists())
+                    if preflight_fails and operation != "restore":
+                        raise maintenance.fail(code)
 
         original_exchange, original_copy, original_atomic = maintenance.exchange, maintenance.copy_file, maintenance.atomic_file
 
@@ -155,6 +177,7 @@ class NormalTransactionOrderTests(unittest.TestCase):
             patch.object(maintenance, "require_root", side_effect=lambda path, _kind: path.stat()),
             patch.object(maintenance, "open_regular", side_effect=lambda path, _limit, **kw: path.open("rb")),
             patch.object(maintenance, "command", side_effect=command),
+            patch.object(maintenance, "host_uid_layout", return_value=rollback_layout),
             patch.object(maintenance, "exchange", side_effect=exchange),
             patch.object(maintenance, "copy_file", side_effect=copy),
             patch.object(maintenance, "atomic_file", side_effect=atomic),
@@ -169,12 +192,13 @@ class NormalTransactionOrderTests(unittest.TestCase):
             patch.object(broker, "write_unit", side_effect=lambda data, default=None, **kw: target_unit if default else data),
             patch.object(broker, "recover_runtime_networks", side_effect=cleanup),
         ):
-            if cleanup_fails:
+            if cleanup_fails or preflight_fails:
                 with self.assertRaises(maintenance.Failure) as error:
-                    broker.operate(action, None, {"ActiveState": "active", "FragmentPath": str(broker.unit)})
-                self.assertEqual(error.exception.code, "gemini_maintenance_network_recovery_failed")
+                    broker.operate(action, None, info)
+                self.assertEqual(error.exception.code, "gemini_maintenance_network_recovery_failed" if cleanup_fails
+                                 else "gemini_maintenance_profile_uid_migration_failed")
             else:
-                broker.operate(action, None, {"ActiveState": "active", "FragmentPath": str(broker.unit)})
+                broker.operate(action, None, info)
 
         return broker, events, originals, target_unit
 
@@ -182,7 +206,7 @@ class NormalTransactionOrderTests(unittest.TestCase):
         for action in ("update_cli", "update_native", "rollback"):
             with self.subTest(action=action):
                 broker, events, _, target_unit = self.run_transaction(action)
-                self.assertEqual(events, ["stop", "cleanup", "payload"] +
+                self.assertEqual(events, ["stop", "cleanup", "snapshot", "upstream", "payload"] +
                                  ["runtime"] * len(maintenance.RUNTIME_FILES) + ["unit", "activation", "reload", "start"])
                 version = "previous" if action == "rollback" else "updated"
                 for relative in maintenance.RUNTIME_FILES:
@@ -204,6 +228,48 @@ class NormalTransactionOrderTests(unittest.TestCase):
                 self.assertTrue(broker.transaction.exists())
                 self.assertTrue(broker.pending.exists())
                 self.assertFalse(json.loads(broker.pending.read_bytes())["committed"])
+
+    def test_completed_installer_does_not_disable_maintenance(self):
+        broker, events, _, _ = self.run_transaction("update_native", installer_hook=True)
+        self.assertIn("start", events)
+        hook = Path(str(broker.unit) + ".d/90-vm2api-prepare-uid.conf")
+        with (patch.object(maintenance, "open_regular", side_effect=lambda p, *a, **kw: p.open("rb")),
+              patch.object(maintenance, "require_root", side_effect=lambda p, *a: p.stat())):
+            site = hook.parent / "10-site.conf"
+            site.write_text("[Service]\nLimitNOFILE=65535\n")
+            broker.check_service_dropins({"DropInPaths": f"{hook} {site}"})
+            self.assertFalse(broker.installer_dropin_only(str(hook) + " /etc/site.conf"))
+            (broker.runtime/".prepare-uid-recovery").touch()
+            self.assertFalse(broker.installer_dropin_only(str(hook)))
+            with self.assertRaises(maintenance.Failure):
+                broker.check_service_dropins({"DropInPaths": f"{hook} {site}"})
+            (broker.runtime/".prepare-uid-recovery").unlink()
+            hook.write_text("[Service]\nExecStartPre=/operator/custom-script\n")
+            self.assertFalse(broker.installer_dropin_only(str(hook)))
+
+    def test_profile_preflight_failure_restarts_old_service_without_applying_candidate(self):
+        broker, events, originals, _ = self.run_transaction("update_cli", preflight_fails=True)
+        self.assertEqual(events[:7], ["stop", "cleanup", "snapshot", "upstream", "stop", "cleanup", "restore"])
+        self.assertNotIn("payload", events)
+        self.assertEqual(events[-2:], ["reload", "start"])
+        self.assertTrue(all(path.read_bytes() == value for path, value in originals.items()))
+        self.assertFalse(broker.pending.exists())
+
+    def test_legacy_rollback_converts_after_snapshot_before_runtime_change(self):
+        _, events, _, _ = self.run_transaction("rollback", rollback_layout="legacy")
+        self.assertEqual(events[:5], ["stop", "cleanup", "snapshot", "legacy", "payload"])
+
+    def test_upstream_rollback_converts_after_snapshot_before_runtime_change(self):
+        _, events, _, _ = self.run_transaction("rollback", rollback_layout="upstream")
+        self.assertEqual(events[:5], ["stop", "cleanup", "snapshot", "upstream", "payload"])
+
+    def test_uid_layout_recognizes_known_code_and_rejects_unknown(self):
+        expression = b"\nclass Host:\n    def env_uid(self, env):\n        return self.uid_base + (env['slot'] % SLOTS)\n"
+        for declaration, expected in ((b"SLOTS = 8", "legacy"), (b"SLOTS = 256", "upstream"),
+                                      (b"SLOTS = 16", None), (b"SLOTS = lookup()", None)):
+            with self.subTest(declaration=declaration):
+                self.assertEqual(maintenance.host_uid_layout(declaration + expression), expected)
+        self.assertIsNone(maintenance.host_uid_layout(b"not valid python ???"))
 
 
 if __name__ == "__main__":

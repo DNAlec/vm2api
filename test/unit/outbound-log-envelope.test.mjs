@@ -980,3 +980,314 @@ unixTest('CRAG forwards the same Bash history in a parent continuation and a fre
     echo,
   )
 })
+
+test('first upstream 400 preserves recordUpstream400SessionBlock risk fields in logBag.error_details across mapProtocolClientError and stream error', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-400-logbag-'))
+  try {
+    const finished = []
+    let mode = 'nonstream_400'
+    const blockedSessions = []
+    const refusalDevices = {
+      findBan: () => null,
+      blockSession: (_identity, opts) => {
+        blockedSessions.push(opts?.reason || '')
+        return {
+          device_id: 'session:test-3144',
+          expires_at: new Date((opts?.now || Date.now()) + (opts?.ttlMs || 600_000)).toISOString(),
+        }
+      },
+    }
+    const { handleProtocol } = createHandleProtocol({
+      cfg: {
+        paths: { data: root, project: root },
+        limits: { max_body_bytes: 1024 * 1024, upstream_timeout_ms: 5000, stream_idle_timeout_ms: 5000 },
+        rewrite: { enabled: false },
+        intercept: { rules: [] },
+        distill: { enabled: false },
+      },
+      stats: { errors: 0, requests: 0, by_route: {} },
+      requestLog: {
+        start: () => ({ request_id: `req-3144-${finished.length}`, mode: 'normal' }),
+        finish: (_ctx, extra) => finished.push(extra),
+      },
+      requireAuth: () => true,
+      readBody: async (r) => r.body,
+      json: (res, status, body) => {
+        res.statusCode = status
+        res.setHeader('content-type', 'application/json')
+        res.end(JSON.stringify(body))
+        return status
+      },
+      writeSSEHeaders: (res) => {
+        res.headersSent = true
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+      },
+      getRouting: () => ({ compatibility: {}, failover: {} }),
+      settings: {
+        get: (key, fallback) => {
+          if (key === 'refusal_guard_enabled') return true
+          if (key === 'refusal_session_block_enabled') return true
+          if (key === 'refusal_device_block_enabled') return false
+          return fallback
+        },
+      },
+      refusalDevices,
+      stickyRouter: { extractPoolKey: () => null, collectPoolKeys: () => [] },
+      accountQuota: { ingestHeaders() {} },
+      apiKeyStore: { acquire: () => ({ ok: true }), release() {} },
+      groupsRepo: { rateMultiplier: () => 1 },
+      thinkingOwners: new ThinkingOwnerStore({ db: sharedThinkingTestDb.db }),
+      failoverRunner: {
+        async run({ onUpstreamRisk }) {
+          const message =
+            mode === 'context_too_long_400'
+              ? 'prompt is too long: 210000 tokens > 200000 maximum'
+              : 'messages.2.content: text content blocks must be non-empty'
+          const result400 = {
+            ok: false,
+            status: 400,
+            upstreamStatus: 400,
+            attemptCount: 1,
+            finalState: 'upstream_error',
+            body: {
+              type: 'error',
+              error: {
+                type: 'invalid_request_error',
+                message,
+              },
+            },
+          }
+          if (mode === 'stream_after_headers_400') {
+            onUpstreamRisk?.(result400)
+          }
+          return result400
+        },
+      },
+    })
+
+    // 1. Non-stream: afterHop -> recordUpstream400SessionBlock -> mapProtocolClientError
+    const res1 = fakeResponse()
+    await handleProtocol(
+      {
+        method: 'POST',
+        url: '/v1/messages',
+        headers: {
+          authorization: 'Bearer sk-vm-x',
+          'x-claude-code-session-id': '33333333-3333-4333-8333-333333333333',
+        },
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key-3144' },
+        body: { model: 'claude-sonnet-4-6', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
+        once() {},
+        off() {},
+      },
+      res1,
+      'anthropic.messages',
+      '/v1/messages',
+    )
+    assert.equal(res1.statusCode, 400)
+    res1.finish()
+    assert.equal(finished.length, 1)
+    assert.equal(finished[0].upstream_type, 'invalid_request_error')
+    assert.equal(finished[0].error_details?.upstream_type, 'invalid_request_error')
+    assert.equal(finished[0].error_details?.upstream_400_category, 'message_structure_invalid')
+    assert.equal(finished[0].error_details?.upstream_400_action, 'session_10m')
+    assert.equal(finished[0].error_details?.punishment, 'session_10m_400')
+
+    // 2. Stream after headersSent: onUpstreamRisk -> streamErr merge must preserve risk fields too
+    mode = 'stream_after_headers_400'
+    const res2 = fakeResponse()
+    await handleProtocol(
+      {
+        method: 'POST',
+        url: '/v1/messages',
+        headers: {
+          authorization: 'Bearer sk-vm-x',
+          'x-claude-code-session-id': '44444444-4444-4444-8444-444444444444',
+        },
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key-3144' },
+        body: {
+          model: 'claude-sonnet-4-6',
+          max_tokens: 64,
+          stream: true,
+          messages: [{ role: 'user', content: 'hi' }],
+        },
+        once() {},
+        off() {},
+      },
+      res2,
+      'anthropic.messages',
+      '/v1/messages',
+    )
+    res2.finish()
+    assert.equal(finished.length, 2)
+    assert.equal(finished[1].upstream_type, 'invalid_request_error')
+    assert.equal(finished[1].error_details?.upstream_type, 'invalid_request_error')
+    assert.equal(finished[1].error_details?.upstream_400_category, 'message_structure_invalid')
+    assert.equal(finished[1].error_details?.upstream_400_action, 'session_10m')
+    assert.equal(finished[1].error_details?.punishment, 'session_10m_400')
+    assert.equal(blockedSessions.length, 2)
+
+    // 3. Anthropic `context_too_long` (#3146): logs `skipped` without 10m session punishment so `/compact` works
+    mode = 'context_too_long_400'
+    const res3 = fakeResponse()
+    await handleProtocol(
+      {
+        method: 'POST',
+        url: '/v1/messages',
+        headers: {
+          authorization: 'Bearer sk-vm-x',
+          'x-claude-code-session-id': '55555555-5555-4555-8555-555555555555',
+        },
+        apiKeyKind: 'managed',
+        apiKeyRecord: { id: 'key-3144' },
+        body: { model: 'claude-sonnet-4-6', max_tokens: 64, messages: [{ role: 'user', content: 'hi' }] },
+        once() {},
+        off() {},
+      },
+      res3,
+      'anthropic.messages',
+      '/v1/messages',
+    )
+    assert.equal(res3.statusCode, 400)
+    res3.finish()
+    assert.equal(finished.length, 3)
+    assert.equal(finished[2].upstream_type, 'invalid_request_error')
+    assert.equal(finished[2].error_details?.upstream_type, 'invalid_request_error')
+    assert.equal(finished[2].error_details?.upstream_400_category, 'context_too_long')
+    assert.equal(finished[2].error_details?.upstream_400_action, 'skipped')
+    assert.equal(finished[2].error_details?.punishment, undefined)
+    assert.equal(blockedSessions.length, 2)
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('normalizeDebugRecord preserves compact inbound headers on oversized _truncated rows and drops oversized headers safely', async () => {
+  const { normalizeDebugRecord } = await import('../../src/lib/db/pg/pg-log-writer.mjs')
+  const cap = 1024
+  const compact = normalizeDebugRecord(
+    'req_trunc_hdr_1',
+    '2026-12-07T06:00:00.000Z',
+    {
+      request_id: 'req_trunc_hdr_1',
+      status: 200,
+      model: 'gemini-4-hydrogen-medium',
+      headers: { 'user-agent': 'Go-http-client/1.1', 'content-type': 'application/json' },
+      inbound_body: 'x'.repeat(4000),
+    },
+    cap,
+  )
+  assert.ok(Buffer.byteLength(compact.record_json, 'utf8') <= cap)
+  const parsedCompact = JSON.parse(compact.record_json)
+  assert.equal(parsedCompact._truncated, true)
+  assert.deepEqual(parsedCompact.headers, {
+    'user-agent': 'Go-http-client/1.1',
+    'content-type': 'application/json',
+  })
+
+  const hugeHdr = normalizeDebugRecord(
+    'req_trunc_hdr_2',
+    '2026-12-07T06:00:00.000Z',
+    {
+      request_id: 'req_trunc_hdr_2',
+      status: 200,
+      headers: { 'x-huge': 'h'.repeat(9000) },
+      inbound_body: 'x'.repeat(10_000),
+    },
+    cap,
+  )
+  assert.ok(Buffer.byteLength(hugeHdr.record_json, 'utf8') <= cap)
+  assert.equal(JSON.parse(hugeHdr.record_json).headers, undefined)
+
+  // NUL bytes in header keys/values, circular refs, and tight cap boundary (`base + headers + preview:"" == cap - 1`).
+  const nulAndCirc = { ['x-k\0ey']: 'v\0al', 'user-agent': 'Go-http-client/1.1' }
+  nulAndCirc.self = nulAndCirc
+  const sanitized = normalizeDebugRecord(
+    'req_trunc_hdr_3',
+    '2026-12-07T06:00:00.000Z',
+    { request_id: 'req_trunc_hdr_3', headers: nulAndCirc, inbound_body: 'x'.repeat(4000) },
+    512,
+  )
+  assert.ok(Buffer.byteLength(sanitized.record_json, 'utf8') <= 512)
+  assert.equal(sanitized.record_json.includes('\0'), false)
+  assert.equal(sanitized.record_json.includes('\\u0000'), false)
+  const parsedSanitized = JSON.parse(sanitized.record_json)
+  assert.equal(parsedSanitized.headers['x-key'], 'val')
+
+  const tightHdr = { 'user-agent': 'Go-http-client/1.1' }
+  const tightRec = { headers: tightHdr, inbound_body: '"'.repeat(4000) }
+  const origBytes = Buffer.byteLength(JSON.stringify(tightRec), 'utf8')
+  const probeBytes = Buffer.byteLength(
+    JSON.stringify({ _truncated: true, _original_bytes: origBytes, _max_bytes: 200, headers: tightHdr, preview: '' }),
+    'utf8',
+  )
+  for (let delta = 0; delta <= 4; delta += 1) {
+    const tightCap = probeBytes + delta
+    const out = normalizeDebugRecord('req_trunc_tight', '2026-12-07T06:00:00.000Z', tightRec, tightCap)
+    assert.ok(Buffer.byteLength(out.record_json, 'utf8') <= tightCap)
+  }
+
+  // Oversized or cap-crowding scalar `path` must not drop `request_id` or compact `headers`.
+  for (const pathLen of [2000, 385]) {
+    const out = normalizeDebugRecord(
+      'req_big_path',
+      '2026-12-07T06:00:00.000Z',
+      {
+        request_id: 'req_big_path',
+        path: '/'.repeat(pathLen),
+        headers: { 'user-agent': 'Go-http-client/1.1' },
+        inbound_body: 'x'.repeat(4000),
+      },
+      512,
+    )
+    assert.ok(Buffer.byteLength(out.record_json, 'utf8') <= 512)
+    const parsed = JSON.parse(out.record_json)
+    assert.equal(parsed.request_id, 'req_big_path')
+    assert.equal(parsed.path, undefined)
+    assert.deepEqual(parsed.headers, { 'user-agent': 'Go-http-client/1.1' })
+  }
+
+  // String `record_json` input retains compact `headers` (including `{}`) and strips JSON-escaped `\u0000`.
+  const fromStr = normalizeDebugRecord(
+    {
+      request_id: 'req_str_rec',
+      ts: '2026-12-07T06:00:00.000Z',
+      record_json: `{"request_id":"req_str_rec","headers":{"x-k\\u0000ey":"v\\u0000al"},"inbound_body":"${'x'.repeat(4000)}"}`,
+    },
+    undefined,
+    undefined,
+    512,
+  )
+  assert.ok(Buffer.byteLength(fromStr.record_json, 'utf8') <= 512)
+  assert.equal(fromStr.record_json.includes('\0'), false)
+  const parsedStr = JSON.parse(fromStr.record_json)
+  assert.equal(parsedStr.request_id, 'req_str_rec')
+  assert.deepEqual(parsedStr.headers, { 'x-key': 'val' })
+  assert.equal(JSON.stringify(parsedStr.headers).includes('\\u0000'), false)
+  const emptyFromStr = normalizeDebugRecord(
+    {
+      request_id: 'req_str_empty_hdr',
+      ts: '2026-12-07T06:00:00.000Z',
+      record_json: JSON.stringify({ request_id: 'req_str_empty_hdr', headers: {}, inbound_body: 'x'.repeat(4000) }),
+    },
+    undefined,
+    undefined,
+    512,
+  )
+  assert.deepEqual(JSON.parse(emptyFromStr.record_json).headers, {})
+
+  // Object `headers` whose custom `toJSON()` yields a non-object is skipped safely.
+  const badToJson = normalizeDebugRecord(
+    'req_bad_tojson',
+    '2026-12-07T06:00:00.000Z',
+    {
+      request_id: 'req_bad_tojson',
+      headers: { toJSON: () => ['not-an-object'] },
+      inbound_body: 'x'.repeat(4000),
+    },
+    512,
+  )
+  assert.equal(JSON.parse(badToJson.record_json).headers, undefined)
+})

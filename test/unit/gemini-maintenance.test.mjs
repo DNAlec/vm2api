@@ -342,6 +342,38 @@ test('outdated or pre-versioned host maintenance bundles emit gemini_host_bundle
   )
 })
 
+test('fork versions retain host bundle details and detect stale maintenance services', async () => {
+  const checks = [{ id: 'runtime_service', state: 'pass', code: null }]
+  for (const [host, control, state] of [
+    [null, '2.0.16-nekocloud.2', 'warning'],
+    ['2.0.16-nekocloud.1', '2.0.16-nekocloud.2', 'warning'],
+    ['2.0.16-nekocloud.10', '2.0.16-nekocloud.2', 'pass'],
+    ['2.0.16', '2.0.16-nekocloud.1', 'warning'],
+    ['2.0.16-rc.10', '2.0.16-nekocloud.1', 'warning'],
+    ['2.0.17', '2.0.16-nekocloud.2', 'pass'],
+  ]) {
+    const handler = createGeminiMaintenanceHandler({
+      json,
+      controlPlaneVersion: control,
+      callMaintenance: async () => ({
+        ...base,
+        checks,
+        ...(host ? { host_bundle_version: host } : {}),
+        control_plane_version: control,
+      }),
+    })
+    const result = await handler({ method: 'GET' }, response, root)
+    assert.equal(result.status, 200)
+    assert.equal(result.body.data.host_bundle_version, host)
+    assert.equal(result.body.data.control_plane_version, control)
+    assert.equal(
+      result.body.data.checks.find((check) => check.id === 'host_bundle')?.state,
+      state,
+      `${host} / ${control}`,
+    )
+  }
+})
+
 test('CRAGGemini install/update actions require cloud download authorization while local recovery stays open', async () => {
   const seen = []
   const handler = createGeminiMaintenanceHandler({

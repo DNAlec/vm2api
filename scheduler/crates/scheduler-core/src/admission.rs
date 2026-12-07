@@ -405,6 +405,7 @@ fn evaluate_anthropic_gates(
     // 1. Hard 5h / 7d quota gate + exhaustion_guard_stop
     let mut hard_quota_gated = false;
     let mut in_draining_band = false;
+    let mut past_limit_new_sess_blocked = false;
     let mut new_sess_guard_hit = false;
 
     for (enabled, u, lim, reset_at) in [
@@ -430,13 +431,19 @@ fn evaluate_anthropic_gates(
                 out.note_until(r, now_ms);
             }
         } else if lim > 0.0 {
+            if u + eps >= lim {
+                past_limit_new_sess_blocked = true;
+                if let Some(r) = reset_at {
+                    out.note_until(r, now_ms);
+                }
+            }
             let raw_band = policy.quota.critical_band;
             let drain_line = if raw_band > 0.5 {
                 raw_band.min(1.0)
             } else {
                 (lim - raw_band.clamp(0.0, 0.5)).max(0.0)
             };
-            if u + eps >= drain_line {
+            if u > 0.0 && u + eps >= drain_line {
                 in_draining_band = true;
             }
         }
@@ -465,15 +472,28 @@ fn evaluate_anthropic_gates(
             out.exclude_reason = Some(ExcludeReason::QuotaExhausted);
             out.exclude_detail = Some("anthropic_quota_gate".to_owned());
         }
-    } else if new_sess_guard_hit {
-        out.push_restrict(RestrictReason::NewSessionsBlocked);
-        if !continuing_known_session {
-            out.restricted_band = out.restricted_band.max(2);
-            out.dispatchable_now = false;
-            if out.exclude_reason.is_none() {
-                out.exclude_reason = Some(ExcludeReason::NewSessionBlocked);
-                out.exclude_detail = Some("exhaustion_guard_new_session".to_owned());
+    } else {
+        if past_limit_new_sess_blocked || new_sess_guard_hit {
+            out.push_restrict(RestrictReason::NewSessionsBlocked);
+            if !continuing_known_session {
+                out.restricted_band = out.restricted_band.max(2);
+                out.dispatchable_now = false;
+                if out.exclude_reason.is_none() {
+                    out.exclude_reason = Some(ExcludeReason::NewSessionBlocked);
+                    out.exclude_detail = Some(
+                        if past_limit_new_sess_blocked {
+                            "anthropic_quota_limit_new_session"
+                        } else {
+                            "exhaustion_guard_new_session"
+                        }
+                        .to_owned(),
+                    );
+                }
             }
+        }
+        if in_draining_band {
+            out.push_restrict(RestrictReason::QuotaGateReached);
+            out.restricted_band = out.restricted_band.max(1);
         }
     }
 
@@ -548,14 +568,14 @@ fn evaluate_anthropic_gates(
             .and_then(|o| o.weekly_split)
             .unwrap_or(policy.quota.weekly_split.enabled);
         if weekly_split_enabled {
-            let share = policy.quota.weekly_split.fable_share.clamp(0.01, 0.99);
+            let share = policy.quota.weekly_split.fable_share.clamp(0.0, 1.0);
             let u_oi = st
                 .map(|s| (s.quota_fable_util_7d_pct as f64 / 100.0).clamp(0.0, 1.0))
                 .unwrap_or(0.0);
             let fable_used = (u_oi * share).min(share);
             let regular_used = (u7 - fable_used).clamp(0.0, 1.0);
             let fable_blocked = (share - fable_used) <= eps || u_oi >= 1.0;
-            let regular_blocked = (share - regular_used) <= eps;
+            let regular_blocked = ((1.0 - share) - regular_used) <= eps;
             if is_fable && fable_blocked {
                 out.push_restrict(RestrictReason::QuotaGateReached);
                 out.restricted_band = out.restricted_band.max(2);
@@ -1383,11 +1403,11 @@ pub fn filter_members_detailed<'a>(
 
         // Tenant isolation
         if let Some(req_owner) = req.api_key_scope.owner_id.as_deref() {
-            let mismatch = match node.owner_id.as_deref() {
-                Some(node_owner) => node_owner != req_owner,
-                None => req.api_key_scope.strict_tenant_only,
-            };
-            if mismatch {
+            if tenant_owner_mismatch(
+                Some(req_owner),
+                req.api_key_scope.strict_tenant_only,
+                node.owner_id.as_deref(),
+            ) {
                 if collect_explain {
                     excluded.push(ExcludedEntry {
                         pool_id: pool.id.clone(),
@@ -1593,14 +1613,12 @@ pub fn request_matches_static_node(
     {
         return false;
     }
-    if let Some(req_owner) = req.api_key_scope.owner_id.as_deref() {
-        let mismatch = match node.owner_id.as_deref() {
-            Some(node_owner) => node_owner != req_owner,
-            None => req.api_key_scope.strict_tenant_only,
-        };
-        if mismatch {
-            return false;
-        }
+    if tenant_owner_mismatch(
+        req.api_key_scope.owner_id.as_deref(),
+        req.api_key_scope.strict_tenant_only,
+        node.owner_id.as_deref(),
+    ) {
+        return false;
     }
     if !req.api_key_scope.allowed_models.is_empty()
         && !model_matches(&req.api_key_scope.allowed_models, &req.model)
@@ -1612,6 +1630,23 @@ pub fn request_matches_static_node(
     }
     let _ = pool;
     true
+}
+
+pub const PLATFORM_OWNER_SENTINEL: &str = "__platform__";
+
+#[inline]
+fn tenant_owner_mismatch(
+    req_owner: Option<&str>,
+    strict_tenant_only: bool,
+    node_owner: Option<&str>,
+) -> bool {
+    let Some(req_owner) = req_owner.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    match node_owner.filter(|s| !s.is_empty()) {
+        Some(no) => no != req_owner,
+        None => req_owner != PLATFORM_OWNER_SENTINEL && strict_tenant_only,
+    }
 }
 
 pub fn model_matches(allowed: &[CompactString], model: &str) -> bool {

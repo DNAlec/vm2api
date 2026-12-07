@@ -5,9 +5,9 @@
  * Codex/GPT slots loopback POST /v1/responses.
  * Pin with master-only x-kin-vm. Does not call the Go worker directly.
  *
- * Full OAuth Claude slots mimic official Claude Code (UA + 4-block rewrite).
- * Setup Token / Console Key use inference-style inbound: unofficial test UA, no
- * official four-gate inbound (context-1m / CC session scope would 401).
+ * All Claude slot probes use plain gateway inbound (`kin-console-test/1.0`, no
+ * forged `claude-cli` headers or pre-injected `system[]`) so `/v1/messages`
+ * always enforces the system/pool/slot prompt configuration end-to-end.
  */
 import http from 'node:http'
 import fs from 'node:fs'
@@ -197,7 +197,7 @@ export async function syncCodexCatalog({
   const vm = vmId ? getVm(projectRoot, vmId) : null
   const targets = listCodexVmsForCatalog(projectRoot, vm && isCodexVm(vm) ? vm : null)
   if (!targets.length) {
-    return { ok: false, error: 'no_codex_slot', message: '没有可用的 GPT OAuth 槽', ids: [], synced: 0 }
+    return { ok: false, error: 'no_codex_slot', message: '没有可用的 GPT OAuth 实例', ids: [], synced: 0 }
   }
   const catalogVersion = await resolveCodexCatalogVersion({
     configuredVersion: catalogClientVersion,
@@ -227,7 +227,7 @@ export async function syncCodexCatalog({
       lastError = {
         ok: false,
         error: 'proxy_required',
-        message: 'GPT 槽未绑定 SOCKS5',
+        message: 'GPT 实例未绑定 SOCKS5',
         vm_id: target.id,
       }
       continue
@@ -448,26 +448,24 @@ function extractError(result, { wrapHop = true } = {}) {
   const code = String(err.code || '')
   const blob = code + message
   if (!wrapHop && /ENOENT|bin_missing|codex-kernel|codex_kernel/i.test(blob)) {
-    message = 'Codex kernel 未就绪。GPT 槽走独立 kernel，不是 wrap cli-hop。'
+    message = 'Codex 内核未就绪（GPT 实例使用独立 Codex kernel，不走 cli-hop）。'
   } else if (wrapHop && /GLIBC_2\.3[89]|glibc 2\.36|ld-linux.*not found/i.test(blob)) {
     message =
-      'wrap cli-hop 未就绪，未回退 Go HTTP（避免 OAuth extra usage）。Debian 12 / glibc 2.36 跑不了当前 wrap kernel。'
+      '本地 cli-hop 内核未就绪：当前系统 Debian 12 / glibc 2.36 不兼容该内核版本；为避免触发 OAuth 额外计费未降级直连。'
   } else if (
     wrapHop &&
     /rust_unavailable|bin_missing|kernel_binary|kernel_start_failed|kernel_health|kernel\.sock/i.test(blob)
   ) {
-    message = 'wrap cli-hop 未就绪，未回退 Go HTTP（避免 OAuth extra usage）。'
+    message = '本地 cli-hop 内核未就绪，请检查实例运行状态或尝试「恢复服务」；为避免触发 OAuth 额外计费未降级直连。'
   } else if (wrapHop && /no free slot|slot_busy/i.test(blob)) {
-    message = 'VM 内核槽已占满（不是 Anthropic 上游）。连续 session 半截后槽没释放。'
+    message = '实例本地并发已占满（非 Anthropic 上游故障），通常因前序中断会话尚未释放并发位所致。'
   } else if (wrapHop && /provider error:.*connection error/i.test(blob)) {
-    message = 'VM wrap CLI 连接失败（不是 Anthropic 上游）。已回收槽内 kernel 并应同号重试。'
+    message = '实例本地内核连接失败（非 Anthropic 上游故障），已清理异常进程，可直接重试。'
   } else if (
     result?.status === 429 &&
     (message === 'Error' || /rate_limit/i.test(message) || message === 'upstream error')
   ) {
-    message = wrapHop
-      ? '上游 429 rate_limit（OAuth extra usage / 模型额度）。rust 槽测试应走 cli-hop，不应回退 Go HTTP。'
-      : '上游 429 rate_limit。'
+    message = wrapHop ? '上游返回 429 限流（OAuth 额外计费限制或当前模型额度耗尽）。' : '上游返回 429 限流。'
   }
   const slotBusy = /no free slot|slot_busy/i.test(blob)
   const wrapConn = /provider error:.*connection error|wrap_connection_error/i.test(blob)
@@ -1034,6 +1032,62 @@ async function postV1Loopback({
   }
 }
 
+export async function runVmCountTokensLoopback({ baseUrl, apiKey, vmId, body, timeoutMs = 45000 } = {}) {
+  const cleanBaseUrl = String(baseUrl || '').replace(/\/$/, '')
+  const cleanApiKey = String(apiKey || '').trim()
+  const cleanVmId = String(vmId || '').trim()
+  if (!cleanBaseUrl || !cleanApiKey || !cleanVmId) {
+    return {
+      ok: false,
+      status: 503,
+      body: { error: { code: 'missing_api_key', message: 'gateway loopback unavailable' } },
+      via: 'v1-loopback',
+    }
+  }
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), Math.min(Math.max(Number(timeoutMs) || 45000, 5000), 120000))
+  try {
+    const res = await freshLoopbackRequest(`${cleanBaseUrl}/v1/messages/count_tokens`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${cleanApiKey}`,
+        'x-api-key': cleanApiKey,
+        'x-kin-pin-vm': cleanVmId,
+        'x-kin-vm': cleanVmId,
+        'user-agent': 'kin-console-test/1.0',
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify(body || {}),
+      signal: ac.signal,
+    })
+    const status = Number(res.status) || 502
+    let parsed = null
+    try {
+      parsed = await res.json()
+    } catch {
+      const txt = await res.text().catch(() => '')
+      parsed = txt ? { error: { message: txt.slice(0, 500) } } : null
+    }
+    return { ok: status >= 200 && status < 300, status, body: parsed, via: 'v1-loopback' }
+  } catch (e) {
+    const aborted = ac.signal.aborted
+    return {
+      ok: false,
+      status: 502,
+      body: {
+        error: {
+          code: aborted ? 'aborted' : e?.cause?.code || e?.code || 'loopback_error',
+          message: aborted ? 'loopback /v1/messages/count_tokens timed out' : String(e?.message || e).slice(0, 300),
+        },
+      },
+      via: 'v1-loopback',
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 async function postV1Messages(opts) {
   return postV1Loopback({ ...opts, path: '/v1/messages' })
 }
@@ -1075,7 +1129,7 @@ export async function runVmTestChat(opts = {}) {
     return done({ ok: false, error: { code: 'vm_not_found', message: `vm not found: ${vmId}` }, log, duration_ms: 0 })
   }
 
-  push('info', `开始测试凭证槽 ${vm.name || vmId}`)
+  push('info', `开始测试账号实例 ${vm.name || vmId}`)
   push('info', `状态 running=${vm.status === 'running'} schedulable=${vm.schedulable !== false}`)
   const routing = loadRouting(projectRoot)
   const codex = isCodexVm(vm)
@@ -1085,7 +1139,7 @@ export async function runVmTestChat(opts = {}) {
   const cragVersion = dataplane === 'crag' ? resolveCragKernelVersion(vm, routing) : null
   const kernelRoute =
     dataplane === 'crag' && cragVersion === 'v2'
-      ? 'CRAG v2 原生 worker'
+      ? 'CRAG v2 原生内核'
       : dataplane === 'crag'
         ? 'CRAG（旧配置已退役）'
         : dataplane === 'cc'
@@ -1123,14 +1177,9 @@ export async function runVmTestChat(opts = {}) {
       duration_ms: Date.now() - started,
     })
   }
-  const unofficial =
-    !codex &&
-    (cliHop ||
-      opts.unofficial === true ||
-      credMode === 'setup-token' ||
-      credMode === 'official-setup-token' ||
-      credMode === 'apikey')
-
+  // Every Anthropic slot probe enters `/v1/messages` as plain gateway inbound (never spoofing
+  // `claude-cli` official headers or hardcoded `rewrite` system blocks) so the gateway always
+  // enforces the configured system/pool/slot prompt policy.
   const cliLayout = !codex && cliHop ? resolveCliSystemLayout(vm, routing) : null
   push(
     'info',
@@ -1141,16 +1190,14 @@ export async function runVmTestChat(opts = {}) {
             ? ` · ${kernelRoute}`
             : cliHop
               ? cliLayout === 'zero'
-                ? ' · cli-hop · 0注入'
+                ? ' · cli-hop · 零注入模式'
                 : ' · cli-hop · CLI 官方提示词'
-              : unofficial
-                ? ' · 非官方 inference 入站'
-                : ' · 官方 Claude Code 入站'
+              : ' · 网关统一提示词入站'
         }`,
   )
 
   if (!vm.proxy?.url && !vm.proxy?.host) {
-    push('error', '未绑定 SOCKS5，拒绝测试。请先绑代理，不要测无出口的旧槽。')
+    push('error', '当前实例未绑定 SOCKS5 代理，已拒绝测试，请先绑定代理后再试。')
     return done({
       ok: false,
       vm_id: vmId,
@@ -1277,35 +1324,19 @@ export async function runVmTestChat(opts = {}) {
   } else {
     const slot = slotTestIdentity(projectRoot, vm)
     identitySource = slot.identity_source || 'slot'
-    if (unofficial) {
-      inbound = {
-        model,
-        max_tokens: maxTokens,
-        stream: true,
-        temperature: 1,
-        thinking:
-          caps.requires_adaptive || caps.thinking_mode === 'adaptive_only'
-            ? { type: 'adaptive' }
-            : { type: 'disabled' },
-        messages: [{ role: 'user', content: prompt }],
-      }
-      headers = {
-        'user-agent': String(opts.userAgent || 'kin-console-test/1.0'),
-        'anthropic-version': '2023-06-01',
-        accept: 'text/event-stream',
-      }
-    } else {
-      ;({ inbound, headers } = buildVmTestInbound({
-        model,
-        prompt,
-        maxTokens,
-        sessionId: slot.sessionId,
-        deviceId: slot.deviceId,
-        accountUuid: slot.accountUuid,
-        identity: slot.identity,
-        rewrite: true,
-        personaMode: opts.personaMode || 'rewrite',
-      }))
+    inbound = {
+      model,
+      max_tokens: maxTokens,
+      stream: true,
+      temperature: 1,
+      thinking:
+        caps.requires_adaptive || caps.thinking_mode === 'adaptive_only' ? { type: 'adaptive' } : { type: 'disabled' },
+      messages: [{ role: 'user', content: prompt }],
+    }
+    headers = {
+      'user-agent': String(opts.userAgent || 'kin-console-test/1.0'),
+      'anthropic-version': '2023-06-01',
+      accept: 'text/event-stream',
     }
   }
 
@@ -1314,7 +1345,7 @@ export async function runVmTestChat(opts = {}) {
     'info',
     `入站 ua=${headers['user-agent'] || '—'} beta=${headers['anthropic-beta'] || '(none)'} identity=${identitySource}`,
   )
-  push('info', `loopback POST ${v1Path} pin=x-kin-vm:${vmId}（站点用户路径，不直调 worker）`)
+  push('info', `入站请求 POST ${v1Path}（定向实例 ${vmId}，经网关标准用户路径）`)
 
   const timeoutMs = Math.min(Math.max(Number(opts.timeoutMs) || 90000, 10000), 180000)
   let result
@@ -1391,13 +1422,13 @@ export async function runVmTestChat(opts = {}) {
     errObj = {
       ...errObj,
       code: 'setup_token_invalid',
-      message: `${errObj.message}。Setup Token 已按 inference 入站；上游仍 401 表示票已失效，请重新走官方 claude setup-token 导入。`,
+      message: `${errObj.message}。Setup Token 已按兼容认证方式发送；上游仍返回 401 表示凭证已失效，请重新运行官方 claude setup-token 并导入。`,
     }
   } else if (errObj && result?.status === 401 && credMode === 'apikey') {
     errObj = {
       ...errObj,
       code: 'apikey_invalid',
-      message: `${errObj.message}。Console Key 入站已去掉 oauth beta；上游仍 401 表示密钥无效。`,
+      message: `${errObj.message}。已按 Console API Key 方式校验；上游仍返回 401 表示密钥无效或已停用。`,
     }
   } else if (errObj && opts.nodePenalty && /pinned node \S+ is busy/i.test(errObj.message)) {
     // Rust reports every refused pin as NodeBusy; the slot is really in a scheduler cooldown.
@@ -1406,7 +1437,7 @@ export async function runVmTestChat(opts = {}) {
       ...errObj,
       type: 'api_error',
       code: 'node_cooldown',
-      message: `该槽位处于调度冷却（node_cooldown，原因 ${opts.nodePenalty.reason}），剩余约 ${Math.floor(leftSec / 60)} 分 ${leftSec % 60} 秒；不是并发泄漏或上游过载。可在槽位详情清除限制后重试。`,
+      message: `该实例处于调度冷却（node_cooldown，原因 ${opts.nodePenalty.reason}），剩余约 ${Math.floor(leftSec / 60)} 分 ${leftSec % 60} 秒；不是并发泄漏或上游过载。可在实例详情清除限制后重试。`,
       upstream_message: errObj.message,
     }
   } else if (errObj && credMode === 'codex' && looksLikeCodexUnauthorized(result)) {
@@ -1425,7 +1456,7 @@ export async function runVmTestChat(opts = {}) {
       'ok',
       `成功 status=${result.status} stop=${result.stop_reason || result.body?.stop_reason || '—'} ${duration}ms`,
     )
-    if (result.vm_id) push('info', `命中槽 ${result.vm_id}`)
+    if (result.vm_id) push('info', `命中实例 ${result.vm_id}`)
     if (text) push('content', text.slice(0, 2000))
     if (usage) {
       push(
@@ -1477,11 +1508,11 @@ export async function runVmTestChat(opts = {}) {
         ? 'openai_responses'
         : cliHop
           ? 'cli_hop_passthrough'
-          : unofficial
-            ? credMode === 'apikey'
-              ? 'unofficial_apikey'
-              : 'unofficial_setup_token'
-            : 'claude_code_official',
+          : credMode === 'apikey'
+            ? 'unofficial_apikey'
+            : credMode === 'setup-token' || credMode === 'official-setup-token'
+              ? 'unofficial_setup_token'
+              : 'unofficial_oauth',
       rewritten: Array.isArray(inbound?.system) && inbound.system.length >= 4,
       thinking: inbound?.thinking?.type || null,
       hit_vm: result?.vm_id || null,

@@ -20,10 +20,8 @@ import {
 import { createShopSupplier } from '../../src/lib/admin/crag-shop-supplier.mjs'
 import { deriveOrderReceipt, loadOrderReceiptKey } from '../../src/lib/admin/crag-shop-receipt.mjs'
 import { resolvePgConfig } from '../../src/lib/db/pg/config.mjs'
+import { applyPgMigrations } from '../../src/lib/db/pg/migrations-runner.mjs'
 import { createPgSyncDb } from '../../src/lib/db/pg/pg-sync-db.mjs'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
-import { createFrozenSqliteDatabase } from '../../scripts/seed-mock-sqlite.mjs'
-import { migrateSqliteToPostgres } from '../../scripts/migrate-sqlite-to-pg.mjs'
 import { checkCragLicense, cragTargetIds } from '../../src/lib/vm/crag-license.mjs'
 import { createCragSubscription } from '../../src/lib/vm/crag-subscription.mjs'
 import { cragSubscriptionPublicDirectory } from '../../src/lib/vm/crag-subscription-paths.mjs'
@@ -34,6 +32,9 @@ import {
   seedEncryptedPackage,
   signSubscriptionBytes,
 } from '../fixtures/crag-license.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { createFrozenSqliteDatabase } from '../../scripts/seed-mock-sqlite.mjs'
+import { migrateSqliteToPostgres } from '../../scripts/migrate-sqlite-to-pg.mjs'
 
 const PANEL = 'https://panel.example.test'
 const SHOP = 'https://www.vm2api.org'
@@ -47,6 +48,30 @@ const PERSON = { panelUser: 'alice', panelBuyerOwner: 'panel:alice-id' }
 const OTHER = { panelUser: 'bob', panelBuyerOwner: 'panel:bob-id', panelRole: 'admin' }
 const PILOT_TOKEN_FILE_ENV = 'VM2API_CRAG_SHOP_PILOT_TOKEN_FILE'
 
+async function openShopTestDb(t, prefix = 'crag_shop') {
+  const testDb = await openTestDatabase({ prefix })
+  const extraHandles = []
+  t.after(async () => {
+    for (const handle of extraHandles) {
+      try {
+        await handle.close()
+      } catch {}
+    }
+    await testDb.close()
+  })
+  return {
+    db: testDb.db,
+    pgPool: testDb.pgPool,
+    schemaUrl: testDb.schemaUrl,
+    async reopen() {
+      const next = await createPgSyncDb(resolvePgConfig({ connectionString: testDb.schemaUrl }))
+      next.engine = 'postgres'
+      extraHandles.push(next)
+      return next
+    },
+  }
+}
+
 test.beforeEach((t) => {
   const previous = process.env[PILOT_TOKEN_FILE_ENV]
   delete process.env[PILOT_TOKEN_FILE_ENV]
@@ -56,26 +81,35 @@ test.beforeEach((t) => {
   })
 })
 
-async function openShopDatabase(t) {
-  const isolated = await openTestDatabase({ prefix: 'crag_shop' })
-  let current = isolated.db
-  t.after(async () => {
-    if (current !== isolated.db) await current.close()
-    await isolated.close()
-  })
-  return {
-    get db() {
-      return current
-    },
-    schemaUrl: isolated.schemaUrl,
-    async reopen() {
-      await current.close()
-      current = await createPgSyncDb(resolvePgConfig({ connectionString: isolated.schemaUrl }))
-      current.engine = 'postgres'
-      return current
-    },
-  }
-}
+test('PG18 crag_shop_orders schema applies idempotently and preserves order activation defaults', async (t) => {
+  const { db, pgPool } = await openShopTestDb(t, 'crag_shop_mig')
+  db.prepare(`INSERT INTO crag_shop_orders (order_id, owner, request_id, sku, payment_method, reserved_at)
+    VALUES ('fixture-order', ?, 'fixture-request', 'quarter', 'alipay', 1)`).run(PERSON.panelBuyerOwner)
+  db.prepare(`INSERT INTO crag_shop_orders (order_id, owner, request_id, sku, payment_method, reserved_at,
+    activation_vm_id, activation_fingerprint, activation_phase, activation_attempts)
+    VALUES ('fixture-ready', ?, 'fixture-ready-req', 'quarter', 'alipay', 1, 'vm-ready', ?, 'redeemed', 2)`).run(
+    PERSON.panelBuyerOwner,
+    'a'.repeat(64),
+  )
+
+  assert.deepEqual(await applyPgMigrations(pgPool), [])
+
+  const saved = db.prepare("SELECT * FROM crag_shop_orders WHERE order_id = 'fixture-order'").get()
+  assert.equal(saved.owner, PERSON.panelBuyerOwner)
+  assert.equal(saved.activation_vm_id, null)
+  assert.equal(saved.activation_phase, 'waiting')
+  assert.equal(saved.activation_attempts, 0)
+  assert.equal(saved.dispatch_state, 'submitted')
+  assert.equal(saved.redemption_sha256, null)
+  assert.equal(saved.activation_error_code, null)
+  assert.equal(saved.activation_error_recovery, null)
+  assert.equal(saved.activation_request_id, null)
+
+  const ready = db.prepare("SELECT * FROM crag_shop_orders WHERE order_id = 'fixture-ready'").get()
+  assert.equal(ready.activation_vm_id, 'vm-ready')
+  assert.equal(ready.activation_phase, 'redeemed')
+  assert.equal(ready.activation_attempts, 2)
+})
 
 test('frozen SQLite orders retain owners and activation progress after PostgreSQL migration', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-migrations-'))
@@ -99,7 +133,7 @@ test('frozen SQLite orders retain owners and activation progress after PostgreSQ
   } finally {
     sqlite.close()
   }
-  const store = await openShopDatabase(t)
+  const store = await openShopTestDb(t)
   await migrateSqliteToPostgres({ sqlitePath, pgUrl: store.schemaUrl, verify: true })
   const db = await store.reopen()
   for (const legacy of [true, false]) {
@@ -212,7 +246,7 @@ test('supplier transport bounds, gateway pairing and response projection', async
   const valid = await supplier.create(row, PROOF)
   assert.deepEqual(valid.form, { url: ACTION, data: fields(id) })
   assert.equal('redemption_code' in valid.order, false)
-  const kpay = 'https://api.kpay.cc/epay/submit.php'
+  const kpay = 'https://api.kaipay.cn/epay/submit.php'
   reply = { ...order(id), url: kpay, data: fields(id) }
   assert.deepEqual((await supplier.create(row, PROOF)).form, { url: kpay, data: fields(id) })
   reply = {
@@ -245,8 +279,8 @@ test('supplier transport bounds, gateway pairing and response projection', async
     'https://0x7f000001/submit.php',
     'https://localhost/submit.php',
     'https://gateway.example.test/a/../submit.php',
-    'https://api.kpay.cc/epay%2Fredirect/submit.php',
-    'https://api.kpay.cc//epay/submit.php',
+    'https://api.kaipay.cn/epay%2Fredirect/submit.php',
+    'https://api.kaipay.cn//epay/submit.php',
   ]) {
     reply = { ...order(id), url, data: fields(id) }
     await assert.rejects(supplier.create(row, PROOF), { code: 'shop_invalid_reply' })
@@ -414,13 +448,14 @@ test('pilot credential authorizes checkout operations but is never sent with rec
   for (const secret of [token, PROOF]) assert.ok(!logged.includes(secret), 'no credential may reach the log')
 })
 
-test('PostgreSQL reservation survives restart; owners isolate retries, list, status and explicit claim', {
+test('SQLite reservation survives restart; owners isolate retries, list, status and explicit claim', {
   skip: process.platform !== 'linux',
 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-'))
-  const store = await openShopDatabase(t)
-  let db = store.db
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  let { db, reopen } = await openShopTestDb(t, 'crag_shop_res')
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
   const saved = new Map()
   let lostReply = true
   let status = 'pending'
@@ -514,7 +549,7 @@ test('PostgreSQL reservation survives restart; owners isolate retries, list, sta
   // supplier is unavailable. The replay below still needs this reservation, so only the
   // offer is asserted here; `fulfilled` refusing a cancel is asserted further down.
   assert.equal(listed.cancelable, true)
-  db = await store.reopen()
+  db = await reopen()
   handle = handler()
   const replay = await call(PERSON, 'POST', '/orders', INPUT)
   assert.equal(replay.data.order_id, id)
@@ -571,9 +606,10 @@ test('cancels an unsent reservation even while price verification is in flight, 
   timeout: 5000,
 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-cancel-'))
-  const store = await openShopDatabase(t)
-  const db = store.db
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { db } = await openShopTestDb(t, 'crag_shop_cancel')
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
   const began = Promise.withResolvers()
   const quote = Promise.withResolvers()
   const handler = createCragShopHandler({
@@ -637,9 +673,10 @@ test('cancels an unsent reservation even while price verification is in flight, 
 
 test('device checkout skips panel login, scopes orders to browser and host, and applies without exposing the code', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-device-shop-'))
-  const store = await openShopDatabase(t)
-  const db = store.db
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { db } = await openShopTestDb(t, 'crag_shop_dev')
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
   const deviceId = 'a'.repeat(64)
   let host = deviceId
   let created = 0
@@ -781,9 +818,10 @@ test('device checkout skips panel login, scopes orders to browser and host, and 
 
 test('a device order outlives its checkout cookie and is recoverable by its order id alone', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-device-reclaim-'))
-  const store = await openShopDatabase(t)
-  const db = store.db
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { db } = await openShopTestDb(t, 'crag_shop_reclaim')
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
   const deviceId = 'a'.repeat(64)
   const host = deviceId
   let status = 'pending'
@@ -923,9 +961,10 @@ test('a device order outlives its checkout cookie and is recoverable by its orde
 
 test('device order recovery projects only a matching durable redemption receipt, including after restart', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-device-recovery-'))
-  const store = await openShopDatabase(t)
-  let db = store.db
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  let { db, reopen } = await openShopTestDb(t, 'crag_shop_rec')
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
   const hostId = 'a'.repeat(64)
   const token = Buffer.alloc(32, 17).toString('base64url')
   const owner = `device:${createHash('sha256').update(`${hostId}:${token}`).digest('hex')}`
@@ -1023,7 +1062,7 @@ test('device order recovery projects only a matching durable redemption receipt,
   // The administrator finishes the same voucher via subscription recovery, then
   // the process exits before the shop gets a chance to project that confirmation.
   proof = true
-  db = await store.reopen()
+  db = await reopen()
   handler = makeHandler()
   assert.equal((await call('GET', `/orders/${id}`)).data.activation.state, 'active')
   assert.equal((await call('POST', `/orders/${id}/apply`)).data.activation.state, 'active')
@@ -1102,9 +1141,10 @@ test('device order package recovery converges through subscription recovery and 
   skip: process.platform !== 'linux',
 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-device-integrated-'))
-  const store = await openShopDatabase(t)
-  const db = store.db
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { db } = await openShopTestDb(t, 'crag_shop_pkg')
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
   const source = path.join(root, 'host-machine-id')
   fs.writeFileSync(source, randomBytes(16).toString('hex'), { mode: 0o600 })
   fs.mkdirSync(path.dirname(path.dirname(cragSubscriptionPublicDirectory(root))), { recursive: true, mode: 0o755 })
@@ -1191,13 +1231,14 @@ test('pinned fulfillment survives lost redeem and H2 bind replies without reappl
   skip: process.platform !== 'linux',
 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-auto-activation-'))
-  const store = await openShopDatabase(t)
-  let db = store.db
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  let { db, reopen } = await openShopTestDb(t, 'crag_shop_pin')
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
   const manualId = randomUUID()
   db.prepare(`INSERT INTO crag_shop_orders
     (order_id, owner, request_id, sku, payment_method, reserved_at, status, created_at, term, amount_minor, slot_limit)
-    VALUES (?, ?, 'legacy-id', 'quarter', 'alipay', 1, 'fulfilled', 1, '3m', 59900, 10)`).run(
+    VALUES (?, ?, 'legacy-id', 'quarter', 'alipay', 1, 'fulfilled', 1, '3m', 59900, '10')`).run(
     manualId,
     OTHER.panelBuyerOwner,
   )
@@ -1343,7 +1384,7 @@ test('pinned fulfillment survives lost redeem and H2 bind replies without reappl
   }
   const due = (id) => db.prepare('UPDATE crag_shop_orders SET activation_next_at = 1 WHERE order_id = ?').run(id)
   const restart = async () => {
-    db = await store.reopen()
+    db = await reopen()
     subscription = connect()
     handle = handler()
   }
@@ -1474,9 +1515,10 @@ test('pinned fulfillment survives lost redeem and H2 bind replies without reappl
 
 test('an unpaid checkout link closes once its payment window passes, unless the supplier took the money', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-expiry-'))
-  const store = await openShopDatabase(t)
-  const db = store.db
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { db } = await openShopTestDb(t, 'crag_shop_exp')
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
   let supplied = 'pending'
   let reads = 0
   const shop = createCragShopHandler({
@@ -1498,7 +1540,7 @@ test('an unpaid checkout link closes once its payment window passes, unless the 
   // no key means the key was lost, and minting a new one would strand their receipts.
   // These rows are inserted straight into the table, so seed the key before them.
   loadOrderReceiptKey(root, () => false)
-  // A reserved row carries no commerce columns; the schema requires them to be NULL.
+  // A reserved row carries no commerce columns; migration 057 requires them to be NULL.
   const reserve = (id, age) =>
     db
       .prepare(`INSERT INTO crag_shop_orders
@@ -1544,16 +1586,17 @@ test('an unpaid checkout link closes once its payment window passes, unless the 
   assert.equal(reads, before)
 })
 
-test('PostgreSQL enforces sanitized activation failure columns and pollActivation stops on terminal auth_forbidden without leaking secrets', {
+test('migration 067 enforces sanitized activation failure columns and pollActivation stops on terminal auth_forbidden without leaking secrets', {
   skip: process.platform !== 'linux',
 }, async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-auth-forbidden-'))
-  const store = await openShopDatabase(t)
-  const db = store.db
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { db } = await openShopTestDb(t, 'crag_shop_forbid')
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
   loadOrderReceiptKey(root, () => false)
 
-  // Verify PostgreSQL CHECK constraints on activation failure columns.
+  // Verify SQLite CHECK constraints directly on migration 067 columns.
   const checkOrderId = randomUUID()
   db.prepare(`INSERT INTO crag_shop_orders
     (order_id, owner, request_id, sku, payment_method, reserved_at, status, dispatch_state,
@@ -1832,9 +1875,10 @@ test('PostgreSQL enforces sanitized activation failure columns and pollActivatio
 
 test('direct-credit purchase injects host_id, auto-syncs host rights on fulfillment, and supports locked-price order renewal without renewalProof', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-direct-'))
-  const store = await openShopDatabase(t)
-  const db = store.db
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { db } = await openShopTestDb(t, 'crag_shop_direct')
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
   const hostId = 'd'.repeat(64)
   const sentQuotes = []
   const sentCreates = []
@@ -1985,9 +2029,10 @@ test('direct-credit purchase injects host_id, auto-syncs host rights on fulfillm
 
 test('Gemini shop supplier prefix, ACL, order/cache/expiry isolation, and direct-credit sync({ sync: true })', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-gemini-shop-'))
-  const store = await openShopDatabase(t)
-  const db = store.db
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { db } = await openShopTestDb(t, 'crag_shop_gem')
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
 
   // 1. Supplier pathPrefix validation & callback URL pairing
   assert.throws(() => createShopSupplier(globalThis.fetch, { pathPrefix: 'gemini' }))
@@ -2225,9 +2270,10 @@ test('Gemini shop supplier prefix, ACL, order/cache/expiry isolation, and direct
 
 test('reflectOrder tolerates omitted optional fields on resume and rejects conflicting values', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-reflect-'))
-  const store = await openShopDatabase(t)
-  const db = store.db
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { db } = await openShopTestDb(t, 'crag_shop_reflect')
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
   let resumeOrder = null
   const handle = createCragShopHandler({
     dataDir: root,
@@ -2310,9 +2356,10 @@ test('reflectOrder tolerates omitted optional fields on resume and rejects confl
 
 test('Gemini access pass catalog, status proxy, combined quote/order forwarding and 403/409 mapping', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-access-pass-'))
-  const store = await openShopDatabase(t)
-  const db = store.db
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const { db } = await openShopTestDb(t, 'crag_shop_pass')
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true })
+  })
 
   const GEMINI_BASE = '/api/panel/gemini/crag-shop'
   const hostId = 'd'.repeat(64)
@@ -2423,6 +2470,7 @@ test('Gemini access pass catalog, status proxy, combined quote/order forwarding 
     throw new Error(`unexpected url ${url}`)
   }
 
+  let hostIdAvailable = true
   const handler = createGeminiCragShopHandler({
     dataDir: root,
     publicBaseUrl: PANEL,
@@ -2430,7 +2478,11 @@ test('Gemini access pass catalog, status proxy, combined quote/order forwarding 
     json: (_, http, body) => ({ http, ...body }),
     readRawBody: (req) => req.raw,
     subscription: {
-      purchaseDeviceId: () => hostId,
+      purchaseDeviceId: () => {
+        if (!hostIdAvailable)
+          throw Object.assign(new Error('host id unreadable'), { code: 'crag_subscription_host_identity_unavailable' })
+        return hostId
+      },
       async status() {
         return { state: 'active' }
       },
@@ -2509,4 +2561,36 @@ test('Gemini access pass catalog, status proxy, combined quote/order forwarding 
   const dup = await call('POST', '/quote', { sku: 'access_pass' })
   assert.equal(dup.http, 409)
   assert.equal(dup.error.code, 'shop_access_pass_already_owned')
+
+  // 7. When local Gemini host identity is unreadable, access-pass status, quote, and order create
+  // surface 503 shop_device_unavailable instead of silently sending a hostless access-pass request.
+  hostIdAvailable = false
+  const stUnavailable = await call('GET', '/access-pass')
+  assert.equal(stUnavailable.http, 503)
+  assert.equal(stUnavailable.error.code, 'shop_device_unavailable')
+
+  const passQuoteUnavailable = await call('POST', '/quote', { sku: 'access_pass' })
+  assert.equal(passQuoteUnavailable.http, 503)
+  assert.equal(passQuoteUnavailable.error.code, 'shop_device_unavailable')
+
+  const comboQuoteUnavailable = await call('POST', '/quote', {
+    sku: 'custom',
+    slots: 1,
+    months: 1,
+    include_access_pass: true,
+  })
+  assert.equal(comboQuoteUnavailable.http, 503)
+  assert.equal(comboQuoteUnavailable.error.code, 'shop_device_unavailable')
+
+  const comboOrderUnavailable = await call('POST', '/orders', {
+    sku: 'custom',
+    slots: 1,
+    months: 1,
+    include_access_pass: true,
+    payment_method: 'alipay',
+    request_id: 'combo-req-unavailable-host',
+    expected_amount_minor: 12000,
+  })
+  assert.equal(comboOrderUnavailable.http, 503)
+  assert.equal(comboOrderUnavailable.error.code, 'shop_device_unavailable')
 })

@@ -17,7 +17,7 @@
 1. 旧 fork SQLite schema 仅到 080，不能仅因宿主存在 migrations 目录就使用它追平到 084。只有存在 084 和旧 `createDatabase` 入口的宿主源码可用；否则在停服前准备上游冻结 `v1.5.160` 镜像进行离线追平。
 2. 迁移助手下载日志改写 stderr，避免 command substitution 得到错误路径。fork `--keep-sqlite` 未指定可用旧版本时保留已有安装，不选择不存在的 fork `v1.5.160` 或浮动 latest。
 3. 版本比较识别本地 `-nekocloud.N` 后缀，外部升级目标仍限制为上游正式标签。
-4. PostgreSQL 会话写回保持同 key 操作顺序，批量删除等待在途写入，避免旧 upsert 覆盖新绑定或越过删除后复活。异步 PG/Redis 读取使用可失效的在途 token，避免旧结果覆盖新的绑定或删除。增加确定性竞态回归与真实 PostgreSQL 重连验证。
+4. 当时增加 PostgreSQL 会话写入队列及可失效的读取 token。后续审查确认这些增量只作用于旧有状态 StickyRouter，而生产唯一构造入口已使用 `stateless: true`；已恢复上游实现，并只删除这些增量的专属竞态测试，保留原有 PostgreSQL 重连与异步持久化测试。详见[定制清理记录](cleanup-obsolete-customizations.md)。
 5. 上游部分已改测试仍依赖被移除的 SQLite 运行时或同步写入。改为隔离 PostgreSQL schema、异步 hydrate/flush 与真实重连；旧 SQLite 仅保留在离线迁移 fixture。同步调整新版三账号重试上限、Rust 额度限制、官方 CLI 身份与 JEV 会话阻断测试，保留业务约束断言。
 
 ## 验证
