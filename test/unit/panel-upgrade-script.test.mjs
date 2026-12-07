@@ -14,23 +14,63 @@ const FAKE_DOCKER = String.raw`#!/usr/bin/env node
 const fs = require('node:fs')
 const { spawnSync } = require('node:child_process')
 const args = process.argv.slice(2)
-const recorded = [...args, '--compose-file-env', process.env.COMPOSE_FILE || '']
+const release = process.env.TEST_RELEASE || 'v1.2.7'
+const recorded = [...args]
 if (process.env.DOCKER_DEFAULT_PLATFORM) {
   recorded.push('--docker-default-platform', process.env.DOCKER_DEFAULT_PLATFORM)
 }
 fs.appendFileSync(process.env.TEST_LOG, JSON.stringify(recorded) + '\n')
 if (args[0] === 'compose') {
+  const envFiles = args.filter((_,i) => args[i-1] === '--env-file')
+  if (!envFiles.length) envFiles.push('.env')
+  const inputs = envFiles.flatMap(f => fs.readFileSync(f,'utf8').split('\n')).reverse()
+  const setting = key => {
+    const line = inputs.find(s => new RegExp('^\\s*(?:export\\s+)?'+key+'\\s*=').test(s))
+    return line ? line.slice(line.indexOf('=')+1).trim().replace(/^["']|["']$/g, '') : ''
+  }
+  if (args.includes('--environment')) {
+    if (process.env.FAIL_DB_CONFIG === '1') process.exit(1)
+    // Output from Compose's interpolation environment, before service defaults.
+    console.log(process.env.RESOLVED_DB_SETTINGS || '')
+    console.log('VM2API_IMAGE=' + setting('VM2API_IMAGE'))
+    process.exit(0)
+  }
   if (args.includes('build') && process.env.FAIL_BUILD === '1') process.exit(1)
+  if (args.includes('build') && process.env.STAGE_DURING_BUILD === '1') {
+    fs.writeFileSync('docker-compose.build.yml', 'old compose\n')
+    const staged = spawnSync('git', ['add', 'docker-compose.build.yml'])
+    process.exit(staged.status === 0 ? 1 : 2)
+  }
+  if (args.includes('pull') && process.env.FAIL_PULL === '1') process.exit(1)
+  if (args.includes('pull') && process.env.EXPECT_PULL_TAG && process.env.VM2API_IMAGE_TAG !== process.env.EXPECT_PULL_TAG) process.exit(1)
+  if (args.includes('pull') && process.env.EXPECT_PULL_IMAGE && process.env.VM2API_IMAGE !== process.env.EXPECT_PULL_IMAGE) process.exit(1)
+  if (args.includes('pull') && process.env.EXPECT_NO_IMAGE_OVERRIDE === '1' && process.env.VM2API_IMAGE) process.exit(1)
+  if (args.includes('up') && process.env.VM2API_IMAGE_TAG && process.env.FAIL_UP === '1') {
+    if (process.env.PARTIAL_UP === '1') {
+      fs.writeFileSync(process.env.CONTAINER_ID, 'new-id')
+      if (process.env.STALE_BACKEND !== '1') fs.writeFileSync(process.env.BOOT_VERSION, release)
+    }
+    process.exit(1)
+  }
+  if ((args.includes('config') || (args.includes('up') && process.env.VM2API_IMAGE_TAG)) && process.env.EXPECT_TARGET_TAG && process.env.VM2API_IMAGE_TAG !== process.env.EXPECT_TARGET_TAG) process.exit(1)
+  if ((args.includes('config') || (args.includes('up') && process.env.VM2API_IMAGE_TAG)) && process.env.EXPECT_TARGET_IMAGE && process.env.VM2API_IMAGE !== process.env.EXPECT_TARGET_IMAGE) process.exit(1)
   if (args.includes('config')) {
     if (process.env.FAIL_CONFIG === '1') process.exit(1)
     const volumes = process.env.HAS_CRAG_BIND === '1' ? [{ target: '/run/crag-host-machine-id' }] : []
-    console.log(JSON.stringify({ services: { vm2api: { volumes } } }))
+    const image = process.env.PINNED_IMAGE || (process.env.VM2API_IMAGE || setting('VM2API_IMAGE') || 'test/vm2api') + ':' + (process.env.VM2API_IMAGE_TAG || setting('VM2API_IMAGE_TAG'))
+    const environment = Object.fromEntries((process.env.RESOLVED_DB_SETTINGS || '').split('\n').filter(s => s.includes('=')).map(s => [s.slice(0, s.indexOf('=')), s.slice(s.indexOf('=')+1)]))
+    if (process.env.OVERRIDE_DRIVER) environment.VM2API_DB_DRIVER = process.env.OVERRIDE_DRIVER
+    console.log(JSON.stringify({ services: { vm2api: { volumes, image, environment } } }))
   }
-  if (args.includes('up') && process.env.STALE_BACKEND !== '1') {
-    fs.writeFileSync(process.env.BOOT_VERSION, 'v1.2.7')
+  if (args.includes('up') && process.env.SAME_CONTAINER !== '1') {
+    fs.writeFileSync(process.env.CONTAINER_ID, 'new-id')
+    if (process.env.STALE_BACKEND !== '1') fs.writeFileSync(process.env.BOOT_VERSION, release)
   }
+} else if (args[0] === 'image' && args[1] === 'inspect') {
+  console.log(release)
 } else if (args[0] === 'inspect') {
-  console.log(process.env.SAME_CONTAINER === '1' ? 'old-id' : 'new-id')
+  if (args.includes('{{.Image}}')) console.log(fs.readFileSync(process.env.BOOT_VERSION, 'utf8'))
+  else console.log(fs.readFileSync(process.env.CONTAINER_ID, 'utf8'))
 } else if (args[0] === 'exec') {
   const interactive = args[1] === '-i'
   const fullCmd = args.slice(interactive ? 3 : 2)
@@ -53,17 +93,41 @@ if (args[0] === 'compose') {
 } else { process.exit(2) }
 `
 
-async function runUpgrade({ source = true, arch = 'amd64', override, env = {} } = {}) {
+async function runUpgrade({
+  source = true,
+  arch = 'amd64',
+  override,
+  env = {},
+  initialEnv,
+  linkedEnv = false,
+  envDirectoryChange,
+  sqlite = false,
+  cleanRouting = false,
+  conflictingCompose = false,
+  projectEnvFiles = [],
+  tag = 'v1.2.7',
+} = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-upgrade space-'))
   const bin = path.join(root, 'fake-bin')
   const log = path.join(root, 'calls.jsonl')
   const bootVersion = path.join(root, 'boot-version')
+  const containerId = path.join(root, 'container-id')
   const server = http.createServer((req, res) => {
     res.setHeader('Content-Type', 'application/json')
     if (req.url === '/health') {
       res.end('{"status":"ok"}')
     } else if (req.url === '/api/panel/version' && req.headers.authorization === 'Bearer test-key') {
-      res.end(JSON.stringify({ ok: true, data: { current_tag: fs.readFileSync(bootVersion, 'utf8') } }))
+      const reported = fs.readFileSync(bootVersion, 'utf8')
+      if (env.VERSION_UNAVAILABLE && reported === tag) return res.writeHead(503).end('{}')
+      res.end(
+        JSON.stringify({
+          ok: true,
+          data: {
+            current_tag: env.LEGACY_VERSION_FIELD ? '' : reported,
+            current: reported.slice(1),
+          },
+        }),
+      )
     } else if (req.url === '/api/panel/vms' && req.headers.authorization === 'Bearer test-key') {
       res.end(
         JSON.stringify({
@@ -75,7 +139,7 @@ async function runUpgrade({ source = true, arch = 'amd64', override, env = {} } 
         }),
       )
     } else if (req.url === '/api/panel/vms/vm-01' && req.headers.authorization === 'Bearer test-key') {
-      const upgraded = fs.readFileSync(bootVersion, 'utf8') === 'v1.2.7'
+      const upgraded = fs.readFileSync(bootVersion, 'utf8') === tag
       const broken = env.PREEXISTING_SLOT_FAILURE === '1' || (upgraded && env.BROKEN_SLOT === '1')
       res.end(
         JSON.stringify({
@@ -100,27 +164,89 @@ async function runUpgrade({ source = true, arch = 'amd64', override, env = {} } 
   try {
     fs.mkdirSync(bin)
     fs.writeFileSync(path.join(bin, 'docker'), FAKE_DOCKER, { mode: 0o755 })
+    const realGit = (await exec('sh', ['-c', 'command -v git'])).stdout.trim()
+    const git = (...args) => exec(realGit, ['-C', root, ...args])
     fs.writeFileSync(
       path.join(bin, 'git'),
-      '#!/usr/bin/env node\n' +
-        'if (process.argv[2] === "checkout") {\n' +
-        '  const fs = require("node:fs");\n' +
-        '  fs.writeFileSync("src/config/routing.json", "release defaults\\n");\n' +
-        '  fs.writeFileSync("src/config/claude-code-spec.json", JSON.stringify({ claude_version: "2.1.337" }) + "\\n");\n' +
-        '}\n',
+      `#!/usr/bin/env node
+const args = process.argv.slice(2)
+require('node:fs').appendFileSync(process.env.TEST_LOG, JSON.stringify(['git', ...args])+'\\n')
+const r = require('node:child_process').spawnSync(${JSON.stringify(realGit)}, args, {stdio:'inherit'})
+process.exit(r.status ?? 1)
+`,
       { mode: 0o755 },
     )
     fs.writeFileSync(path.join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
     fs.writeFileSync(path.join(root, 'VERSION'), '1.2.6\n')
     fs.writeFileSync(bootVersion, 'v1.2.6')
-    fs.writeFileSync(path.join(root, '.env'), 'VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.2.6\n')
+    fs.writeFileSync(containerId, 'old-id')
+    if (linkedEnv) {
+      fs.mkdirSync(path.join(root, 'config'))
+      fs.writeFileSync(path.join(root, 'config/production.env'), '', { mode: 0o640 })
+      fs.symlinkSync('config/production.env', path.join(root, '.env'))
+      fs.writeFileSync(path.join(root, '.env.bak'), 'existing operator backup\n')
+    }
+    fs.writeFileSync(path.join(root, '.env'), initialEnv ?? 'VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.2.6\n')
+    if (envDirectoryChange) {
+      for (const dir of ['profiles', 'tenant one', 'tenant two']) fs.mkdirSync(path.join(root, dir))
+      fs.symlinkSync('profiles/current', path.join(root, 'active'))
+      fs.symlinkSync('../tenant one', path.join(root, 'profiles/current'))
+      fs.writeFileSync(path.join(root, 'tenant two/production.env'), 'TENANT=two\n')
+    }
+    for (const [file, content] of projectEnvFiles) fs.writeFileSync(path.join(root, file), content)
+    if (sqlite) {
+      fs.mkdirSync(path.join(root, 'data'), { recursive: true })
+      fs.writeFileSync(path.join(root, 'data/kin.db'), 'sqlite-placeholder')
+    }
     fs.mkdirSync(path.join(root, 'src/config'), { recursive: true })
     fs.writeFileSync(path.join(root, 'src/config/routing.json'), 'operator config\n')
     fs.writeFileSync(
       path.join(root, 'src/config/claude-code-spec.json'),
       JSON.stringify({ claude_version: '2.1.321' }) + '\n',
     )
-    if (source) fs.mkdirSync(path.join(root, '.git'))
+    fs.writeFileSync(path.join(root, 'src/config/agy-acp-spec.json'), 'old Gemini protocol\n')
+    fs.writeFileSync(path.join(root, 'docker-compose.build.yml'), 'old compose\n')
+    if (source) {
+      await git('init', '-b', 'production')
+      await git('config', 'user.name', 'panel fixture')
+      await git('config', 'user.email', 'panel@example.invalid')
+      await git(
+        'config',
+        'url.' + root + '.insteadOf',
+        'https://github.com/' + (env.VM2API_GITHUB_REPO || 'DNAlec/vm2api') + '.git',
+      )
+      fs.writeFileSync(path.join(root, 'src/config/routing.json'), 'old routing defaults\n')
+      fs.writeFileSync(path.join(root, '.dockerignore'), '*.md\n')
+      fs.writeFileSync(path.join(root, 'Dockerfile'), 'FROM scratch\n')
+      await git('add', '--', 'src/config', 'docker-compose.build.yml', '.dockerignore', 'VERSION')
+      if (envDirectoryChange) await git('add', '--', 'active', 'profiles', 'tenant one', 'tenant two')
+      await git('commit', '-m', 'old release')
+      await git('checkout', '--detach')
+      fs.writeFileSync(path.join(root, 'VERSION'), tag.slice(1) + '\n')
+      fs.writeFileSync(path.join(root, 'src/config/claude-code-spec.json'), '{"claude_version":"2.1.337"}\n')
+      fs.writeFileSync(path.join(root, 'src/config/agy-acp-spec.json'), 'new Gemini protocol\n')
+      fs.writeFileSync(path.join(root, 'docker-compose.build.yml'), 'new compose\n')
+      if (envDirectoryChange === 'redirect') {
+        fs.unlinkSync(path.join(root, 'profiles/current'))
+        fs.symlinkSync('../tenant two', path.join(root, 'profiles/current'))
+      } else if (envDirectoryChange === 'content') {
+        fs.writeFileSync(path.join(root, 'tenant one/production.env'), 'TENANT=new\n')
+      }
+      if (cleanRouting) fs.writeFileSync(path.join(root, 'src/config/routing.json'), 'new routing defaults\n')
+      await git('commit', '-am', 'new release')
+      await git('tag', tag)
+      await git('checkout', 'production')
+      if (!cleanRouting) fs.writeFileSync(path.join(root, 'src/config/routing.json'), 'operator config\n')
+      if (conflictingCompose) {
+        fs.writeFileSync(
+          path.join(root, 'docker-compose.build.yml'),
+          conflictingCompose === 'matches-target' ? 'new compose\n' : 'operator staged\n',
+        )
+        await git('add', '--', 'docker-compose.build.yml')
+        if (conflictingCompose !== 'matches-target')
+          fs.writeFileSync(path.join(root, 'docker-compose.build.yml'), 'operator unstaged\n')
+      }
+    }
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
     const args = [
       script,
@@ -128,8 +254,9 @@ async function runUpgrade({ source = true, arch = 'amd64', override, env = {} } 
       'custom-stack',
       'custom-control',
       'old-id',
-      'v1.2.7',
+      tag,
       arch,
+      ...projectEnvFiles.flatMap(([file]) => ['--env-file', path.join(root, file)]),
       path.join(root, 'docker-compose.yml'),
       path.join(root, override || 'docker-compose.override.yml'),
     ]
@@ -140,8 +267,11 @@ async function runUpgrade({ source = true, arch = 'amd64', override, env = {} } 
           env: {
             ...process.env,
             PATH: `${bin}:${process.env.PATH}`,
+            GIT_CONFIG_GLOBAL: path.join(root, 'gitconfig'),
             TEST_LOG: log,
             BOOT_VERSION: bootVersion,
+            CONTAINER_ID: containerId,
+            TEST_RELEASE: tag,
             PORT: String(server.address().port),
             VM2API_API_KEY: 'test-key',
             // The probe paces itself to `KIN_RATE_REFILL` requests per second,
@@ -163,7 +293,19 @@ async function runUpgrade({ source = true, arch = 'amd64', override, env = {} } 
       root,
       calls: fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(JSON.parse) : [],
       env: fs.readFileSync(path.join(root, '.env'), 'utf8'),
+      projectEnv: projectEnvFiles.map(([file]) => fs.readFileSync(path.join(root, file), 'utf8')),
       version: fs.readFileSync(path.join(root, 'VERSION'), 'utf8'),
+      isLinkedEnv: fs.lstatSync(path.join(root, '.env')).isSymbolicLink(),
+      envBackup: linkedEnv ? fs.readFileSync(path.join(root, '.env.bak'), 'utf8') : null,
+      envTarget: linkedEnv ? fs.readFileSync(path.join(root, 'config/production.env'), 'utf8') : null,
+      envMode: fs.statSync(path.join(root, '.env')).mode & 0o777,
+      head: source ? (await git('rev-parse', '--abbrev-ref', 'HEAD')).stdout.trim() : null,
+      composeWork: fs.readFileSync(path.join(root, 'docker-compose.build.yml'), 'utf8'),
+      composeIndex: source ? (await git('show', ':docker-compose.build.yml')).stdout : null,
+      agySpec: fs.readFileSync(path.join(root, 'src/config/agy-acp-spec.json'), 'utf8'),
+      ignore: source ? fs.readFileSync(path.join(root, '.dockerignore'), 'utf8') : null,
+      temporaryIgnore: fs.existsSync(path.join(root, 'Dockerfile.dockerignore')),
+      bootVersion: fs.readFileSync(bootVersion, 'utf8'),
       routing: fs.readFileSync(path.join(root, 'src/config/routing.json'), 'utf8'),
       claudeCodeSpec: fs.existsSync(path.join(root, 'src/config/claude-code-spec.json'))
         ? fs.readFileSync(path.join(root, 'src/config/claude-code-spec.json'), 'utf8')
@@ -183,9 +325,13 @@ test('source upgrade builds the backend, preserves overrides, recreates it, and 
   const result = await runUpgrade()
   assert.equal(result.code, 0, result.stderr)
   const build = result.calls.find((args) => args.includes('build'))
-  assert.match(
-    build.at(-1),
-    new RegExp(`${result.root}/docker-compose.override.yml:${result.root}/docker-compose.build.yml`),
+  assert.deepEqual(
+    build.filter((file, i) => build[i - 1] === '-f'),
+    [
+      path.join(result.root, 'docker-compose.yml'),
+      path.join(result.root, 'docker-compose.override.yml'),
+      path.join(result.root, 'docker-compose.build.yml'),
+    ],
   )
   assert.ok(build.includes('--project-name'))
   assert.ok(build.includes('custom-stack'))
@@ -194,6 +340,20 @@ test('source upgrade builds the backend, preserves overrides, recreates it, and 
   assert.ok(up.includes('--no-deps'))
   assert.ok(up.includes('vm2api'))
   assert.ok(result.calls.some((args) => args[0] === 'exec'))
+  assert.ok(
+    result.calls.some(
+      (args) =>
+        args[0] === 'git' &&
+        args[1] === 'fetch' &&
+        args.includes('https://github.com/DNAlec/vm2api.git') &&
+        args.includes('refs/tags/v1.2.7'),
+    ),
+  )
+  assert.ok(
+    result.calls.some(
+      (args) => args[0] === 'git' && args[1] === 'checkout' && args.includes('--detach') && !args.includes('-f'),
+    ),
+  )
   assert.match(result.stdout, /restarted and verified at v1\.2\.7/)
   assert.match(result.env, /VM2API_ADMIN_PASSWORD=keep-me/)
   assert.equal(result.routing, 'operator config\n', 'release checkout must preserve live routing config')
@@ -203,20 +363,91 @@ test('failed backend build never replaces the running control plane', async () =
   const result = await runUpgrade({ env: { FAIL_BUILD: '1' } })
   assert.equal(result.code, 1)
   assert.ok(!result.calls.some((args) => args.includes('up')))
+  assert.equal(result.head, 'production')
+  assert.equal(result.version, '1.2.6\n')
+  assert.equal(result.routing, 'operator config\n')
+  assert.equal(result.agySpec, 'old Gemini protocol\n')
+  assert.equal(result.ignore, '*.md\n')
+  assert.equal(result.temporaryIgnore, false)
+})
+
+test('conflicting source checkout preserves both staged and unstaged Compose edits', async () => {
+  const result = await runUpgrade({ conflictingCompose: true })
+  assert.equal(result.code, 1, result.stderr)
+  assert.equal(result.head, 'production')
+  assert.equal(result.version, '1.2.6\n')
+  assert.equal(result.composeWork, 'operator unstaged\n')
+  assert.equal(result.composeIndex, 'operator staged\n')
+  assert.ok(!result.calls.some((args) => args.includes('build') || args.includes('up')))
+})
+
+test('a failed build keeps edits staged while the target was checked out', async () => {
+  const result = await runUpgrade({ env: { STAGE_DURING_BUILD: '1' } })
+  assert.equal(result.code, 1, result.stderr)
+  assert.match(result.stderr, /Rollback would consume a staged change/)
+  assert.equal(result.head, 'HEAD')
+  assert.equal(result.composeIndex, 'old compose\n')
+  assert.ok(!result.calls.some((args) => args.includes('up')))
+})
+
+test('checkout refuses to consume a staged edit already identical to the release', async () => {
+  const result = await runUpgrade({ conflictingCompose: 'matches-target' })
+  assert.equal(result.code, 1, result.stderr)
+  assert.equal(result.head, 'production')
+  assert.equal(result.version, '1.2.6\n')
+  assert.equal(result.composeWork, 'new compose\n')
+  assert.equal(result.composeIndex, 'new compose\n')
+  assert.ok(!result.calls.some((args) => args.includes('build') || args.includes('up')))
+})
+
+test('clean release defaults and bundled Gemini protocol advance with the tag', async () => {
+  const result = await runUpgrade({ cleanRouting: true })
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(result.routing, 'new routing defaults\n')
+  assert.equal(result.agySpec, 'new Gemini protocol\n')
+  assert.equal(result.ignore, '*.md\n')
+  assert.equal(result.temporaryIgnore, false)
+})
+
+test('source checkout preserves the configuration selected through a chain of directory symlinks', async () => {
+  const projectEnvFiles = [['active/production.env', 'TENANT=one\n']]
+  for (const change of ['redirect', 'content', 'unchanged']) {
+    const result = await runUpgrade({ projectEnvFiles, envDirectoryChange: change })
+    if (change === 'unchanged') {
+      assert.equal(result.code, 0, result.stderr)
+      assert.equal(result.bootVersion, 'v1.2.7')
+    } else {
+      assert.equal(result.code, 1, result.stderr)
+      assert.match(result.stderr, /changes an active Compose environment file/)
+      assert.equal(result.head, 'production')
+      assert.ok(!result.calls.some((args) => args.includes('build') || args.includes('up')))
+    }
+    assert.deepEqual(result.projectEnv, ['TENANT=one\n'])
+  }
 })
 
 test('unchanged container ID cannot be reported as a successful restart', async () => {
   const result = await runUpgrade({ env: { SAME_CONTAINER: '1' } })
   assert.equal(result.code, 1)
   assert.match(result.stderr, /did not replace/)
+  assert.equal(result.head, 'production')
+  assert.equal(result.version, '1.2.6\n')
   assert.ok(!result.calls.some((args) => args[0] === 'exec' && args.includes('verify')))
 })
 
-test('a healthy but stale backend is an upgrade failure', async () => {
-  const result = await runUpgrade({ source: false, env: { STALE_BACKEND: '1' } })
+test('recreating a healthy but pinned old backend never records the requested release', async () => {
+  const result = await runUpgrade({ source: false, env: { STALE_BACKEND: '1', PINNED_IMAGE: 'test/vm2api:v1.2.6' } })
   assert.equal(result.code, 1)
   assert.match(result.stderr, /did not become healthy at v1\.2\.7/)
-  assert.equal(result.version, '1.2.6\n', 'do not advance the host VERSION on failure')
+  assert.equal(result.version, '1.2.6\n')
+  assert.match(result.env, /^VM2API_IMAGE_TAG=v1\.2\.6$/m)
+  assert.doesNotMatch(result.env, /^VM2API_IMAGE=/m)
+})
+
+test('an older fork API confirms its exact release through current when current_tag is empty', async () => {
+  const result = await runUpgrade({ source: false, tag: 'v1.5.074-nekocloud.1', env: { LEGACY_VERSION_FIELD: '1' } })
+  assert.equal(result.code, 0, result.stderr)
+  assert.equal(result.version, '1.5.074-nekocloud.1\n')
 })
 
 test('a new backend version with broken kernel auth cannot report upgrade success', async () => {
@@ -224,7 +455,8 @@ test('a new backend version with broken kernel auth cannot report upgrade succes
   assert.equal(result.code, 1)
   assert.match(result.stdout, /Recording healthy slot kernels before upgrade: \["vm-01"\]/)
   assert.match(result.stderr, /Previously healthy slot vm-01 failed kernel verification/)
-  assert.equal(result.version, '1.2.6\n')
+  assert.equal(result.version, '1.2.7\n')
+  assert.equal(result.bootVersion, 'v1.2.7')
 })
 
 test('busy but healthy kernels survive upgrade verification', async () => {
@@ -248,9 +480,19 @@ test('empty installations and already unhealthy slots do not become false upgrad
 })
 
 test('image upgrade pulls the pinned ARM64 release and records VERSION only after verification', async () => {
-  const result = await runUpgrade({ source: false, arch: 'arm64' })
+  const result = await runUpgrade({
+    source: false,
+    arch: 'arm64',
+    env: {
+      EXPECT_PULL_TAG: 'v1.2.7-arm64',
+      EXPECT_PULL_IMAGE: 'ghcr.io/dnalec/vm2api',
+      EXPECT_TARGET_TAG: 'v1.2.7-arm64',
+      EXPECT_TARGET_IMAGE: 'ghcr.io/dnalec/vm2api',
+    },
+  })
   assert.equal(result.code, 0, result.stderr)
   assert.match(result.env, /VM2API_IMAGE_TAG=v1\.2\.7-arm64/)
+  assert.match(result.env, /^VM2API_IMAGE=ghcr\.io\/dnalec\/vm2api$/m)
   assert.match(result.env, /VM2API_ADMIN_PASSWORD=keep-me/)
   assert.ok(result.calls.some((args) => args.includes('pull')))
   assert.ok(!result.calls.some((args) => args.includes('build')))
@@ -263,11 +505,46 @@ test('image upgrade pulls the pinned ARM64 release and records VERSION only afte
   )
   assert.match(overlay.content, /create_host_path: false/)
   const up = result.calls.find((args) => args.includes('up'))
-  assert.deepEqual(up.at(-1).split(':'), [
-    path.join(result.root, 'docker-compose.yml'),
-    path.join(result.root, 'docker-compose.override.yml'),
-    path.join(result.root, overlay.file),
-  ])
+  assert.deepEqual(
+    up.filter((file, i) => up[i - 1] === '-f'),
+    [
+      path.join(result.root, 'docker-compose.yml'),
+      path.join(result.root, 'docker-compose.override.yml'),
+      path.join(result.root, overlay.file),
+    ],
+  )
+})
+
+test('failed image pull preserves the installed image tag', async () => {
+  const result = await runUpgrade({
+    source: false,
+    env: { FAIL_PULL: '1', EXPECT_PULL_TAG: 'v1.2.7', EXPECT_PULL_IMAGE: 'ghcr.io/dnalec/vm2api' },
+  })
+  assert.equal(result.code, 1)
+  assert.match(result.env, /^VM2API_IMAGE_TAG=v1\.2\.6$/m)
+  assert.doesNotMatch(result.env, /^VM2API_IMAGE=/m)
+  assert.ok(!result.calls.some((args) => args.includes('up')))
+})
+
+test('empty image repository selects the fork image case-insensitively only after a successful pull', async () => {
+  const initialEnv = 'VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.2.6\nVM2API_IMAGE=""\n'
+  const env = { VM2API_GITHUB_REPO: 'dnalec/vm2api', EXPECT_PULL_IMAGE: 'ghcr.io/dnalec/vm2api' }
+  const failed = await runUpgrade({ source: false, initialEnv, env: { ...env, FAIL_PULL: '1' } })
+  assert.equal(failed.code, 1)
+  assert.equal(failed.env, initialEnv)
+  const success = await runUpgrade({ source: false, initialEnv, env })
+  assert.equal(success.code, 0, success.stderr)
+  assert.match(success.env, /^VM2API_IMAGE=ghcr\.io\/dnalec\/vm2api$/m)
+})
+
+test('image upgrade preserves an explicitly configured image repository', async () => {
+  const result = await runUpgrade({
+    source: false,
+    initialEnv: 'VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.2.6\nVM2API_IMAGE=registry.example/mirror\n',
+    env: { EXPECT_NO_IMAGE_OVERRIDE: '1' },
+  })
+  assert.equal(result.code, 0, result.stderr)
+  assert.match(result.env, /^VM2API_IMAGE=registry\.example\/mirror$/m)
 })
 
 test('image upgrade preserves an existing CRAG machine ID mount and stops on unreadable Compose config', async () => {
@@ -277,8 +554,47 @@ test('image upgrade preserves an existing CRAG machine ID mount and stops on unr
 
   const unreadable = await runUpgrade({ source: false, env: { FAIL_CONFIG: '1' } })
   assert.equal(unreadable.code, 1)
+  assert.equal(unreadable.env, 'VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.2.6\n')
   assert.ok(!unreadable.calls.some((args) => args.includes('up')))
   assert.deepEqual(unreadable.cragOverlays, [])
+})
+
+test('failed container recreation leaves the installed image settings unchanged', async () => {
+  const initialEnv = 'VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.2.6\n'
+  for (const env of [{ FAIL_UP: '1' }, { SAME_CONTAINER: '1' }]) {
+    const result = await runUpgrade({ source: false, initialEnv, env })
+    assert.equal(result.code, 1)
+    assert.equal(result.env, initialEnv)
+    assert.equal(result.version, '1.2.6\n')
+    assert.equal(result.bootVersion, 'v1.2.6')
+  }
+})
+
+test('a partially failed compose up records the replacement image that is still running', async () => {
+  const result = await runUpgrade({ source: false, env: { FAIL_UP: '1', PARTIAL_UP: '1' } })
+  assert.equal(result.code, 1)
+  assert.match(result.stderr, /failed after container replacement/)
+  assert.equal(result.bootVersion, 'v1.2.7')
+  assert.match(result.env, /^VM2API_IMAGE_TAG=v1\.2\.7$/m)
+  assert.equal(result.version, '1.2.7\n')
+})
+
+test('image identity alone records the new image settings but never an unverified VERSION', async () => {
+  const result = await runUpgrade({ source: false, env: { FAIL_UP: '1', PARTIAL_UP: '1', VERSION_UNAVAILABLE: '1' } })
+  assert.equal(result.code, 1)
+  assert.match(result.env, /^VM2API_IMAGE_TAG=v1\.2\.7$/m)
+  assert.equal(result.version, '1.2.6\n')
+})
+
+test('image upgrade replaces exported and spaced image settings', async () => {
+  const result = await runUpgrade({
+    source: false,
+    initialEnv: 'export VM2API_IMAGE = ""\n export VM2API_IMAGE_TAG = v1.2.6\n',
+  })
+  assert.equal(result.code, 0, result.stderr)
+  assert.match(result.env, /^VM2API_IMAGE=ghcr\.io\/dnalec\/vm2api$/m)
+  assert.match(result.env, /^VM2API_IMAGE_TAG=v1\.2\.7$/m)
+  assert.doesNotMatch(result.env, /v1\.2\.6/)
 })
 
 test('compose upgrades ignore host DOCKER_DEFAULT_PLATFORM so ARM64 control images still pull', async () => {
@@ -297,8 +613,8 @@ test('ARM64 source upgrade keeps the native override and rejects a missing one b
   const result = await runUpgrade({ arch: 'arm64', override: 'docker-compose.arm64.yml' })
   assert.equal(result.code, 0, result.stderr)
   const build = result.calls.find((args) => args.includes('build'))
-  assert.match(build.at(-1), new RegExp(`${result.root}/docker-compose.arm64.yml`))
-  assert.doesNotMatch(build.at(-1), /docker-compose\.build\.yml/)
+  assert.ok(build.includes(path.join(result.root, 'docker-compose.arm64.yml')))
+  assert.ok(!build.includes(path.join(result.root, 'docker-compose.build.yml')))
   const missing = await runUpgrade({ arch: 'arm64' })
   assert.equal(missing.code, 1)
   assert.match(missing.stderr, /lacks docker-compose.arm64.yml/)
@@ -306,64 +622,257 @@ test('ARM64 source upgrade keeps the native override and rejects a missing one b
 })
 
 test('panel upgrade preserves unmigrated SQLite installs instead of flipping them to default Postgres', async () => {
-  const origRun = runUpgrade
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-upgrade-sqlite-'))
-  const bin = path.join(root, 'fake-bin')
-  const log = path.join(root, 'calls.jsonl')
-  const bootVersion = path.join(root, 'boot-version')
-  const server = http.createServer((req, res) => {
-    res.setHeader('Content-Type', 'application/json')
-    if (req.url === '/health') res.end('{"status":"ok"}')
-    else if (req.url === '/api/panel/version')
-      res.end(JSON.stringify({ ok: true, data: { current_tag: fs.readFileSync(bootVersion, 'utf8') } }))
-    else if (req.url === '/api/panel/vms') res.end(JSON.stringify({ ok: true, data: { items: [] } }))
-    else res.writeHead(401).end('{}')
+  const result = await runUpgrade({ sqlite: true })
+  assert.equal(result.code, 0, result.stderr)
+  assert.match(result.env, /^VM2API_DB_DRIVER=sqlite$/m)
+})
+
+test('SQLite protection is restored if the container was not replaced and kept after partial replacement', async () => {
+  const initialEnv = 'VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.2.6\n'
+  for (const options of [
+    { source: true, env: { SAME_CONTAINER: '1' } },
+    { source: false, env: { SAME_CONTAINER: '1' } },
+    { source: false, env: { FAIL_UP: '1' } },
+  ]) {
+    const result = await runUpgrade({ ...options, sqlite: true, initialEnv })
+    assert.equal(result.code, 1)
+    assert.equal(result.env, initialEnv)
+  }
+  const replaced = await runUpgrade({
+    source: false,
+    sqlite: true,
+    initialEnv,
+    env: { FAIL_UP: '1', PARTIAL_UP: '1' },
   })
+  assert.equal(replaced.code, 1)
+  assert.match(replaced.env, /^VM2API_DB_DRIVER=sqlite$/m)
+  assert.match(replaced.env, /^VM2API_IMAGE_TAG=v1\.2\.7$/m)
+})
+
+test('SQLite protection respects existing exported database settings', async () => {
+  const initialEnv = 'export VM2API_DB_DRIVER = postgres\nVM2API_IMAGE_TAG=v1.2.6\n'
+  const result = await runUpgrade({
+    source: false,
+    sqlite: true,
+    initialEnv,
+    env: { SAME_CONTAINER: '1', RESOLVED_DB_SETTINGS: 'VM2API_DB_DRIVER=postgres' },
+  })
+  assert.equal(result.code, 1)
+  assert.equal(result.env, initialEnv)
+})
+
+test('PG-only preflight uses Compose interpolation without inferring migration from service defaults', async () => {
+  for (const [setting, resolved] of [
+    [' export VM2API_DB_DRIVER = "postgres" # retained', 'VM2API_DB_DRIVER=postgres'],
+    ["export DATABASE_URL = 'postgresql://localhost/test' # retained", 'DATABASE_URL=postgresql://localhost/test'],
+    ['REAL_DRIVER=postgres\nVM2API_DB_DRIVER=${REAL_DRIVER}', 'REAL_DRIVER=postgres\nVM2API_DB_DRIVER=postgres'],
+  ]) {
+    const result = await runUpgrade({
+      source: false,
+      tag: 'v2.0.0',
+      sqlite: true,
+      initialEnv: setting + '\n',
+      env: { RESOLVED_DB_SETTINGS: resolved },
+    })
+    assert.equal(result.code, 0, result.stderr)
+    assert.doesNotMatch(result.env, /VM2API_DB_DRIVER=sqlite/)
+    assert.ok(result.calls.some((args) => args.includes('--environment')))
+  }
+  for (const env of [
+    { RESOLVED_DB_SETTINGS: 'DATABASE_URL=' },
+    { RESOLVED_DB_SETTINGS: 'DATABASE_URL=postgres://localhost/test\nVM2API_DB_DRIVER=sqlite' },
+    { VM2API_SQLITE_LAST_TAG: 'v2.0.0' },
+  ]) {
+    const result = await runUpgrade({ source: false, tag: 'v2.0.1', sqlite: true, env })
+    assert.equal(result.code, 78, result.stderr)
+    assert.ok(result.calls.every((args) => args.includes('config') || (args[0] === 'exec' && args[1] === '-i')))
+    if (env.VM2API_SQLITE_LAST_TAG) assert.doesNotMatch(result.stderr, /--keep-sqlite/)
+    else assert.match(result.stderr, /Keep SQLite \(current installed version\)/)
+  }
+  const failure = await runUpgrade({ source: false, sqlite: true, env: { FAIL_DB_CONFIG: '1' } })
+  assert.equal(failure.code, 1)
+  assert.ok(failure.calls.every((args) => args.includes('--environment')))
+})
+
+test('real Compose expands the database driver and does not mistake its default for a migration', async (t) => {
+  let docker
   try {
-    assert.equal(typeof origRun, 'function')
+    docker = (await exec('sh', ['-c', 'command -v docker'])).stdout.trim()
+    await exec(docker, ['compose', 'version'])
+  } catch {
+    return t.skip('Docker Compose plugin unavailable')
+  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'panel-compose-'))
+  try {
+    const bin = path.join(root, 'bin')
     fs.mkdirSync(bin)
-    fs.mkdirSync(path.join(root, 'data'), { recursive: true })
-    fs.writeFileSync(path.join(root, 'data/kin.db'), 'sqlite-placeholder')
-    fs.writeFileSync(path.join(bin, 'docker'), FAKE_DOCKER, { mode: 0o755 })
-    fs.writeFileSync(path.join(bin, 'git'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+    fs.mkdirSync(path.join(root, 'data'))
+    fs.writeFileSync(path.join(root, 'data/kin.db'), 'old sqlite')
+    const compose = path.join(root, 'compose.yml')
+    const overlay = path.join(root, 'override file.yml')
+    fs.writeFileSync(overlay, 'services:\n  vm2api:\n    labels: {fixture: "1"}\n')
+    fs.writeFileSync(path.join(root, 'db.env'), 'VM2API_DB_DRIVER=postgres\nDATABASE_URL=postgres://db/prod\n')
+    const definition =
+      'services:\n  vm2api:\n    image: vm2api:test\n    environment:\n      VM2API_DB_DRIVER: "${VM2API_DB_DRIVER:-postgres}"\n'
+    fs.writeFileSync(compose, definition)
     fs.writeFileSync(path.join(bin, 'sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 })
-    fs.writeFileSync(path.join(root, 'VERSION'), '1.4.180\n')
-    fs.writeFileSync(bootVersion, 'v1.4.180')
-    fs.writeFileSync(path.join(root, '.env'), 'VM2API_ADMIN_PASSWORD=keep-me\n')
-    fs.mkdirSync(path.join(root, '.git'))
-    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
-    const { stdout } = await exec(
-      'sh',
-      [
-        script,
-        root,
-        'stack',
-        'vm2api',
-        'old-id',
-        'v1.2.7',
-        'amd64',
-        path.join(root, 'docker-compose.yml'),
-        path.join(root, 'docker-compose.override.yml'),
-      ],
-      {
-        env: {
-          ...process.env,
-          PATH: `${bin}:${process.env.PATH}`,
-          TEST_LOG: log,
-          BOOT_VERSION: bootVersion,
-          PORT: String(server.address().port),
-          VM2API_API_KEY: 'test-key',
-          KIN_RATE_REFILL: '1000',
-        },
-        timeout: 20000,
-      },
+    fs.writeFileSync(
+      path.join(bin, 'docker'),
+      '#!/bin/sh\nif [ "$1" = compose ]; then exec "$TEST_REAL_DOCKER" "$@"; fi\nif [ "$1" = exec ] && [ "$2" = -i ]; then shift 3; exec "$@"; fi\nexit 44\n',
+      { mode: 0o755 },
     )
-    assert.match(stdout, /restarted and verified at v1\.2\.7/)
-    const envAfter = fs.readFileSync(path.join(root, '.env'), 'utf8')
-    assert.match(envAfter, /^VM2API_DB_DRIVER=sqlite$/m)
+    for (const [setting, service, expected, live, customData] of [
+      ['REAL_DRIVER=postgres\nVM2API_DB_DRIVER=${REAL_DRIVER}\n', definition, 44],
+      ['', definition, 78],
+      ['VM2API_DB_DRIVER=sqlite\n', definition, 78],
+      ['VM2API_DB_DRIVER=postgres\n', definition.replace('${VM2API_DB_DRIVER:-postgres}', 'sqlite'), 78],
+      ['', definition.replace('${VM2API_DB_DRIVER:-postgres}', 'postgres'), 44],
+      ['', 'services:\n  vm2api:\n    image: vm2api:test\n    env_file: [db.env]\n', 44],
+      // The active database is outside ./data. A local file check cannot
+      // establish that it is safe to start the service rendered from disk.
+      ['', definition.replace('${VM2API_DB_DRIVER:-postgres}', 'sqlite'), 1, 'postgres', true],
+      ['', definition, 1, 'postgres', true],
+      ['', definition + '      DATABASE_URL: postgres://db/prod\n', 44, 'postgres', true],
+      [
+        '',
+        definition.replace(
+          'VM2API_DB_DRIVER: "${VM2API_DB_DRIVER:-postgres}"',
+          'DB_DRIVER: auto\n      DATABASE_HOST: db',
+        ),
+        44,
+        'postgres',
+        true,
+      ],
+      ['', definition, 78, 'sqlite', true],
+    ]) {
+      if (customData && fs.existsSync(path.join(root, 'data/kin.db'))) {
+        fs.renameSync(path.join(root, 'data'), path.join(root, 'operator-data'))
+      }
+      fs.writeFileSync(compose, service + (customData ? '    volumes: ["./operator-data:/opt/vm2api/data"]\n' : ''))
+      const projectEnv = 'COMPOSE_PATH_SEPARATOR=;\n' + setting
+      fs.writeFileSync(path.join(root, '.env'), projectEnv)
+      await assert.rejects(
+        exec('sh', [script, root, 'test', 'app', 'old-id', 'v2.0.1', 'amd64', compose, overlay], {
+          env: {
+            ...process.env,
+            VM2API_DB_DRIVER: 'postgres',
+            DATABASE_URL: undefined,
+            VM2API_DATABASE_URL: undefined,
+            REAL_DRIVER: undefined,
+            VM2API_PANEL_DB_ENGINE: live,
+            PATH: bin + ':' + process.env.PATH,
+            TEST_REAL_DOCKER: docker,
+          },
+        }),
+        (error) => error.code === expected,
+      )
+      assert.equal(fs.readFileSync(path.join(root, '.env'), 'utf8'), projectEnv)
+    }
   } finally {
-    await new Promise((resolve) => server.close(resolve))
     fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('persisting the image updates the link target while keeping its mode and unrelated backup', async () => {
+  const result = await runUpgrade({ source: false, linkedEnv: true })
+  assert.equal(result.code, 0, result.stderr)
+  assert.ok(result.isLinkedEnv)
+  assert.match(result.envTarget, /^VM2API_IMAGE_TAG=v1.2.7$/m)
+  assert.equal(result.envBackup, 'existing operator backup\n')
+  assert.equal(result.envMode, 0o640)
+})
+
+test('real Compose verifies that layered env files still select the target without temporary image overrides', async (t) => {
+  let docker
+  try {
+    docker = (await exec('sh', ['-c', 'command -v docker'])).stdout.trim()
+    await exec(docker, ['compose', 'version'])
+  } catch {
+    return t.skip('Docker Compose plugin unavailable')
+  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'panel-layered-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  const fromRoot = (name) => path.join(root, name)
+  fs.mkdirSync(fromRoot('bin'))
+  fs.mkdirSync(fromRoot('data'))
+  fs.writeFileSync(fromRoot('data/kin.db'), 'old sqlite')
+  for (const [name, value] of [
+    ['.env', 'VM2API_DB_DRIVER=sqlite\n'],
+    ['base.env', 'VM2API_DB_DRIVER=sqlite\nVM2API_IMAGE_TAG=v1.2.6\nOLD_ALIAS=${VM2API_IMAGE_TAG}\n'],
+    ['prod env', 'VM2API_DB_DRIVER=postgres\n'],
+    ['bin/sleep', '#!/bin/sh\nexit 0\n'],
+    [
+      'bin/docker',
+      `#!/bin/sh
+case "$1" in
+  exec) if [ "$2" = -i ]; then shift 3; exec "$@"; fi; echo '[]';;
+  compose) for a do case "$a" in pull) exit 45;; config) exec "$REAL_DOCKER" "$@";; esac; done; exit 99;;
+  *) exit 99;;
+esac
+`,
+    ],
+  ])
+    fs.writeFileSync(fromRoot(name), value, { mode: 0o755 })
+  const env = { ...process.env, PATH: fromRoot('bin') + ':' + process.env.PATH, REAL_DOCKER: docker }
+  for (const [tagKey, code] of [
+    ['VM2API_IMAGE_TAG', 45],
+    ['OLD_ALIAS', 1],
+  ]) {
+    const spec =
+      'services:\n  vm2api:\n    image: "example/control:${' +
+      tagKey +
+      '}"\n    environment:\n      VM2API_DB_DRIVER: "${VM2API_DB_DRIVER:-postgres}"\n'
+    fs.writeFileSync(fromRoot('c.yml'), spec)
+    await assert.rejects(
+      exec(
+        'sh',
+        [
+          script,
+          root,
+          'fixture',
+          'cp',
+          'old',
+          'v2.0.1',
+          'amd64',
+          '--env-file',
+          fromRoot('base.env'),
+          '--env-file',
+          fromRoot('prod env'),
+          fromRoot('c.yml'),
+        ],
+        { env },
+      ),
+      (e) => e.code === code && (code === 45 || e.stderr.includes('Cannot persist')),
+    )
+    assert.equal(fs.readFileSync(fromRoot('prod env'), 'utf8'), 'VM2API_DB_DRIVER=postgres\n')
+    assert.ok(!fs.readdirSync(root).some((f) => f.startsWith('prod env.')))
+  }
+})
+
+test('multiple --env-file entries stay ordered and only the last file persists a verified image update', async () => {
+  const original = 'VM2API_IMAGE=other/unused\nVM2API_IMAGE_TAG=old-unused\n'
+  const files = [
+    ['base.env', 'VM2API_IMAGE=registry.example/mirror\nVM2API_IMAGE_TAG=v1.2.6\n'],
+    ['prod env', 'KEEP=1\n'],
+  ]
+  for (const env of [
+    { EXPECT_NO_IMAGE_OVERRIDE: '1' },
+    { FAIL_PULL: '1' },
+    { PINNED_IMAGE: 'registry.example/mirror:v1.2.6' },
+  ]) {
+    const result = await runUpgrade({ source: false, initialEnv: original, projectEnvFiles: files, env })
+    const failed = env.FAIL_PULL || env.PINNED_IMAGE
+    assert.equal(result.code, failed ? 1 : 0, result.stderr)
+    if (env.PINNED_IMAGE) assert.ok(!result.calls.some((args) => args.includes('pull') || args.includes('up')))
+    assert.equal(result.env, original)
+    assert.equal(result.projectEnv[0], files[0][1])
+    assert.equal(result.projectEnv[1], failed ? files[1][1] : 'KEEP=1\nVM2API_IMAGE_TAG=v1.2.7\n')
+    for (const args of result.calls.filter((row) => row[0] === 'compose' && !row.includes('config'))) {
+      assert.deepEqual(
+        args.filter((_, i) => args[i - 1] === '--env-file'),
+        files.map(([file]) => path.join(result.root, file)),
+      )
+    }
   }
 })
 
@@ -472,7 +981,15 @@ test('panel upgrade refuses target >= v2.0.0 on unmigrated SQLite (amd64 and arm
       assert.equal(err.code, 78, `${label}: expected exit 78, got ${err.code}: ${err.stderr}`)
       assert.match(err.stderr, /--migrate-pg/)
       assert.match(err.stderr, /--keep-sqlite/)
-      assert.equal(fs.existsSync(log), false, `${label}: must not invoke docker when blocked`)
+      assert.ok(
+        fs
+          .readFileSync(log, 'utf8')
+          .trim()
+          .split('\n')
+          .map(JSON.parse)
+          .every((args) => args.includes('config') || (args[0] === 'exec' && args[1] === '-i')),
+        'preflight must be read only',
+      )
       assert.equal(
         fs.readFileSync(path.join(root, '.env'), 'utf8'),
         'VM2API_ADMIN_PASSWORD=keep-me\nVM2API_IMAGE_TAG=v1.5.160\n',

@@ -2,6 +2,7 @@
 """Root-owned fixed-action Gemini maintenance over a local Unix socket."""
 
 import argparse
+import ast
 from contextlib import contextmanager
 import ctypes
 from datetime import datetime, timezone
@@ -129,7 +130,7 @@ GEMINI_PAYLOAD_TAG = re.compile(
     r"\Apayload-\d{4}\.\d{2}\.\d{2}-gemini-(\d+\.\d+\.\d+(?:-rc\.\d+)?)\Z"
 )
 BUNDLE_DIR_VERSION = re.compile(
-    r"\Abundle-v?(\d{1,9}\.\d{1,9}\.\d{1,9}(?:-rc\.\d{1,9})?)(?:\.[A-Za-z0-9_-]+)?\Z"
+    r"\Abundle-v?(\d{1,9}\.\d{1,9}\.\d{1,9}(?:-(?:rc|nekocloud)\.\d{1,9})?)(?:\.[A-Za-z0-9_-]+)?\Z"
 )
 MAX_MEMBER = 512 * 1024 * 1024
 DEFAULT_MIN_AGY_VERSION = "1.5.20"
@@ -176,6 +177,43 @@ def parse_json(data):
         object_pairs_hook=strict_object,
         parse_constant=invalid_constant,
     )
+
+
+def host_uid_layout(source):
+    """Recognize the account UID expression in known host versions without executing it."""
+    try:
+        tree = ast.parse(source)
+        constants = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                if name in constants:
+                    return None
+                if isinstance(node.value, ast.Constant) and type(node.value.value) is int:
+                    constants[name] = node.value.value
+                elif isinstance(node.value, ast.Name) and node.value.id in constants:
+                    constants[name] = constants[node.value.id]
+        hosts = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Host"]
+        if len(hosts) != 1:
+            return None
+        methods = [node for node in hosts[0].body if isinstance(node, ast.FunctionDef) and node.name == "env_uid"]
+        if len(methods) != 1 or len(methods[0].body) != 1 or not isinstance(methods[0].body[0], ast.Return):
+            return None
+        expr = methods[0].body[0].value
+        if not (isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add)
+                and isinstance(expr.left, ast.Attribute) and isinstance(expr.left.value, ast.Name)
+                and expr.left.value.id == "self" and expr.left.attr == "uid_base"
+                and isinstance(expr.right, ast.BinOp) and isinstance(expr.right.op, ast.Mod)
+                and isinstance(expr.right.left, ast.Subscript)
+                and isinstance(expr.right.left.value, ast.Name) and expr.right.left.value.id == "env"
+                and isinstance(expr.right.left.slice, ast.Constant) and expr.right.left.slice.value == "slot"):
+            return None
+        divisor = expr.right.right
+        count = (constants.get(divisor.id) if isinstance(divisor, ast.Name)
+                 else divisor.value if isinstance(divisor, ast.Constant) and type(divisor.value) is int else None)
+        return {8: "legacy", 256: "upstream"}.get(count)
+    except (SyntaxError, ValueError, RecursionError):
+        return None
 
 
 def canonical(value):
@@ -638,12 +676,16 @@ class SystemService:
 
 def version_order(value):
     match = re.fullmatch(
-        r"(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:-rc\.(\d{1,9}))?", value or ""
+        r"(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:-(rc|nekocloud)\.(\d{1,9}))?", value or ""
     )
     if match is None:
         return None
-    major, minor, patch, rc = match.groups()
-    return int(major), int(minor), int(patch), rc is None, int(rc or 0)
+    major, minor, patch, suffix, revision = match.groups()
+    return (
+        int(major), int(minor), int(patch), suffix != "rc",
+        int(revision or 0) if suffix == "rc" else 0,
+        int(revision or 0) if suffix == "nekocloud" else 0,
+    )
 
 
 def _normalize_release_version(value):
@@ -901,6 +943,8 @@ class Maintenance:
                     self.phase("diagnosing")
                     self.inspect(force_sandbox=True)
                 else:
+                    if exists(self.runtime / ".prepare-uid-recovery"):
+                        raise fail("gemini_installer_uid_recovery_pending", 409)
                     info = self.service.info()
                     self.service.ensure_idle(info)
                     if exists(self.pending):
@@ -2416,8 +2460,21 @@ class Maintenance:
         if not all(shutil.which(tool, path=SYSTEM_ENV["PATH"]) for tool in tools):
             raise fail("dependencies_missing")
 
+    def installer_dropin_only(self, paths):
+        if not paths:
+            return True
+        hook = Path(str(self.unit) + ".d/90-vm2api-prepare-uid.conf")
+        marker = self.runtime / ".prepare-uid-recovery"
+        if paths != str(hook) or exists(marker):
+            return False
+        expected = f"[Service]\nExecStartPre=/bin/sh -ec 'if test -e {marker}; then exec /bin/bash {marker}; fi'\n".encode()
+        try:
+            return read_root(hook, 4096) == expected
+        except (OSError, ValueError):
+            return False
+
     def operate(self, action, release_id, service_info):
-        if service_info.get("DropInPaths") or (
+        if not self.installer_dropin_only(service_info.get("DropInPaths")) or (
             service_info.get("FragmentPath") or str(self.unit)
         ) != str(self.unit):
             # Do not restart or reinterpret a manually overridden unit using a
@@ -2636,6 +2693,12 @@ class Maintenance:
                 verifier_root=verifier_root,
                 rollback=rollback,
             )
+            host_source = read_root(self.transaction / "after/runtime/scripts/gemini-host.py", 8 * 1024 * 1024)
+            target_layout = host_uid_layout(host_source)
+            if target_layout is None:
+                raise fail("rollback_uid_layout_unknown" if rollback else "profile_uid_layout_unknown")
+            if options and self.unit_args(target_unit).get("--uid-base") != options.get("--uid-base"):
+                raise fail("rollback_uid_base_changed" if rollback else "profile_uid_base_changed")
             root_dir(self.transaction / "before", 0o700)
             root_dir(self.transaction / "after", 0o700)
             atomic_file(self.transaction / "before/unit", before)
@@ -2666,6 +2729,10 @@ class Maintenance:
                 if exists(self.unit):
                     self.service.stop()
                 self.recover_runtime_networks(before)
+                self.profile_uid_migration("snapshot", before or target_unit)
+                # Convert before startup, while the helper can journal exactly
+                # which trees require restoration if later verification fails.
+                self.profile_uid_migration(target_layout, before or target_unit)
                 if candidate_id is not None:
                     if current_id is not None:
                         exchange(self.transaction / "payload", self.current)
@@ -2715,6 +2782,27 @@ class Maintenance:
             ],
             300,
             "network_recovery_failed",
+        )
+
+    def profile_uid_migration(self, action, unit):
+        options = self.unit_args(unit)
+        if not options:
+            raise fail("profile_uid_migration_failed")
+        for relative in (
+            "scripts/gemini-host.py",
+            "scripts/gemini_host_apparmor.py",
+            "scripts/gemini_agy_patch.py",
+        ):
+            require_root(self.bundle / relative, stat.S_ISREG)
+        command(
+            [
+                "/usr/bin/python3", "-I", str(self.bundle / "scripts/gemini-host.py"),
+                "--profile-uid-migration", action, "--state", str(self.state),
+                "--uid-base", options["--uid-base"],
+                "--manifest", str(self.transaction / "profile-uids.json"),
+            ],
+            300,
+            "profile_uid_migration_failed",
         )
 
     def apply_inputs(self, tree):
@@ -2791,6 +2879,10 @@ class Maintenance:
             if exists(self.unit):
                 self.service.stop()
             self.recover_runtime_networks(self.unit_bytes())
+            if exists(self.transaction / "profile-uids.json"):
+                previous_unit = read_optional(self.transaction / "before/unit", 65536)
+                target_unit = read_optional(self.transaction / "after/unit", 65536)
+                self.profile_uid_migration("restore", previous_unit or target_unit)
             if value["new_unit"] and exists(self.unit):
                 self.service.set_enabled(False)
             if candidate is not None and active_id == candidate:

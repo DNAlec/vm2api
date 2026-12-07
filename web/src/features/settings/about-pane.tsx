@@ -69,7 +69,6 @@ export function AboutPane() {
         method: 'POST',
         body: JSON.stringify({
           confirm: true,
-          version: data?.latest_tag,
         }),
       }),
     onSuccess: async (payload) => {
@@ -153,7 +152,9 @@ export function AboutPane() {
           <dl className='grid gap-2 text-sm sm:grid-cols-2'>
             <div>
               <dt className='text-muted-foreground'>当前</dt>
-              <dd className='font-mono'>{data?.current_tag || '—'}</dd>
+              <dd className='font-mono'>
+                {data?.current_tag || data?.current || '—'}
+              </dd>
             </div>
             <div>
               <dt className='text-muted-foreground'>GitHub 最新</dt>
@@ -171,8 +172,17 @@ export function AboutPane() {
           </dl>
           {data?.source_error ? (
             <p className='text-sm text-muted-foreground'>
-              GitHub 不可达（{data.source_error}）。仍可复制宿主机命令。
+              无法检查发行版本（{data.source_error}）。
+              {data.upgrade_command ? '仍可复制宿主机命令。' : ''}
             </p>
+          ) : null}
+          {data?.comparison_error ? (
+            <Alert variant='destructive'>
+              <AlertTitle>无法识别当前版本</AlertTitle>
+              <AlertDescription>
+                无法自动比较版本或从面板升级，请检查当前版本或明确指定目标版本。
+              </AlertDescription>
+            </Alert>
           ) : null}
           {updateRunning ? (
             <Alert>
@@ -197,8 +207,10 @@ export function AboutPane() {
               <AlertDescription className='space-y-2'>
                 <p>
                   当前控制面运行在 SQLite。请在宿主机执行下方一键命令选择迁移到
-                  PostgreSQL 18 + Redis 8，或保持锁定在最终 SQLite 兼容版（
-                  {data.sqlite_last_tag || 'v1.5.160'}）。
+                  PostgreSQL 18 + Redis 8，或
+                  {data.sqlite_last_tag
+                    ? `锁定在 SQLite 兼容版（${data.sqlite_last_tag}）。`
+                    : '保留当前已安装版本，继续使用 SQLite。'}
                 </p>
                 {data.migrate_pg_command ? (
                   <pre className='overflow-x-auto rounded-md bg-muted px-2.5 py-1.5 font-mono text-xs text-foreground'>
@@ -248,13 +260,13 @@ export function AboutPane() {
             重建镜像并换容器，不改凭证和指纹。
           </p>
           <pre className='overflow-x-auto rounded-md bg-muted px-3 py-2 font-mono text-xs'>
-            {data?.upgrade_command ||
-              'curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade'}
+            {data?.upgrade_command || '宿主机升级命令暂不可用。'}
           </pre>
           <div className='flex flex-wrap gap-2'>
             <Button
               size='sm'
               variant='outline'
+              disabled={!data?.upgrade_command}
               onClick={() => {
                 const command = data?.upgrade_command
                 if (!command) return
@@ -301,7 +313,9 @@ export function AboutPane() {
               <p className='text-sm text-muted-foreground'>
                 {changelog.isLoading
                   ? '读取 Changelog…'
-                  : '没有比当前版本更新的条目。'}
+                  : data?.comparison_error
+                    ? '无法判断哪些条目比当前版本更新。'
+                    : '没有比当前版本更新的条目。'}
               </p>
             )
           ) : (
@@ -315,8 +329,8 @@ export function AboutPane() {
       <ConfirmDialog
         open={confirmOpen}
         onOpenChange={setConfirmOpen}
-        title={`升级到 ${data?.latest_tag || ''}？`}
-        desc='会更新并重启控制面，面板短暂不可用。完成后自动刷新。保留槽位、配置和数据。'
+        title='升级到最新版本？'
+        desc={`当前检查到 ${data?.latest_tag || '最新版本'}，开始时会重新确认目标。更新会重启控制面，面板短暂不可用。完成后自动刷新。保留槽位、配置和数据。`}
         confirmText='开始升级'
         cancelBtnText='取消'
         destructive

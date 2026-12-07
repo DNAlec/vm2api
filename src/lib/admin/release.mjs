@@ -18,14 +18,21 @@ const execFileAsync = promisify(execFile)
 const UPGRADE_SCRIPT = fs.readFileSync(path.join(MODULE_PROJECT, 'scripts', 'panel-upgrade.sh'), 'utf8')
 
 export const GITHUB_REPO = 'dofastted/vm2api'
-export const INSTALL_SCRIPT_URL = `https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh`
+export const FORK_GITHUB_REPO = 'DNAlec/vm2api'
+export const INSTALL_SCRIPT_URL = `https://raw.githubusercontent.com/${FORK_GITHUB_REPO}/main/deploy/install.sh`
 export const DOCKER_SOCK = '/var/run/docker.sock'
 export const PG_ONLY_MIN_VERSION = '2.0.0'
 export const SQLITE_LAST_TAG = 'v1.5.160'
 
 const DEFAULT_CACHE_MS = 5 * 60 * 1000
 const GITHUB_TIMEOUT_MS = 8000
-const releaseCache = { at: 0, value: null, error: null }
+const releaseCache = { at: 0, value: null, error: null, repo: null }
+
+function releaseRepo(env = process.env) {
+  const repo = String(env?.VM2API_GITHUB_REPO || '').trim()
+  if (!repo) return FORK_GITHUB_REPO
+  return /^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(repo) ? repo : null
+}
 
 export function projectRoot(explicit) {
   return explicit || process.env.KIN_PROJECT_ROOT || process.env.VM2API_HOST_ROOT || MODULE_PROJECT
@@ -44,7 +51,7 @@ export function readLocalVersion(root = projectRoot()) {
       const raw = fs.readFileSync(file, 'utf8')
       if (file.endsWith('package.json')) {
         const ver = JSON.parse(raw).version
-        if (ver) return normalizeLocalVersion(ver) || '0.0.0'
+        if (ver) return String(ver).trim()
         continue
       }
       const ver = raw.trim()
@@ -53,11 +60,11 @@ export function readLocalVersion(root = projectRoot()) {
       // try next
     }
   }
-  return '0.0.0'
+  return ''
 }
 
 const ARCH_ALIASES = Object.freeze({ amd64: 'amd64', x86_64: 'amd64', x64: 'amd64', arm64: 'arm64', aarch64: 'arm64' })
-const RELEASE_TAG_RE = /^v?(\d+\.\d+\.\d+)(?:-(amd64|x86_64|arm64|aarch64))?$/i
+const RELEASE_TAG_RE = /^v?(\d{1,9}\.\d{1,9}\.\d{1,9}(?:-nekocloud\.\d{1,9})?)(?:-(amd64|x86_64|arm64|aarch64))?$/i
 
 /** Docker architecture name for uname / Node / Docker spellings; '' when unsupported. */
 function normalizeArch(value) {
@@ -75,7 +82,7 @@ export function parseReleaseTag(value) {
   const m = String(value || '')
     .trim()
     .match(RELEASE_TAG_RE)
-  if (!m) return null
+  if (!m || !isReleaseTag(`v${m[1]}`)) return null
   return { version: m[1], tag: `v${m[1]}`, arch: m[2] ? normalizeArch(m[2]) : '' }
 }
 
@@ -88,7 +95,7 @@ export function normalizeTag(value) {
 }
 
 export function isReleaseTag(value) {
-  return /^v\d+\.\d+\.\d+$/.test(String(value || '').trim())
+  return /^v\d{1,9}\.\d{1,9}\.\d{1,9}(?:-nekocloud\.\d{1,9})?$/.test(String(value || '').trim())
 }
 
 /**
@@ -113,8 +120,7 @@ export function compareSemver(a, b) {
   return 0
 }
 
-// Local fork builds retain the upstream base for display and upgrade comparisons.
-// External release targets still use the strict parseReleaseTag/normalizeTag path.
+// Component compatibility follows the upstream base version.
 function normalizeLocalVersion(value) {
   const localVersion = String(value || '')
     .trim()
@@ -126,6 +132,18 @@ function parseSemver(value) {
   const n = normalizeLocalVersion(value)
   const parts = n.split('.').map((x) => Number.parseInt(x, 10))
   return [parts[0] || 0, parts[1] || 0, parts[2] || 0]
+}
+
+function compareReleaseVersions(a, b) {
+  const base = compareSemver(a, b)
+  if (base) return base
+  const revision = (value) => {
+    const match = String(value || '').match(/-nekocloud\.(\d+)(?:-(?:amd64|x86_64|arm64|aarch64))?$/i)
+    return match ? BigInt(match[1]) : 0n
+  }
+  const left = revision(a)
+  const right = revision(b)
+  return left > right ? 1 : left < right ? -1 : 0
 }
 
 function bulletsOf(body) {
@@ -170,7 +188,7 @@ export function parseChangelog(markdown) {
       })
       continue
     }
-    const m = heading.match(/^v?(\d+\.\d+\.\d+)\s*[—–-]\s*(\d{4}-\d{2}-\d{2})?/)
+    const m = heading.match(/^v?(\d+\.\d+\.\d+(?:-nekocloud\.\d+)?)\s*[—–-]\s*(\d{4}-\d{2}-\d{2})?/)
     if (!m) continue
     entries.push({
       version: m[1],
@@ -199,28 +217,39 @@ export function loadChangelog(root = projectRoot()) {
   return []
 }
 
-export function changelogSince(entries, currentVersion) {
-  const current = normalizeLocalVersion(currentVersion)
+export function changelogSince(entries, currentVersion, throughVersion) {
+  const current = normalizeVersion(currentVersion)
   return (entries || []).filter((entry) => {
     if (!entry?.version || entry.version === 'unreleased') return false
-    return compareSemver(entry.version, current) > 0
+    return (
+      compareReleaseVersions(entry.version, current) > 0 &&
+      (!throughVersion || compareReleaseVersions(entry.version, throughVersion) <= 0)
+    )
   })
 }
 
-export function upgradeCommand(target) {
+export function upgradeCommand(target, env = process.env) {
   const tag = normalizeTag(target)
   const flag = tag ? ` --version ${tag}` : ''
-  return `curl -sSL ${INSTALL_SCRIPT_URL} | sudo bash -s -- upgrade${flag}`
+  const repo = releaseRepo(env)
+  if (!repo) return ''
+  return `curl -sSL https://raw.githubusercontent.com/${repo}/main/deploy/install.sh | sudo env VM2API_GITHUB_REPO=${repo} bash -s -- upgrade${flag}`
 }
 
-export function migratePgUpgradeCommand(target) {
+export function migratePgUpgradeCommand(target, env = process.env) {
   const tag = normalizeTag(target)
   const flag = tag ? ` --version ${tag}` : ''
-  return `curl -sSL ${INSTALL_SCRIPT_URL} | sudo bash -s -- upgrade --migrate-pg${flag}`
+  const repo = releaseRepo(env)
+  if (!repo) return ''
+  return `curl -sSL https://raw.githubusercontent.com/${repo}/main/deploy/install.sh | sudo env VM2API_GITHUB_REPO=${repo} bash -s -- upgrade --migrate-pg${flag}`
 }
 
-export function keepSqliteUpgradeCommand() {
-  return `curl -sSL ${INSTALL_SCRIPT_URL} | sudo bash -s -- upgrade --keep-sqlite`
+export function keepSqliteUpgradeCommand(env = process.env) {
+  const repo = releaseRepo(env)
+  if (!repo) return ''
+  const pin = env?.VM2API_SQLITE_LAST_TAG ? resolveSqliteLastTag(env) : null
+  if (env?.VM2API_SQLITE_LAST_TAG && !pin) return ''
+  return `curl -sSL https://raw.githubusercontent.com/${repo}/main/deploy/install.sh | sudo env VM2API_GITHUB_REPO=${repo}${pin ? ` VM2API_SQLITE_LAST_TAG=${pin}` : ''} bash -s -- upgrade --keep-sqlite`
 }
 
 export function resolvePgOnlyMinVersion(env = process.env) {
@@ -229,8 +258,16 @@ export function resolvePgOnlyMinVersion(env = process.env) {
 }
 
 export function resolveSqliteLastTag(env = process.env) {
-  const raw = normalizeTag(env?.VM2API_SQLITE_LAST_TAG || '')
-  return raw || SQLITE_LAST_TAG
+  const explicit = normalizeTag(env?.VM2API_SQLITE_LAST_TAG)
+  if (env?.VM2API_SQLITE_LAST_TAG) {
+    return explicit && compareSemver(explicit, resolvePgOnlyMinVersion(env)) < 0 ? explicit : null
+  }
+  const imageRepo = String(env?.VM2API_IMAGE || '')
+    .trim()
+    .toLowerCase()
+  return releaseRepo(env)?.toLowerCase() === GITHUB_REPO && (!imageRepo || imageRepo === 'ghcr.io/dofastted/vm2api')
+    ? SQLITE_LAST_TAG
+    : null
 }
 
 export function requiresPgMigrationForTarget(target, dbEngine = getDbEngine(), env = process.env) {
@@ -255,16 +292,16 @@ function githubHeaders() {
   return githubApiHeaders()
 }
 
-export function publicRelease(payload) {
+export function publicRelease(payload, repo = FORK_GITHUB_REPO) {
   if (!payload || typeof payload !== 'object') return null
   const tag = payload.tag_name || payload.tag || ''
   const version = normalizeVersion(tag)
   if (!version) return null
   return {
     version,
-    tag: normalizeTag(version),
+    tag: normalizeTag(tag),
     name: payload.name || `vm2api ${version}`,
-    html_url: payload.html_url || `https://github.com/${GITHUB_REPO}/releases/tag/${normalizeTag(version)}`,
+    html_url: payload.html_url || `https://github.com/${repo}/releases/tag/${normalizeTag(tag)}`,
     published_at: payload.published_at || payload.created_at || null,
     notes: String(payload.body || '').trim(),
   }
@@ -274,9 +311,14 @@ export async function fetchLatestRelease({
   fetchImpl = globalThis.fetch,
   now = Date.now,
   cacheMs = DEFAULT_CACHE_MS,
+  repo = releaseRepo(),
 } = {}) {
+  if (!repo || !/^[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(repo)) {
+    return { release: null, error: 'invalid_repository', cached: false }
+  }
+  if (releaseCache.repo && releaseCache.repo !== repo) clearReleaseCache()
   const ts = now()
-  if (releaseCache.value && !releaseCache.error && ts - releaseCache.at < cacheMs) {
+  if (releaseCache.repo === repo && releaseCache.value && !releaseCache.error && ts - releaseCache.at < cacheMs) {
     return { release: releaseCache.value, error: null, cached: true }
   }
   if (!fetchImpl) {
@@ -285,7 +327,7 @@ export async function fetchLatestRelease({
     return { release: releaseCache.value, error: 'fetch_unavailable', cached: false }
   }
   try {
-    const res = await fetchImpl(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+    const res = await fetchImpl(`https://api.github.com/repos/${repo}/releases/latest`, {
       headers: githubHeaders(),
       signal: AbortSignal.timeout(GITHUB_TIMEOUT_MS),
     })
@@ -295,7 +337,7 @@ export async function fetchLatestRelease({
       releaseCache.error = error
       return { release: releaseCache.value, error, cached: false }
     }
-    const release = publicRelease(await res.json())
+    const release = publicRelease(await res.json(), repo)
     if (!release) {
       const error = 'github_empty'
       releaseCache.at = 0
@@ -303,6 +345,7 @@ export async function fetchLatestRelease({
       return { release: releaseCache.value, error, cached: false }
     }
     releaseCache.at = ts
+    releaseCache.repo = repo
     releaseCache.value = release
     releaseCache.error = null
     return { release, error: null, cached: false }
@@ -318,6 +361,7 @@ export function clearReleaseCache() {
   releaseCache.at = 0
   releaseCache.value = null
   releaseCache.error = null
+  releaseCache.repo = null
 }
 
 export async function buildUpdateStatus({
@@ -333,23 +377,28 @@ export async function buildUpdateStatus({
   const project = projectRoot(root)
   const current = currentVersion || readLocalVersion(project)
   const entries = loadChangelog(project)
-  const remote = await fetchLatestRelease({ fetchImpl, now, cacheMs })
+  const repo = releaseRepo(env)
+  const remote = await fetchLatestRelease({ fetchImpl, now, cacheMs, repo })
   const latest = remote.error ? null : remote.release?.version || null
-  const newer = changelogSince(entries, current)
-  const updateAvailable = latest ? compareSemver(latest, current) > 0 : null
+  const currentTag = normalizeTag(current)
+  const newer = currentTag ? changelogSince(entries, current, latest) : []
+  const updateAvailable = latest && currentTag ? compareReleaseVersions(latest, current) > 0 : null
   const needsWrap = newer.some((entry) => entry.needs_wrap_cli_sync)
   const normalizedEngine = String(dbEngine || 'sqlite').toLowerCase()
   const pgOnlyMin = resolvePgOnlyMinVersion(env)
   const sqliteLastTag = resolveSqliteLastTag(env)
-  const pgMigrationRequired = Boolean(latest && requiresPgMigrationForTarget(latest, normalizedEngine, env))
+  const pgMigrationRequired = Boolean(
+    latest && currentTag && requiresPgMigrationForTarget(latest, normalizedEngine, env),
+  )
   return {
     current,
-    current_tag: normalizeTag(normalizeLocalVersion(current)),
+    current_tag: currentTag,
     latest,
-    latest_tag: latest ? normalizeTag(latest) : null,
+    latest_tag: latest ? remote.release.tag : null,
     update_available: updateAvailable,
+    comparison_error: currentTag ? null : 'invalid_current_version',
     check_status: latest ? 'ok' : 'failed',
-    html_url: remote.release?.html_url || `https://github.com/${GITHUB_REPO}/releases`,
+    html_url: remote.release?.html_url || (repo ? `https://github.com/${repo}/releases` : null),
     published_at: remote.release?.published_at || null,
     name: remote.release?.name || null,
     notes: remote.release?.notes || newer[0]?.title || '',
@@ -360,12 +409,12 @@ export async function buildUpdateStatus({
     pg_only_min_version: pgOnlyMin,
     sqlite_last_tag: sqliteLastTag,
     upgrade_command: pgMigrationRequired
-      ? migratePgUpgradeCommand(updateAvailable ? latest : '')
-      : upgradeCommand(updateAvailable ? latest : ''),
-    migrate_pg_command: migratePgUpgradeCommand(updateAvailable ? latest : ''),
-    keep_sqlite_command: keepSqliteUpgradeCommand(),
+      ? migratePgUpgradeCommand(updateAvailable ? latest : '', env)
+      : upgradeCommand(updateAvailable ? latest : '', env),
+    migrate_pg_command: migratePgUpgradeCommand(updateAvailable ? latest : '', env),
+    keep_sqlite_command: keepSqliteUpgradeCommand(env),
     check_command: `sudo bash ${hostRoot(root)}/deploy/install.sh check`,
-    repo: GITHUB_REPO,
+    repo,
     source_error: remote.error,
     ...(upgrade ? { upgrade } : {}),
   }
@@ -427,10 +476,13 @@ export async function hostUpgradeDeployment({
       const labels = container.Config?.Labels || {}
       const project = labels['com.docker.compose.project']
       const root = labels['com.docker.compose.project.working_dir']
-      const files = String(labels['com.docker.compose.project.config_files'] || '')
-        .split(',')
-        .map((file) => file.trim())
-        .filter(Boolean)
+      // Compose records the absolute paths in command-line order. Its labels
+      // use commas, not COMPOSE_PATH_SEPARATOR (which only applies to COMPOSE_FILE).
+      const splitLabel = (key) => (labels[key] ? String(labels[key]).split(',') : [])
+      const files = splitLabel('com.docker.compose.project.config_files')
+      const envFiles = splitLabel('com.docker.compose.project.environment_file')
+      const withinProject = (file) =>
+        file.startsWith(`${root}/`) && path.normalize(file) === file && !/[\r\n]/.test(file)
       if (
         !container.State?.Running ||
         !container.Id ||
@@ -439,7 +491,7 @@ export async function hostUpgradeDeployment({
         !/^[a-z0-9][a-z0-9_-]*$/.test(project || '') ||
         !path.isAbsolute(root || '') ||
         !files.length ||
-        files.some((file) => !file.startsWith(`${root}/`))
+        files.some((file) => !withinProject(file))
       ) {
         continue
       }
@@ -447,6 +499,8 @@ export async function hostUpgradeDeployment({
         root,
         project,
         files,
+        envFiles,
+        hostOnly: envFiles.some((file) => !withinProject(file)),
         container: String(container.Name || name).replace(/^\//, ''),
         id: container.Id,
         helper: `vm2api-upgrade-${project}`,
@@ -529,10 +583,19 @@ export async function startHostUpgrade({
     fetchImpl,
     now,
   })
+  if (!status.repo) {
+    return { status: 400, error: { message: '无效的发行仓库配置', code: 'invalid_repository' } }
+  }
   if (!requested && status.source_error) {
     return {
       status: 502,
       error: { message: '无法检查最新版本，请稍后重试', code: 'release_check_failed' },
+    }
+  }
+  if (!requested && status.comparison_error) {
+    return {
+      status: 409,
+      error: { message: '无法识别当前版本，请检查版本或明确指定目标版本', code: 'current_version_unknown' },
     }
   }
   const target = requested ? requested.tag : status.latest_tag
@@ -543,7 +606,9 @@ export async function startHostUpgrade({
     }
   }
   const needsPgMigration = requiresPgMigrationForTarget(target, dbEngine, effectiveEnv)
-  const command = needsPgMigration ? migratePgUpgradeCommand(target) : upgradeCommand(target)
+  const command = needsPgMigration
+    ? migratePgUpgradeCommand(target, effectiveEnv)
+    : upgradeCommand(target, effectiveEnv)
   if (!confirm) {
     return {
       status: 200,
@@ -552,11 +617,11 @@ export async function startHostUpgrade({
   }
   if (needsPgMigration) {
     const sqliteLastTag = resolveSqliteLastTag(effectiveEnv)
-    const keepCommand = keepSqliteUpgradeCommand()
+    const keepCommand = keepSqliteUpgradeCommand(effectiveEnv)
     return {
       status: 409,
       error: {
-        message: `目标版本 ${target} 仅支持 PostgreSQL 18 + Redis 8，当前控制面仍运行在 SQLite。请在宿主机执行一键迁移升级，或锁定在 ${sqliteLastTag} 保持 SQLite。`,
+        message: `目标版本 ${target} 仅支持 PostgreSQL 18 + Redis 8，当前控制面仍运行在 SQLite。请在宿主机执行一键迁移升级，或${sqliteLastTag ? `锁定在 ${sqliteLastTag}` : '保留当前已安装版本'}继续使用 SQLite。`,
         code: 'pg_migration_required',
         target,
         sqlite_last_tag: sqliteLastTag,
@@ -566,7 +631,7 @@ export async function startHostUpgrade({
       data: { ...status, started: false, target, command },
     }
   }
-  if (!status.update_available && !version) {
+  if (!status.update_available && !requested) {
     return {
       status: 200,
       data: { ...status, started: false, target, command, message: 'already_latest' },
@@ -584,6 +649,18 @@ export async function startHostUpgrade({
         target,
       },
       data: { ...status, started: false, target, command },
+    }
+  }
+  if (deployment.hostOnly) {
+    return {
+      status: 409,
+      error: {
+        message:
+          '原 Compose 部署的 --env-file 不在可访问的项目目录内。请在宿主机使用原有 --env-file 和 -f 文件顺序更新；面板不会改用 .env。',
+        code: 'host_upgrade_required',
+        target,
+      },
+      data: { ...status, started: false, target, command: null },
     }
   }
   const previous = await readHostUpgradeStatus({ ...options, deployment })
@@ -605,6 +682,15 @@ export async function startHostUpgrade({
         deployment.helper,
         '--label',
         `vm2api.upgrade.target=${target}`,
+        '-e',
+        `VM2API_GITHUB_REPO=${releaseRepo(effectiveEnv)}`,
+        '-e',
+        `VM2API_PANEL_DB_ENGINE=${dbEngine}`,
+        '-e',
+        `VM2API_PG_ONLY_MIN_VERSION=${resolvePgOnlyMinVersion(effectiveEnv)}`,
+        ...(normalizeTag(effectiveEnv.VM2API_SQLITE_LAST_TAG)
+          ? ['-e', `VM2API_SQLITE_LAST_TAG=${normalizeTag(effectiveEnv.VM2API_SQLITE_LAST_TAG)}`]
+          : []),
         '-v',
         `${deployment.root}:${deployment.root}`,
         '-v',
@@ -622,6 +708,7 @@ export async function startHostUpgrade({
         deployment.id,
         target,
         hostArch,
+        ...deployment.envFiles.flatMap((file) => ['--env-file', file]),
         ...deployment.files,
       ],
       { encoding: 'utf8', timeout: 120000, maxBuffer: 1024 * 1024 },

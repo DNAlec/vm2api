@@ -209,6 +209,19 @@ export function PreviewCanvas({
             quotedPlan.amount_minor > 0
           ? quotedPlan.amount_minor
           : undefined
+  const validAmount = (amount: number | undefined): amount is number =>
+    amount != null &&
+    Number.isSafeInteger(amount) &&
+    amount > 0 &&
+    !!commerce &&
+    amount <= commerce.max_amount_minor
+  const newTotal =
+    extensionEstimate != null && accessPass
+      ? accessPass.amount_minor + extensionEstimate
+      : undefined
+  const newTotalValid = validAmount(newTotal)
+  const oldTotalValid = validAmount(extensionEstimate)
+  const currentTotalValid = isNewViewer ? newTotalValid : oldTotalValid
   const extensionLabel =
     effectiveSku === 'custom'
       ? `月度扩展槽位（${minSlots} 槽 × ${minMonths} 个月）`
@@ -860,7 +873,9 @@ export function PreviewCanvas({
                     <dd>{yuan(accessPass.amount_minor)}</dd>
                   </>
                 )}
-                {extensionEstimate != null && extensionEstimate > 0 ? (
+                {extensionEstimate != null &&
+                Number.isSafeInteger(extensionEstimate) &&
+                extensionEstimate > 0 ? (
                   <>
                     <dt className='text-muted-foreground'>{extensionLabel}</dt>
                     <dd>{yuan(extensionEstimate)}</dd>
@@ -868,23 +883,28 @@ export function PreviewCanvas({
                     <dd className='text-xs text-muted-foreground'>
                       支持整单抵扣
                     </dd>
-                    {isNewViewer ? (
+                    {isNewViewer && newTotalValid ? (
                       <>
                         <dt className='font-medium'>
                           新用户一次结账应付（预览）
                         </dt>
-                        <dd className='font-semibold'>
-                          {yuan(accessPass.amount_minor + extensionEstimate)}
+                        <dd className='font-semibold'>{yuan(newTotal)}</dd>
+                      </>
+                    ) : null}
+                    {oldTotalValid ? (
+                      <>
+                        <dt className='text-muted-foreground'>
+                          老用户仅买
+                          {effectiveSku === 'custom' ? '扩展' : '套餐'}
+                          应付（预览）
+                        </dt>
+                        <dd className='font-medium'>
+                          {yuan(extensionEstimate)}
                         </dd>
                       </>
                     ) : null}
-                    <dt className='text-muted-foreground'>
-                      老用户仅买
-                      {effectiveSku === 'custom' ? '扩展' : '套餐'}应付（预览）
-                    </dt>
-                    <dd className='font-medium'>{yuan(extensionEstimate)}</dd>
                   </>
-                ) : extensionEstimate === 0 && isNewViewer ? (
+                ) : extensionEstimate === 0 && isNewViewer && newTotalValid ? (
                   <>
                     <dt className='text-muted-foreground'>优惠码</dt>
                     <dd className='text-xs text-muted-foreground'>
@@ -900,9 +920,11 @@ export function PreviewCanvas({
               <p className='text-xs text-muted-foreground'>
                 {extensionEstimate == null
                   ? '请选择可购买且已定价的套餐或使用权。'
-                  : extensionEstimate > 0
-                    ? `${isNewViewer ? `赠送的 ${accessPass.bonus_slots} 个槽位 ${accessPass.bonus_days} 天后到期不收费` : '老用户豁免使用权门槛'}；${renewable ? `后续续费仅按${extensionKind}锁定原价（${yuan(extensionEstimate)}）计算` : '所选购买选项不支持续费'}，支持一键切机带走全部权益。`
-                    : `一次性永久使用权；赠送的 ${accessPass.bonus_slots} 个槽位 ${accessPass.bonus_days} 天后到期不收费，后续可按需单独购买月度扩展槽位（${yuan(commerce.unit_amount_minor)}/槽/月）。`}
+                  : !currentTotalValid
+                    ? '未使用优惠码时金额超过订单上限，请调整配置或使用符合条件的优惠码。'
+                    : extensionEstimate > 0
+                      ? `${isNewViewer ? `赠送的 ${accessPass.bonus_slots} 个槽位 ${accessPass.bonus_days} 天后到期不收费` : '老用户豁免使用权门槛'}；${renewable ? `后续续费仅按${extensionKind}锁定原价（${yuan(extensionEstimate)}）计算` : '所选购买选项不支持续费'}，支持一键切机带走全部权益。`
+                      : `一次性永久使用权；赠送的 ${accessPass.bonus_slots} 个槽位 ${accessPass.bonus_days} 天后到期不收费，后续可按需单独购买月度扩展槽位（${yuan(commerce.unit_amount_minor)}/槽/月）。`}
               </p>
             </div>
           ) : null}

@@ -94,8 +94,8 @@ with tempfile.TemporaryDirectory(prefix="gemini-shards-") as temporary:
         host = FixtureHost(args)
         assert host.runtime_policy["accounts_per_daemon"] == 50
         assert host._use_sharded_daemon() is True
-        # UID ownership stays compatible with existing profiles, independently
-        # of the per-environment network slot.
+        # Each environment uses the upstream UID layout after legacy profile
+        # ownership is migrated on startup.
         for env in host.environments.values():
             uid = host.env_uid(env)
             assert uid == 1000 + env["slot"] % impl.ENV_UID_SLOTS

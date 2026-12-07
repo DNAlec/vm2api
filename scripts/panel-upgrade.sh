@@ -9,19 +9,68 @@ TAG=$5
 ARCH=$6
 shift 6
 cd "$ROOT"
+is_release_tag() {
+  case "$1" in *[!v0-9a-z.-]*) return 1 ;; esac
+  printf '%s\n' "$1" | grep -Eq '^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-nekocloud\.[0-9]{1,9})?$'
+}
+if ! is_release_tag "$TAG"; then
+  echo 'Invalid release tag' >&2
+  exit 1
+fi
+RELEASE_REPO=${VM2API_GITHUB_REPO:-DNAlec/vm2api}
+if ! printf '%s\n' "$RELEASE_REPO" | grep -Eq '^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$'; then
+  echo 'Invalid VM2API_GITHUB_REPO' >&2
+  exit 1
+fi
 
-COMPOSE_FILE_LIST=''
+NL='
+'
+ROOT_REAL=$(pwd -P)
+COMPOSE_ARGS=''
+ENV_DEST="$ROOT/.env"
+EXPLICIT_ENV_FILES=''
+PRIOR_ENV_ARGS=''
+CHECK_ENV_FILE=''
+validate_env_path() {
+  [ -f "$1" ] || return 1
+  canonical=$(readlink -f -- "$1") || return 1
+  case "$canonical" in "$ROOT_REAL"/*) return 0 ;; *) return 1 ;; esac
+}
+while [ "${1:-}" = --env-file ]; do
+  [ "$#" -ge 2 ] && validate_env_path "$2" || {
+    echo 'Cannot replay the original --env-file; update on the host with its original Compose files.' >&2; exit 1;
+  }
+  case "$2" in *"$NL"*) exit 1 ;; esac
+  if [ -n "$EXPLICIT_ENV_FILES" ]; then PRIOR_ENV_ARGS="$PRIOR_ENV_ARGS${NL}--env-file${NL}$ENV_DEST"; fi
+  EXPLICIT_ENV_FILES="$EXPLICIT_ENV_FILES${NL}$2"
+  # Later --env-file entries override earlier ones. Persist only to the last
+  # file, so that the original deployment command resolves the same settings.
+  ENV_DEST="$2"
+  shift 2
+done
+validate_env_files() (
+  set -f; IFS="$NL"
+  # The standard service also references .env as a service env_file even when
+  # project interpolation was launched with a separate --env-file list.
+  [ ! -L "$ROOT/.env" ] || validate_env_path "$ROOT/.env" || return 1
+  for file in $EXPLICIT_ENV_FILES; do validate_env_path "$file" || return 1; done
+  [ ! -L "$ENV_DEST" ] || validate_env_path "$ENV_DEST"
+)
+validate_env_files || { echo 'Environment file link is not accessible inside the project.' >&2; exit 1; }
+
+HAS_ARM64=no
+HAS_BUILD=no
 for file do
-  if [ -n "$COMPOSE_FILE_LIST" ]; then COMPOSE_FILE_LIST="$COMPOSE_FILE_LIST:"; fi
-  COMPOSE_FILE_LIST="$COMPOSE_FILE_LIST$file"
+  case "$file" in *"$NL"*) exit 1 ;; esac
+  COMPOSE_ARGS="$COMPOSE_ARGS${NL}-f${NL}$file"
+  case "$file" in
+    "$ROOT/docker-compose.arm64.yml"|docker-compose.arm64.yml) HAS_ARM64=yes ;;
+    "$ROOT/docker-compose.build.yml"|docker-compose.build.yml) HAS_BUILD=yes ;;
+  esac
 done
 
 DATA_DIR="data"
-case ":$COMPOSE_FILE_LIST:" in
-  *":$ROOT/docker-compose.arm64.yml:"*|*":docker-compose.arm64.yml:"*)
-    DATA_DIR=".local/arm64/data"
-    ;;
-esac
+[ "$HAS_ARM64" = no ] || DATA_DIR=".local/arm64/data"
 
 semver_ge() {
   a="${1#v}"
@@ -41,30 +90,310 @@ semver_ge() {
   [ "$a3" -ge "$b3" ]
 }
 
-env_has_pg_config() {
-  [ -f .env ] || return 1
-  if grep -qE '^VM2API_DB_DRIVER=postgres([[:space:]]|$)' .env 2>/dev/null; then
-    return 0
+env_value() {
+  values=$(compose config --environment) || return 1
+  printf '%s\n' "$values" | awk -v key="$1" 'index($0,key "=")==1 {print substr($0,length(key)+2); exit}'
+}
+
+compose() (
+  # Newline is excluded from labelled paths. Keep spaces and glob characters
+  # literal, and let repeated -f options take precedence over COMPOSE_FILE.
+  set -f; IFS="$NL"
+  set -- $COMPOSE_ARGS "$@"
+  if [ -n "$EXPLICIT_ENV_FILES" ]; then
+    set -- $PRIOR_ENV_ARGS --env-file "${CHECK_ENV_FILE:-$ENV_DEST}" "$@"
   fi
-  if grep -qE '^(DATABASE_URL|VM2API_DATABASE_URL)=.+' .env 2>/dev/null; then
-    return 0
+  env -u DOCKER_DEFAULT_PLATFORM -u VM2API_DB_DRIVER -u DB_DRIVER \
+    -u VM2API_DATABASE_URL -u DATABASE_URL docker compose \
+    --project-directory "$ROOT" --project-name "$PROJECT" "$@"
+)
+
+# Inspect the interpolation environment rather than the service's built-in
+# postgres default: that default alone cannot establish that kin.db was migrated.
+resolve_db_state() {
+  DB_STATE=unset
+  # A deployment can bind its database outside this checkout. The engine of
+  # the backend that scheduled this helper is independent of that file path.
+  [ -n "${VM2API_PANEL_DB_ENGINE:-}" ] || [ -f "$DATA_DIR/kin.db" ] || semver_ge "$TAG" "$PG_ONLY_MIN_VERSION" || return 0
+  config_env=$(compose config --environment) || { echo 'Cannot resolve Compose database settings.' >&2; exit 1; }
+  DB_STATE=$(printf '%s\n' "$config_env" | awk '
+    /^VM2API_DB_DRIVER=/ { driver=tolower(substr($0,index($0,"=")+1)) }
+    /^(VM2API_DATABASE_URL|DATABASE_URL)=postgres(ql)?:\/\// { pg_url=1 }
+    END {
+      if (driver=="sqlite" || driver=="sqlite3") print "sqlite"
+      else if (driver=="pg" || driver=="postgres" || driver=="postgresql" || pg_url) print "postgres"
+      else print "unset"
+    }
+  ')
+  unset config_env
+  intent=$DB_STATE
+  evidence=$(service_db_state '') || return 1
+  DB_STATE=${evidence%%:*}
+  if [ "$DB_STATE" = postgres ] && [ "$intent" = sqlite ]; then
+    echo 'The Compose service conflicts with the configured SQLite driver; reconcile the deployment on the host.' >&2
+    return 1
   fi
-  return 1
+  if [ "$DB_STATE" = postgres ] && [ "$intent" != postgres ] && [ "${VM2API_PANEL_DB_ENGINE:-}" != postgres ]; then
+    # A literal service setting or service-level env_file also establishes PG
+    # intent. The unexpanded built-in ${VM2API_DB_DRIVER:-postgres} does not.
+    literal=$(service_db_state "${evidence#*:}" --no-interpolate) || return 1
+    [ "${literal%%:*}" = postgres ] || DB_STATE=unset
+  fi
+}
+
+service_db_state() {
+  evidence_keys=$1; shift
+  require_connection=no
+  if [ "${VM2API_PANEL_DB_ENGINE:-}" = postgres ] && semver_ge "$TAG" "$PG_ONLY_MIN_VERSION"; then require_connection=yes; fi
+  rendered=$(compose config "$@" --format json vm2api) || return 1
+  printf '%s' "$rendered" | docker exec -i "$CONTAINER" node -e '
+    const { environment = {}, env_file = [] } = JSON.parse(require("node:fs").readFileSync(0, "utf8")).services.vm2api
+    const driverKey = environment.VM2API_DB_DRIVER ? "VM2API_DB_DRIVER" : "DB_DRIVER"
+    const driver = String(environment[driverKey] || "").trim().toLowerCase()
+    const keys = [driverKey, "VM2API_DATABASE_URL", "DATABASE_URL"]
+    // A PG backend can use separate connection fields instead of a URL.
+    // Older Compose files also supplied default PG hosts to SQLite, so only
+    // accept a host on its own when the running backend has confirmed PG.
+    if (process.argv[2] === "postgres") keys.push("VM2API_PG_HOST", "DATABASE_HOST", "PGHOST")
+    const pg = (key) => key.endsWith("_DRIVER") ? ["postgres", "postgresql", "pg"].includes(String(environment[key] || "").trim().toLowerCase()) : key.endsWith("HOST") ? Boolean(String(environment[key] || "").trim()) : /^postgres(ql)?:\/\//.test(environment[key])
+    if (process.argv[3] === "yes" && !["sqlite", "sqlite3"].includes(driver)) {
+      const url = environment.VM2API_DATABASE_URL || environment.DATABASE_URL
+      if (url ? !/^postgres(ql)?:\/\//.test(url) : !keys.some(key => key.endsWith("HOST") && pg(key))) {
+        console.error("The target service lacks PostgreSQL connection settings; the running backend was kept.")
+        process.exit(1)
+      }
+    }
+    // --no-interpolate retains env_file paths rather than expanding the files.
+    // A PG key present in the rendered service and absent from its raw overrides
+    // must have come from the service env_file. An unrelated env_file is not proof.
+    const evidence = process.argv[1]
+      ? process.argv[1].split(",").filter(key => pg(key) || (!Object.hasOwn(environment, key) && env_file.length > 0))
+      : keys.filter(pg)
+    console.log(["sqlite", "sqlite3"].includes(driver) ? "sqlite" : evidence.length ? "postgres:" + evidence.join(",") : "unset")
+  ' "$evidence_keys" "${VM2API_PANEL_DB_ENGINE:-}" "$require_connection"
 }
 
 PG_ONLY_MIN_VERSION="${VM2API_PG_ONLY_MIN_VERSION:-2.0.0}"
 SQLITE_LAST_TAG="${VM2API_SQLITE_LAST_TAG:-v1.5.160}"
-if [ -f "$DATA_DIR/kin.db" ] && ! env_has_pg_config && semver_ge "$TAG" "$PG_ONLY_MIN_VERSION"; then
-  echo "Refusing in-panel upgrade to $TAG on unmigrated SQLite ($DATA_DIR/kin.db)." >&2
+check_db_upgrade() {
+  resolve_db_state || { echo 'Cannot resolve Compose database settings.' >&2; exit 1; }
+  case "${VM2API_PANEL_DB_ENGINE:-}:$DB_STATE" in
+    postgres:postgres|sqlite:sqlite|sqlite:unset|:*) ;;
+    *) echo 'The Compose database does not match the running backend; reconcile the deployment on the host before upgrading.' >&2; exit 1 ;;
+  esac
+  [ "$DB_STATE" != postgres ] && semver_ge "$TAG" "$PG_ONLY_MIN_VERSION" || return 0
+  echo "Refusing in-panel upgrade to $TAG: PostgreSQL is not confirmed for the target service." >&2
   echo "Target $TAG requires PostgreSQL 18 + Redis 8. Run on the host instead:" >&2
-  echo "  Migrate to PG18 + Redis 8: curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version $TAG" >&2
-  echo "  Keep SQLite ($SQLITE_LAST_TAG): curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite" >&2
+  echo "  Migrate to PG18 + Redis 8: curl -sSL https://raw.githubusercontent.com/$RELEASE_REPO/main/deploy/install.sh | sudo env VM2API_GITHUB_REPO=$RELEASE_REPO bash -s -- upgrade --migrate-pg --version $TAG" >&2
+  keep_label="current installed version"
+  keep_env=""
+  if [ -n "${VM2API_SQLITE_LAST_TAG:-}" ]; then
+    if ! is_release_tag "$SQLITE_LAST_TAG" || semver_ge "$SQLITE_LAST_TAG" "$PG_ONLY_MIN_VERSION"; then
+      echo 'Invalid VM2API_SQLITE_LAST_TAG' >&2
+      exit 78
+    fi
+    keep_label="$SQLITE_LAST_TAG"
+    keep_env=" VM2API_SQLITE_LAST_TAG=$SQLITE_LAST_TAG"
+  elif [ "$(printf '%s' "$RELEASE_REPO" | tr '[:upper:]' '[:lower:]')" = dofastted/vm2api ]; then
+    case "$(env_value VM2API_IMAGE | tr '[:upper:]' '[:lower:]')" in ''|ghcr.io/dofastted/vm2api) keep_label="$SQLITE_LAST_TAG" ;; esac
+  fi
+  echo "  Keep SQLite ($keep_label): curl -sSL https://raw.githubusercontent.com/$RELEASE_REPO/main/deploy/install.sh | sudo env VM2API_GITHUB_REPO=$RELEASE_REPO$keep_env bash -s -- upgrade --keep-sqlite" >&2
   exit 78
-fi
+}
+check_db_upgrade
 
-compose() {
-  COMPOSE_FILE="$COMPOSE_FILE_LIST" env -u DOCKER_DEFAULT_PLATFORM docker compose \
-    --project-directory "$ROOT" --project-name "$PROJECT" "$@"
+IMAGE_TAG=''
+DEFAULT_FORK_IMAGE=''
+TARGET_IMAGE_ID=''
+
+# Use temporary image overrides until verification, or until failure handling
+# detects that Compose has already replaced the control-plane container.
+compose_target() {
+  if [ -n "${IMAGE_TAG:-}" ]; then
+    if [ -n "${DEFAULT_FORK_IMAGE:-}" ]; then
+      VM2API_IMAGE="$DEFAULT_FORK_IMAGE" VM2API_IMAGE_TAG="$IMAGE_TAG" compose "$@"
+    else
+      VM2API_IMAGE_TAG="$IMAGE_TAG" compose "$@"
+    fi
+  else
+    compose "$@"
+  fi
+}
+
+write_image_settings() {
+  awk -v image="$DEFAULT_FORK_IMAGE" -v tag="$IMAGE_TAG" '
+    /^[[:space:]]*(export[[:space:]]+)?VM2API_IMAGE[[:space:]]*=/ && image!="" {
+      if (!seen_image++) print "VM2API_IMAGE=" image
+      next
+    }
+    /^[[:space:]]*(export[[:space:]]+)?VM2API_IMAGE_TAG[[:space:]]*=/ {
+      if (!seen_tag++) print "VM2API_IMAGE_TAG=" tag
+      next
+    }
+    {print}
+    END {
+      if (image!="" && !seen_image) print "VM2API_IMAGE=" image
+      if (!seen_tag) print "VM2API_IMAGE_TAG=" tag
+    }
+  ' "$1" > "$2"
+}
+
+rendered_image() {
+  model=$(compose "$@" config --format json vm2api) || return 1
+  printf '%s' "$model" | docker exec -i "$CONTAINER" node -e '
+    const image=JSON.parse(require("node:fs").readFileSync(0,"utf8")).services.vm2api.image
+    if (!image) process.exit(1); console.log(image)
+  '
+}
+
+persist_image_config() (
+  # Stage alongside the actual file. sed -i would sever an operator's link,
+  # and a fixed .bak path could overwrite a backup belonging to the operator.
+  validate_env_files || return 1
+  dest=$ENV_DEST
+  if [ -L "$dest" ]; then
+    [ -f "$dest" ] && dest=$(readlink -f "$dest") || { echo 'Invalid environment symlink.' >&2; return 1; }
+  fi
+  [ ! -e "$dest" ] || [ -f "$dest" ] || return 1
+  stage=$(mktemp "${dest}.XXXXXXXX") || return 1
+  trap 'rm -f -- "$stage"' EXIT
+  input=/dev/null
+  if [ -f "$dest" ]; then
+    cp -p -- "$dest" "$stage" || return 1
+    input=$dest
+  fi
+  write_image_settings "$input" "$stage" || return 1
+  if [ "${1:-}" = check ]; then
+    # Interpolation in an earlier --env-file can capture the old tag. Compare
+    # the actual images before pulling or recreating; never overwrite the wrong
+    # layer and leave the next host-side 'up' pointing at a different image.
+    if [ -n "$DEFAULT_FORK_IMAGE" ]; then
+      target=$(VM2API_IMAGE="$DEFAULT_FORK_IMAGE" VM2API_IMAGE_TAG="$IMAGE_TAG" rendered_image) || return 1
+    else
+      target=$(VM2API_IMAGE_TAG="$IMAGE_TAG" rendered_image) || return 1
+    fi
+    durable=$(CHECK_ENV_FILE="$stage" rendered_image) || return 1
+    case "$target" in *:"$IMAGE_TAG") [ "$target" = "$durable" ] ;; *) return 1 ;; esac
+  else
+    mv -f -- "$stage" "$dest"
+  fi
+)
+
+staged_checkout_is_safe() (
+  # checkout can silently consume a staged edit already identical to the new
+  # commit. A failed build followed by checkout of the old ref would lose it.
+  staged=$(mktemp) || return 1
+  trap 'rm -f -- "$staged"' EXIT
+  git diff --cached --name-only --no-renames -z "$1" -- > "$staged" || return 1
+  [ ! -s "$staged" ] || xargs -0 git --literal-pathspecs diff --quiet "$1" "$2" -- < "$staged"
+)
+
+environment_path_is_safe() (
+  # Git does not follow a pathspec through a symlink. Check every link that
+  # resolves the path (including links in link targets), then the actual file.
+  dir=$ROOT_REAL
+  case "$1" in "$ROOT"/*) rest=${1#"$ROOT"/} ;; *) return 1 ;; esac
+  hops=0
+  while [ -n "$rest" ]; do
+    part=${rest%%/*}
+    if [ "$part" = "$rest" ]; then rest=''; else rest=${rest#*/}; fi
+    case "$part" in
+      ''|.) continue ;;
+      ..) [ "$dir" != "$ROOT_REAL" ] || return 1; dir=${dir%/*}; continue ;;
+    esac
+    entry="$dir/$part"
+    if [ -L "$entry" ]; then
+      git --literal-pathspecs diff --quiet "$SOURCE_HEAD" "$SOURCE_TARGET" -- "$entry" || return 1
+      hops=$((hops+1)); [ "$hops" -le 40 ] || return 1
+      # Preserve trailing newlines long enough to reject an ambiguous link.
+      link=$(readlink -- "$entry" && printf '.') || return 1
+      link=${link%.}; link=${link%"$NL"}
+      case "$link" in
+        *"$NL"*) return 1 ;;
+        "$ROOT_REAL"/*) dir=$ROOT_REAL; link=${link#"$ROOT_REAL"/} ;;
+        "$ROOT_REAL") dir=$ROOT_REAL; link=. ;;
+        /*) return 1 ;;
+      esac
+      rest="$link${rest:+/$rest}"
+    elif [ -n "$rest" ]; then
+      # An untracked env file may live below a directory that the target tag
+      # converts to a symlink. Its own path need not occur in either commit.
+      target_entry=$(git --literal-pathspecs ls-tree "$SOURCE_TARGET" -- "$entry") || return 1
+      case "$target_entry" in ''|'040000 '*) ;; *) return 1 ;; esac
+      dir=$entry
+    else
+      git --literal-pathspecs diff --quiet "$SOURCE_HEAD" "$SOURCE_TARGET" -- "$entry" || return 1
+    fi
+  done
+)
+
+environment_checkout_is_safe() (
+  set -f; IFS="$NL"
+  for file in "$ROOT/.env" $EXPLICIT_ENV_FILES; do environment_path_is_safe "$file" || return 1; done
+)
+
+restore_source() {
+  # Do not reset a branch moved by somebody else during the build.
+  if [ "$(git rev-parse HEAD)" != "$SOURCE_TARGET" ]; then
+    echo 'Source HEAD changed during the upgrade; leaving it for manual recovery.' >&2
+    return 1
+  fi
+  staged_checkout_is_safe "$SOURCE_TARGET" "$SOURCE_HEAD" || {
+    echo 'Rollback would consume a staged change made during the upgrade; the index was kept.' >&2; return 1;
+  }
+  if [ -n "$SOURCE_BRANCH" ]; then
+    [ "$(git rev-parse "refs/heads/$SOURCE_BRANCH")" = "$SOURCE_HEAD" ] || return 1
+    git checkout --no-overwrite-ignore "$SOURCE_BRANCH" || return 1
+  else
+    git checkout --no-overwrite-ignore --detach "$SOURCE_HEAD" || return 1
+  fi
+  echo 'Restored the previous source checkout.' >&2
+}
+
+finish_upgrade_on_failure() {
+  result=$?
+  trap - EXIT
+  remove_env_backup=yes
+  if [ "$result" -ne 0 ]; then
+    running_id=$(docker inspect --format '{{.Id}}' "$CONTAINER" 2>/dev/null || true)
+    running_image=$(docker inspect --format '{{.Image}}' "$CONTAINER" 2>/dev/null || true)
+    if [ "$RECREATE_ATTEMPTED" = yes ] && [ -n "$running_id" ] && [ "$running_id" != "$PREVIOUS_ID" ]; then
+      if [ -n "$IMAGE_TAG" ]; then
+        # A replacement can still run the old image (e.g. a pinned override).
+        # Persist VERSION only after the backend itself confirms the release.
+        version_status=0
+        probe version "$TAG" || version_status=$?
+        if [ "$version_status" = 0 ]; then
+          echo 'Upgrade failed after container replacement; recording the verified running version.' >&2
+          if ! persist_image_config || ! printf '%s\n' "${TAG#v}" > VERSION; then
+            echo 'Could not record the verified version; inspect the running container and .env manually.' >&2
+          fi
+        elif [ "$version_status" != 2 ] && [ -n "$TARGET_IMAGE_ID" ] && [ "$running_image" = "$TARGET_IMAGE_ID" ] && [ "$running_image" != "$PREVIOUS_IMAGE" ]; then
+          echo 'Replacement runs the pulled target image; recording its image settings, but the backend version could not be verified.' >&2
+          persist_image_config || echo 'Could not record target image configuration; inspect the running container and .env manually.' >&2
+        else
+          echo 'Could not confirm the requested release is running; preserving the previous image settings and VERSION.' >&2
+        fi
+      fi
+    elif [ "$RECREATE_ATTEMPTED" = yes ] && [ -z "$running_id" ]; then
+      remove_env_backup=no
+      echo 'Could not determine the running container; inspect the container and .env manually.' >&2
+    elif [ -n "$SQLITE_ENV_BACKUP" ]; then
+      if [ "$SQLITE_ENV_EXISTED" = yes ]; then
+        validate_env_files && cp -p "$SQLITE_ENV_BACKUP" "$ENV_DEST" || remove_env_backup=no
+      else
+        rm -f "$ENV_DEST" || remove_env_backup=no
+      fi
+    fi
+    if [ "$SOURCE_SWITCHED" = yes ] && { [ "$RECREATE_ATTEMPTED" = no ] || [ "$running_id" = "$PREVIOUS_ID" ]; }; then
+      restore_source || echo "Could not restore previous source $SOURCE_HEAD; inspect local Git changes." >&2
+    fi
+  fi
+  if [ -n "$SQLITE_ENV_BACKUP" ]; then
+    if [ "$remove_env_backup" = yes ]; then rm -f "$SQLITE_ENV_BACKUP"
+    else echo "Previous .env backup retained at $SQLITE_ENV_BACKUP." >&2; fi
+  fi
+  exit "$result"
 }
 
 # Use the HTTP server's kernel client, so this also catches auth/protocol regressions.
@@ -126,7 +455,13 @@ probe() {
         const health = await fetch(`${base}/health`, { signal: AbortSignal.timeout(4000) })
         if (!health.ok) throw new Error(`Backend health: HTTP ${health.status}`)
         const version = await json("/api/panel/version")
-        if (version.current_tag !== target) throw new Error(`Backend still at ${version.current_tag}`)
+        // Older fork releases reported an empty current_tag for a fork VERSION.
+        const raw = String(version.current || "").trim()
+        const reported = version.current_tag || (raw.startsWith("v") ? raw : "v" + raw)
+        if (reported !== target) {
+          console.error(`Backend still at ${reported}`)
+          process.exit(2)
+        }
         for (const id of JSON.parse(baseline)) {
           if (!kernelHealthy(await json(`/api/panel/vms/${encodeURIComponent(id)}`))) {
             throw new Error(`Previously healthy slot ${id} failed kernel verification`)
@@ -144,70 +479,91 @@ probe() {
 sleep 2
 BASELINE=$(probe snapshot "$TAG")
 echo "Recording healthy slot kernels before upgrade: $BASELINE"
-if [ -d .git ]; then
+PREVIOUS_IMAGE=''
+SQLITE_ENV_BACKUP=''
+SQLITE_ENV_EXISTED=no
+SOURCE_SWITCHED=no
+RECREATE_ATTEMPTED=no
+trap finish_upgrade_on_failure EXIT
+
+if [ -e .git ]; then
   if [ "$ARCH" = arm64 ]; then
-    case ":$COMPOSE_FILE_LIST:" in
-      *":$ROOT/docker-compose.arm64.yml:"*) ;;
-      *) echo 'ARM64 source install lacks docker-compose.arm64.yml' >&2; exit 1 ;;
-    esac
+    [ "$HAS_ARM64" = yes ] || { echo 'ARM64 source install lacks docker-compose.arm64.yml' >&2; exit 1; }
   fi
   export GIT_TERMINAL_PROMPT=0
   command -v git >/dev/null || apk add --no-cache git >/dev/null
   git config --global --add safe.directory "$ROOT"
-  # History was rewritten once to drop build artifacts; --force lets old clones take the new tags.
-  git fetch --force --tags origin
-  # Routing and interception rules are tracked defaults but live operator config.
-  # claude-code-spec.json is a read-only release protocol spec and must advance with TAG.
-  CONFIG_BACKUP=$(mktemp -d)
-  if [ -d src/config ]; then
-    cp -a src/config "$CONFIG_BACKUP/config"
-    rm -f "$CONFIG_BACKUP/config/claude-code-spec.json"
-  fi
-  restore_config() {
-    if [ -d "$CONFIG_BACKUP/config" ]; then
-      mkdir -p src/config
-      cp -a "$CONFIG_BACKUP/config/." src/config/
-    fi
-    rm -rf "$CONFIG_BACKUP"
-  }
-  if ! git checkout -f --detach "$TAG"; then
-    restore_config
+  SOURCE_HEAD=$(git rev-parse --verify HEAD)
+  SOURCE_BRANCH=$(git symbolic-ref -q --short HEAD || true)
+  # Resolve the requested repository without replacing a same-named local tag.
+  git fetch --no-tags "https://github.com/$RELEASE_REPO.git" "refs/tags/$TAG"
+  SOURCE_TARGET=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
+  # Release protocol tables must match the code. Do not discard any edits.
+  if ! git diff --quiet -- src/config/claude-code-spec.json src/config/agy-acp-spec.json ||
+     ! git diff --cached --quiet -- src/config/claude-code-spec.json src/config/agy-acp-spec.json; then
+    echo 'Release protocol specs have local changes; reconcile them before upgrading.' >&2
     exit 1
   fi
-  restore_config
-  chmod 755 bin/kin-* 2>/dev/null || true
-  grep -q '^!CHANGELOG.md$' .dockerignore 2>/dev/null || printf '\n!CHANGELOG.md\n' >> .dockerignore
-  if [ "$ARCH" = amd64 ]; then
-    case ":$COMPOSE_FILE_LIST:" in
-      *":$ROOT/docker-compose.build.yml:"*) ;;
-      *) COMPOSE_FILE_LIST="$COMPOSE_FILE_LIST:$ROOT/docker-compose.build.yml" ;;
-    esac
+  # Git carries non-conflicting local edits and refuses to overwrite conflicting
+  # ones. Copying all of src/config would undo upstream changes to clean files.
+  staged_checkout_is_safe "$SOURCE_HEAD" "$SOURCE_TARGET" || { echo 'The target release changes staged paths; reconcile the index before upgrading.' >&2; exit 1; }
+  environment_checkout_is_safe || { echo 'The release changes an active Compose environment file; reconcile it on the host before upgrading.' >&2; exit 1; }
+  git checkout --no-overwrite-ignore --detach "$SOURCE_TARGET"
+  SOURCE_SWITCHED=yes
+  validate_env_files || { echo 'Cannot replay the original environment after checkout.' >&2; exit 1; }
+  if [ "$ARCH" = amd64 ] && [ "$HAS_BUILD" = no ]; then
+    COMPOSE_ARGS="$COMPOSE_ARGS${NL}-f${NL}$ROOT/docker-compose.build.yml"
   fi
-  compose build vm2api
+  check_db_upgrade  # The new release may ship a different Compose definition.
+  (
+    # A few old releases excluded CHANGELOG.md from the build context. Give
+    # only this build a Dockerfile-specific ignore file; never edit .dockerignore.
+    ignore=Dockerfile.dockerignore
+    [ "$ARCH" != arm64 ] || ignore=deploy/Dockerfile.arm64-control.dockerignore
+    if [ -f "${ignore%.dockerignore}" ] && [ -f .dockerignore ] && grep -Fqx '*.md' .dockerignore && ! grep -Fqx '!CHANGELOG.md' .dockerignore &&
+       [ ! -e "$ignore" ] && [ ! -L "$ignore" ]; then
+      (set -C; : > "$ignore") || exit 1
+      trap 'rm -f -- "$ignore"' EXIT
+      cat .dockerignore > "$ignore"
+      printf '\n!CHANGELOG.md\n' >> "$ignore"
+    fi
+    compose build vm2api
+  )
 else
   IMAGE_TAG=$TAG
   [ "$ARCH" != arm64 ] || IMAGE_TAG=$TAG-arm64
-  touch .env
-  if grep -q '^VM2API_IMAGE_TAG=' .env; then
-    sed -i.bak "s|^VM2API_IMAGE_TAG=.*|VM2API_IMAGE_TAG=$IMAGE_TAG|" .env
-    rm -f .env.bak
-  else
-    printf '\nVM2API_IMAGE_TAG=%s\n' "$IMAGE_TAG" >> .env
+  # Newer fork installs persist the image repository. Older installs may rely
+  # on Compose's upstream default; select the fork image for those installs.
+  DEFAULT_FORK_IMAGE=''
+  IMAGE_CONFIG=$(env_value VM2API_IMAGE)
+  if [ "$(printf '%s' "$RELEASE_REPO" | tr '[:upper:]' '[:lower:]')" = dnalec/vm2api ] && [ -z "$IMAGE_CONFIG" ]; then
+    DEFAULT_FORK_IMAGE=ghcr.io/dnalec/vm2api
   fi
-  compose pull vm2api
+  if [ -n "$EXPLICIT_ENV_FILES" ] && ! persist_image_config check; then
+    echo 'Cannot persist the target image with the original --env-file order; update using the original Compose invocation on the host.' >&2
+    exit 1
+  fi
+  # Pull with temporary overrides so a failed download leaves .env intact.
+  compose_target pull vm2api
   # Image upgrades do not refresh Compose files. Add only the bind missing
   # from the effective configuration; leave operator files and mounts alone.
-  CONFIG=$(compose config --format json vm2api)
-  HAS_CRAG_BIND=$(printf '%s' "$CONFIG" | docker exec -i "$CONTAINER" node -e '
+  CONFIG=$(compose_target config --format json vm2api)
+  SERVICE_CONFIG=$(printf '%s' "$CONFIG" | docker exec -i "$CONTAINER" node -e '
     try {
-      const { volumes = [] } = JSON.parse(require("node:fs").readFileSync(0, "utf8")).services.vm2api
+      const { image, volumes = [] } = JSON.parse(require("node:fs").readFileSync(0, "utf8")).services.vm2api
       console.log(volumes.some(({ target }) => target === "/run/crag-host-machine-id") ? "yes" : "no")
+      console.log(image || "")
     } catch {
       console.error("Could not inspect the vm2api Compose mounts")
       process.exit(1)
     }
   ')
   unset CONFIG
+  HAS_CRAG_BIND=$(printf '%s\n' "$SERVICE_CONFIG" | head -n 1)
+  IMAGE_REF=$(printf '%s\n' "$SERVICE_CONFIG" | sed -n '2p')
+  case "$IMAGE_REF" in
+    *:"$IMAGE_TAG") TARGET_IMAGE_ID=$(docker image inspect --format '{{.Id}}' "$IMAGE_REF") ;;
+  esac
   if [ "$HAS_CRAG_BIND" = no ]; then
     # Keep the overlay on disk: Compose records its path for later panel upgrades.
     CRAG_BIND_FILE=$(mktemp "$ROOT/.vm2api-crag-host-machine-id.XXXXXX")
@@ -223,31 +579,56 @@ services:
           create_host_path: false
 EOF
     chmod 0644 "$CRAG_BIND_FILE"
-    COMPOSE_FILE_LIST="$COMPOSE_FILE_LIST:$CRAG_BIND_FILE"
+    COMPOSE_ARGS="$COMPOSE_ARGS${NL}-f${NL}$CRAG_BIND_FILE"
   fi
 fi
 
-# Protect existing SQLite deployments when upgrading to PG-capable releases:
-# do not let docker-compose.yml's default DATABASE_HOST flip an unmigrated kin.db onto PostgreSQL.
-if [ -f "$DATA_DIR/kin.db" ]; then
-  touch .env
-  if ! grep -qE '^(VM2API_DB_DRIVER|DATABASE_URL|VM2API_DATABASE_URL)=' .env; then
-    printf '\nVM2API_DB_DRIVER=sqlite\n' >> .env
+if [ -n "$IMAGE_TAG" ]; then
+  PREVIOUS_IMAGE=$(docker inspect --format '{{.Image}}' "$CONTAINER")
+fi
+
+# Protect existing SQLite deployments from Compose's PostgreSQL default. Save
+# .env before adding the setting, so a failure before replacement can undo it.
+if [ "${VM2API_PANEL_DB_ENGINE:-}" = sqlite ] || [ -f "$DATA_DIR/kin.db" ]; then
+  if [ "$DB_STATE" = unset ]; then
+    backup_file=$(mktemp "$ROOT/.vm2api-env-backup.XXXXXX")
+    if [ -f "$ENV_DEST" ]; then
+      if ! cp -p "$ENV_DEST" "$backup_file"; then
+        rm -f "$backup_file"
+        exit 1
+      fi
+      SQLITE_ENV_EXISTED=yes
+    fi
+    SQLITE_ENV_BACKUP=$backup_file
+    printf '\nVM2API_DB_DRIVER=sqlite\n' >> "$ENV_DEST"
+    if [ "${VM2API_PANEL_DB_ENGINE:-}" = sqlite ]; then
+      pinned=$(service_db_state '') && [ "${pinned%%:*}" = sqlite ] || {
+        echo 'The service does not honor the SQLite pin; upgrade cancelled.' >&2; exit 1;
+      }
+    fi
   fi
 fi
 
-compose up -d --no-deps --force-recreate vm2api
+RECREATE_ATTEMPTED=yes
+compose_target up -d --no-deps --force-recreate vm2api
 CURRENT_ID=$(docker inspect --format '{{.Id}}' "$CONTAINER")
 if [ "$CURRENT_ID" = "$PREVIOUS_ID" ]; then
   echo 'Compose did not replace the running control plane' >&2
   exit 1
 fi
+[ -z "$SQLITE_ENV_BACKUP" ] || rm -f "$SQLITE_ENV_BACKUP"
+SQLITE_ENV_BACKUP=''
+if [ -z "$IMAGE_TAG" ]; then trap - EXIT; fi
 
 # Check the backend and previously healthy slots, rather than trusting VERSION.
 attempt=0
 while [ "$attempt" -lt 45 ]; do
   if probe verify "$TAG" "$BASELINE"; then
-    [ -d .git ] || printf '%s\n' "${TAG#v}" > VERSION
+    if [ -n "$IMAGE_TAG" ]; then
+      persist_image_config
+      printf '%s\n' "${TAG#v}" > VERSION
+      trap - EXIT
+    fi
     # Sync CRAG kernel and native Claude Code across slots (hits local cache when
     # the upgraded image already unpacked the pinned release) before fleet-services.
     if ! docker exec "$CONTAINER" test -f /opt/vm2api/scripts/update-crag.mjs >/dev/null 2>&1; then

@@ -1441,6 +1441,7 @@ def test_credential_json_export_and_in_place_rt_reauthorization():
 
         with (
             patch.object(host_mod, "check_root_owned"),
+            patch.object(host_mod, "migrate_profile_uid"),
             patch.object(
                 host_mod,
                 "profile_secrets",

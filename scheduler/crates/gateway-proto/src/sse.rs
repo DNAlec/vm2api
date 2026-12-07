@@ -89,6 +89,7 @@ pub struct SseProcessorConfig {
 pub struct Utf8SseFrameDecoder {
     buf: BytesMut,
     max_buffer_bytes: usize,
+    scan_from: usize,
 }
 
 impl Utf8SseFrameDecoder {
@@ -96,6 +97,7 @@ impl Utf8SseFrameDecoder {
         Self {
             buf: BytesMut::new(),
             max_buffer_bytes: max_buffer_bytes.max(1024),
+            scan_from: 0,
         }
     }
 
@@ -109,20 +111,73 @@ impl Utf8SseFrameDecoder {
         }
         self.buf.extend_from_slice(chunk);
         let mut frames = Vec::new();
-        while let Some(end) = find_frame_delimiter(&self.buf) {
-            let frame = self.buf.split_to(end).freeze();
+        while let Some(end) = find_frame_delimiter(&self.buf[self.scan_from..]) {
+            let frame = self.buf.split_to(self.scan_from + end).freeze();
             frames.push(frame);
+            self.scan_from = 0;
         }
+        // A delimiter can straddle chunks, but only its first two bytes can
+        // have been scanned already. Avoid rescanning the rest of the frame.
+        self.scan_from = self.buf.len().saturating_sub(2);
         Ok(frames)
     }
 
     /// Flush any trailing incomplete frame at EOF.
     pub fn finish(&mut self) -> Option<Bytes> {
+        self.scan_from = 0;
         if self.buf.is_empty() {
             None
         } else {
             Some(self.buf.split().freeze())
         }
+    }
+}
+
+#[cfg(test)]
+mod decoder_tests {
+    use super::Utf8SseFrameDecoder;
+    use bytes::Bytes;
+
+    #[test]
+    fn decoder_preserves_frames_across_every_chunk_boundary() {
+        let input = b"data: first\n\ndata: second\r\n\r\ndata: third\n\r\npartial";
+        let expected = [
+            Bytes::from_static(b"data: first\n\n"),
+            Bytes::from_static(b"data: second\r\n\r\n"),
+            Bytes::from_static(b"data: third\n\r\n"),
+        ];
+        for split in 0..=input.len() {
+            let mut decoder = Utf8SseFrameDecoder::new(1024);
+            let mut frames = decoder.push(&input[..split]).unwrap();
+            frames.extend(decoder.push(&input[split..]).unwrap());
+            assert_eq!(frames, expected, "split at {split}");
+            assert_eq!(decoder.finish(), Some(Bytes::from_static(b"partial")));
+            assert_eq!(
+                decoder.push(b"data: reused\n\n").unwrap(),
+                [Bytes::from_static(b"data: reused\n\n")]
+            );
+        }
+
+        let mut decoder = Utf8SseFrameDecoder::new(1024);
+        let mut frames = Vec::new();
+        for byte in input {
+            frames.extend(decoder.push(std::slice::from_ref(byte)).unwrap());
+        }
+        assert_eq!(frames, expected);
+        assert_eq!(decoder.finish(), Some(Bytes::from_static(b"partial")));
+    }
+
+    #[test]
+    fn decoder_advances_scan_position_for_long_incomplete_frame() {
+        let mut decoder = Utf8SseFrameDecoder::new(128 * 1024);
+        for _ in 0..20_000 {
+            assert!(decoder.push(b":a\n").unwrap().is_empty());
+            assert_eq!(decoder.scan_from, decoder.buf.len().saturating_sub(2));
+        }
+        let frames = decoder.push(b"\n").unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), 60_001);
+        assert_eq!(decoder.scan_from, 0);
     }
 }
 

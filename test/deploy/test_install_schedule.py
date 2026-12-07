@@ -36,6 +36,7 @@ class ScheduleTests(unittest.TestCase):
 need_root() { :; }
 require_cmds() { :; }
 resolve_host_arch() { HOST_ARCH="${TEST_ARCH:-amd64}"; }
+cli_database_state() { echo fresh; }
 fetch_release_files() { :; }
 ensure_env() { :; }
 env_set() { :; }
@@ -265,6 +266,7 @@ docker() {
             mock = r'''
 need_root() { :; }
 resolve_host_arch() { HOST_ARCH=amd64; }
+project_control_container() { echo fixture-cid; }
 docker() {
   case "$1" in
     ps) printf 'kin-31\n' ;;
@@ -288,7 +290,7 @@ docker() {
             self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
             self.assertEqual(
                 trace.read_text().splitlines(),
-                ["exec vm2api node /opt/vm2api/scripts/fleet-services.mjs /opt/vm2api --reconcile --dry-run"],
+                ["exec fixture-cid node /opt/vm2api/scripts/fleet-services.mjs /opt/vm2api --reconcile --dry-run"],
             )
 
             trace.unlink()
@@ -302,7 +304,7 @@ docker() {
                 trace.read_text().splitlines(),
                 [
                     "pull ghcr.io/dofastted/kin-kvm-debian:13",
-                    "exec vm2api node /opt/vm2api/scripts/fleet-services.mjs /opt/vm2api --reconcile --pull-crag --recreate-outdated --crag-tag=payload-2026.11.28-crag-3.1.31 --components=crag",
+                    "exec fixture-cid node /opt/vm2api/scripts/fleet-services.mjs /opt/vm2api --reconcile --pull-crag --recreate-outdated --crag-tag=payload-2026.11.28-crag-3.1.31 --components=crag",
                 ],
             )
 
@@ -327,6 +329,7 @@ class VmMaintainTests(unittest.TestCase):
             mock = r'''
 need_root() { :; }
 resolve_host_arch() { HOST_ARCH=amd64; }
+project_control_container() { echo fixture-cid; }
 docker() {
   case "$1" in
     ps) printf 'kin-31\n' ;;
@@ -374,7 +377,7 @@ docker() {
             self.assertEqual(
                 trace.read_text().splitlines(),
                 [
-                    "exec vm2api node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --dry-run --json --ids=vm-01,vm-02 --components=disk,config --concurrency=3 --disk-warn-pct=85 --no-resize --recreate-outdated --pull-crag --crag-tag=payload-2026.11.30-crag-4.0.1 --strict",
+                    "exec fixture-cid node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --dry-run --json --ids=vm-01,vm-02 --components=disk,config --concurrency=3 --disk-warn-pct=85 --no-resize --recreate-outdated --pull-crag --crag-tag=payload-2026.11.30-crag-4.0.1 --strict",
                 ],
             )
 
@@ -389,7 +392,7 @@ docker() {
                 trace.read_text().splitlines(),
                 [
                     "pull ghcr.io/dofastted/kin-kvm-debian:13",
-                    "exec vm2api node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --apply --concurrency=4",
+                    "exec fixture-cid node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --apply --concurrency=4",
                 ],
             )
 
@@ -397,6 +400,7 @@ docker() {
         mock = r'''
 need_root() { :; }
 resolve_host_arch() { HOST_ARCH=amd64; }
+project_control_container() { echo fixture-cid; }
 docker() {
   case "$1" in
     inspect) printf 'true\n' ;;
@@ -429,6 +433,7 @@ docker() {
             mock = r'''
 need_root() { :; }
 resolve_host_arch() { HOST_ARCH=amd64; }
+project_control_container() { return 1; }
 docker() {
   if [ "$1" = "inspect" ]; then printf 'false\n'; return 0; fi
   exit 99
@@ -457,6 +462,7 @@ node() { printf 'node %s\n' "$*" >> "$TRACE"; }
 need_root() { :; }
 require_cmds() { :; }
 resolve_host_arch() { HOST_ARCH=amd64; }
+cli_database_state() { echo sqlite; }
 fetch_release_files() { :; }
 prepare_arch_env() { :; }
 prepare_arm64_host() { :; }
@@ -475,7 +481,7 @@ TARGET_VERSION=v1.4.304
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "app"
             root.mkdir()
-            (root / "docker-compose.yml").write_text("services: {}\n")
+            (root / "docker-compose.yml").write_text("services:\n  vm2api:\n    image: scratch\n    environment: {VM2API_DB_DRIVER: sqlite}\n    volumes: [./data:/opt/vm2api/data]\n")
             (root / ".env.example").write_text("PORT=8787\n")
             (root / "data").mkdir()
             (root / "data" / "kin.db").write_text("sqlite")
@@ -502,6 +508,7 @@ TARGET_VERSION=v1.4.304
 
             # 3. Normal SQLite upgrade with --no-sync-wrap and --auto-migrate runs db-migrate THEN vm-maintain
             docker_mock = r'''
+project_control_container() { echo fixture-cid; }
 docker() {
   case "$1" in
     ps) printf 'kin-31\n' ;;
@@ -538,7 +545,7 @@ docker() {
                     "start_stack",
                     "db_migrate ",
                     "pull ghcr.io/dofastted/kin-kvm-debian:13",
-                    "exec vm2api node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit",
+                    "exec fixture-cid node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit",
                 ],
             )
             self.assertIn("VM2API_DB_DRIVER=sqlite", (root / ".env").read_text())

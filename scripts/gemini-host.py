@@ -110,9 +110,9 @@ def agy_version_meets_min(version, min_version=MIN_AGY_VERSION):
     return cur >= req
 MAX_NETNS_SLOTS = 256
 MAX_ENVIRONMENTS = 256
-# Network identity is per environment. Keep the legacy UID pool separate so
-# existing OAuth profiles retain their owners and the egress UID stays stable.
-ENV_UID_SLOTS = 8
+# Existing fork profiles may still use this older, shared UID layout.
+LEGACY_ENV_UID_SLOTS = 8
+ENV_UID_SLOTS = MAX_NETNS_SLOTS
 MAX_CONCURRENCY = 64
 MAX_LIVE_ACP_SESSIONS = 256
 MAX_QUEUE = 64
@@ -2982,6 +2982,93 @@ def profile_secrets(profile, uid, *, include_raw=False):
     finally:
         if fd is not None:
             os.close(fd)
+
+
+def migrate_profile_uid(profile, legacy_uid, upstream_uid, target_uid, *, leaf="home",
+                        preflight=False, identity=None, before_change=None, force=False):
+    """Move a profile between known UID layouts without following links.
+
+    Directories are changed last. Thus their original owner remains an
+    authoritative rollback target until all descendants have been processed.
+    Both owners are accepted so an interrupted migration can be retried.
+    """
+    if target_uid not in (legacy_uid, upstream_uid):
+        raise RuntimeError("invalid Gemini profile UID target")
+    try:
+        check_root_owned(profile)
+    except FileNotFoundError:
+        if identity is not None:
+            raise RuntimeError("Gemini profiles changed since snapshot")
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    profile_fd = os.open(profile, flags)
+    try:
+        try:
+            home_fd = os.open(leaf, flags, dir_fd=profile_fd)
+        except FileNotFoundError:
+            if identity is not None:
+                raise RuntimeError("Gemini profiles changed since snapshot")
+            return
+        try:
+            tree = os.fstat(home_fd)
+            if identity is not None and (tree.st_dev, tree.st_ino) != identity:
+                raise RuntimeError("Gemini profiles changed since snapshot")
+            if not force and tree.st_uid == tree.st_gid == target_uid:
+                return
+            device = tree.st_dev
+            allowed = {legacy_uid, upstream_uid}
+            marked = False
+
+            def walk(fd, apply):
+                nonlocal marked
+                info = os.fstat(fd)
+                if (info.st_dev != device or info.st_uid not in allowed
+                        or info.st_gid != info.st_uid):
+                    raise RuntimeError("unexpected Gemini profile ownership")
+                if stat.S_ISDIR(info.st_mode):
+                    with os.scandir(fd) as entries:
+                        names = [entry.name for entry in entries]
+                    for name in names:
+                        child_info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                        if stat.S_ISLNK(child_info.st_mode):
+                            continue
+                        if not (stat.S_ISDIR(child_info.st_mode) or stat.S_ISREG(child_info.st_mode)):
+                            raise RuntimeError("unexpected Gemini profile file type")
+                        if stat.S_ISREG(child_info.st_mode) and child_info.st_nlink != 1:
+                            raise RuntimeError("linked Gemini profile file")
+                        child_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+                        if stat.S_ISDIR(child_info.st_mode):
+                            child_flags |= os.O_DIRECTORY
+                        child = os.open(name, child_flags, dir_fd=fd)
+                        try:
+                            opened = os.fstat(child)
+                            if (opened.st_dev, opened.st_ino) != (child_info.st_dev, child_info.st_ino):
+                                raise RuntimeError("Gemini profile changed during migration")
+                            walk(child, apply)
+                        finally:
+                            os.close(child)
+                elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise RuntimeError("invalid Gemini profile file")
+                if apply and (info.st_uid != target_uid or info.st_gid != target_uid):
+                    if before_change is not None and not marked:
+                        before_change()
+                        marked = True
+                    os.fchown(fd, target_uid, target_uid)
+                    os.fsync(fd)
+                elif apply and force:
+                    # A previous fchown may have succeeded but failed its
+                    # fsync. Replay must flush that inode before consuming
+                    # the journal, even if it already shows the target UID.
+                    os.fsync(fd)
+
+            if preflight or identity is None:
+                walk(home_fd, False)
+            if not preflight:
+                walk(home_fd, True)
+        finally:
+            os.close(home_fd)
+    finally:
+        os.close(profile_fd)
 
 
 EGRESS_EXEC = """\
@@ -6544,13 +6631,22 @@ class Host:
             if env_dir.exists():
                 check_root_owned(env_dir)
                 self._heal_env_dir_perms(env)
+                if profile is not None:
+                    migrate_profile_uid(
+                        env_dir / profile, self.uid_base + slot % LEGACY_ENV_UID_SLOTS,
+                        self.uid_base + slot, self.uid_base + slot,
+                    )
+                migrate_profile_uid(
+                    env_dir, self.uid_base + slot % LEGACY_ENV_UID_SLOTS,
+                    self.uid_base + slot, self.uid_base + slot, leaf="crag-license",
+                )
                 self.recover_network(env_dir, slot)
-                if slot >= ENV_UID_SLOTS:
+                if slot >= LEGACY_ENV_UID_SLOTS:
                     # Before independent networks, this environment may have
                     # owned slot % 8. Recovery verifies directory ownership,
                     # flock and namespace identity; never remove another
                     # environment's network or bypass a live lease.
-                    self.recover_network(env_dir, slot % ENV_UID_SLOTS)
+                    self.recover_network(env_dir, slot % LEGACY_ENV_UID_SLOTS)
                 for stale in env_dir.iterdir():
                     name = (
                         stale.name[9:]
@@ -7691,7 +7787,7 @@ class Host:
         _, journal = self.network_paths(slot)
 
         def read_record():
-            return json.loads(read_root_file(journal, 4096) if strict else journal.read_bytes())
+            return json.loads(read_root_file(journal, 4096))
 
         try:
             if Path(read_record()["directory"]).parent != env_dir:
@@ -7704,19 +7800,24 @@ class Host:
                 record = read_record()
                 directory = Path(record["directory"])
                 if directory.parent == env_dir:
-                    if strict:
-                        bound = self.namespace_identity(slot)
-                        if record["uid"] != self.egress_uid or (
-                            record["namespace"] is not None
-                            and bound is not None
-                            and bound != record["namespace"]
-                        ):
+                    # Both the upstream UID and the former fork UID are valid
+                    # for an existing journal. Never trust an arbitrary UID
+                    # from the file, even though it is root-owned.
+                    uid = record["uid"]
+                    bound = self.namespace_identity(slot)
+                    if type(uid) is not int or uid not in (
+                        self.uid_base + LEGACY_ENV_UID_SLOTS,
+                        self.uid_base + MAX_NETNS_SLOTS,
+                    ) or (
+                        record["namespace"] is not None
+                        and bound is not None
+                        and bound != record["namespace"]
+                    ):
+                        if strict:
                             raise RuntimeError("Gemini network ownership changed")
-                    self.stop_network(
-                        directory,
-                        [str(slot), str(self.egress_uid), "192.0.2.1", "1080"],
-                        lock,
-                    )
+                        return
+                    self.network("stop", [str(slot), str(uid), "192.0.2.1", "1080"], lock)
+                    journal.unlink()
         finally:
             os.close(lock)
 
@@ -13548,6 +13649,162 @@ def remove_stale_socket(path):
     raise RuntimeError("Gemini socket already has a listener")
 
 
+def check_profile_uid_range(uid_base):
+    for uid in range(uid_base, uid_base + MAX_NETNS_SLOTS + 1):
+        try:
+            pwd.getpwuid(uid)
+        except KeyError:
+            continue
+        raise RuntimeError("Gemini UID range overlaps a host user")
+    if any(uid_base <= account.gr_gid <= uid_base + MAX_NETNS_SLOTS for account in grp.getgrall()):
+        raise RuntimeError("Gemini GID range overlaps a host group")
+
+
+def profile_uid_migration_main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--profile-uid-migration", choices=("snapshot", "restore", "legacy", "upstream"), required=True)
+    parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--uid-base", type=int, required=True)
+    parser.add_argument("--manifest", type=Path, required=True)
+    args = parser.parse_args()
+    if (os.geteuid() != 0 or not args.state.is_absolute() or not args.manifest.is_absolute()
+            or not 1024 <= args.uid_base <= 65534 - MAX_NETNS_SLOTS):
+        raise RuntimeError("invalid Gemini profile migration configuration")
+    if args.profile_uid_migration == "upstream":
+        check_profile_uid_range(args.uid_base)
+    check_root_owned(args.manifest.parent)
+    if not args.state.exists():
+        if args.state.is_symlink():
+            raise RuntimeError("Gemini profile state is missing")
+        run_profile_uid_migration(args, state_present=False)
+        return
+    check_root_owned(args.state)
+    lock = os.open(args.state / "service.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        run_profile_uid_migration(args, state_present=True)
+    finally:
+        os.close(lock)
+
+
+def run_profile_uid_migration(args, *, state_present):
+    action = args.profile_uid_migration
+    if action == "snapshot":
+        if args.manifest.exists() or args.manifest.is_symlink():
+            raise RuntimeError("Gemini profile manifest already exists")
+        manifest = {"uid_base": args.uid_base, "profiles": [], "touched": []}
+    else:
+        manifest = json.loads(read_root_file(args.manifest, 1024 * 1024))
+        if (not isinstance(manifest, dict)
+                or set(manifest) not in ({"uid_base", "profiles"}, {"uid_base", "profiles", "touched"})
+                or manifest["uid_base"] != args.uid_base or not isinstance(manifest["profiles"], list)):
+            raise RuntimeError("invalid Gemini profile manifest")
+        # A pre-journal manifest could have been interrupted after any chown.
+        touched = manifest.setdefault("touched", list(range(len(manifest["profiles"]))))
+        if (not isinstance(touched, list)
+                or any(type(i) is not int or not 0 <= i < len(manifest["profiles"]) for i in touched)
+                or len(touched) != len(set(touched))):
+            raise RuntimeError("invalid Gemini profile manifest")
+        keys = set()
+        for record in manifest["profiles"]:
+            if (not isinstance(record, dict)
+                    or set(record) != {"id", "profile", "slot", "uid", "device", "inode"}
+                    or not isinstance(record["id"], str) or not re.fullmatch(r"gemini-[0-9a-f]{24}", record["id"])
+                    or not isinstance(record["profile"], str)
+                    or (record["profile"] != "crag-license" and not ATTEMPT.fullmatch(record["profile"]))
+                    or any(type(record[k]) is not int for k in ("slot", "uid", "device", "inode"))
+                    or not 0 <= record["slot"] < MAX_ENVIRONMENTS
+                    or record["uid"] not in (args.uid_base + record["slot"] % LEGACY_ENV_UID_SLOTS,
+                                             args.uid_base + record["slot"])):
+                raise RuntimeError("invalid Gemini profile manifest")
+            keys.add((record["id"], record["profile"]))
+        if len(keys) != len(manifest["profiles"]):
+            raise RuntimeError("invalid Gemini profile manifest")
+        if action == "restore" and not touched:
+            # An earlier preflight refused the migration without modifying any tree.
+            return
+    restore_keys = {(manifest["profiles"][i]["id"], manifest["profiles"][i]["profile"])
+                    for i in manifest["touched"]} if action == "restore" else None
+
+    if not state_present:
+        if manifest["profiles"]:
+            raise RuntimeError("Gemini profile state is missing")
+        if action == "snapshot":
+            private_json(args.manifest, manifest)
+        return
+
+    state_file = args.state / "environments.json"
+    environments = json.loads(read_root_file(state_file, 16 * 1024 * 1024)) if state_file.exists() else {}
+    if not isinstance(environments, dict) or len(environments) > MAX_ENVIRONMENTS:
+        raise RuntimeError("invalid Gemini host state")
+    slots = set()
+    current = {}
+    for identifier, env in environments.items():
+        if (not re.fullmatch(r"gemini-[0-9a-f]{24}", identifier)
+                or not isinstance(env, dict) or env.get("id") != identifier
+                or type(env.get("slot")) is not int
+                or not 0 <= env["slot"] < MAX_ENVIRONMENTS or env["slot"] in slots
+                or (env.get("profile") is not None and
+                    (not isinstance(env["profile"], str) or not ATTEMPT.fullmatch(env["profile"])))):
+            raise RuntimeError("invalid Gemini environment identity or slot")
+        slot = env["slot"]
+        slots.add(slot)
+        legacy, upstream = args.uid_base + slot % LEGACY_ENV_UID_SLOTS, args.uid_base + slot
+        env_dir = args.state / identifier
+        trees = [("crag-license", env_dir, "crag-license")]
+        if env.get("profile") is not None:
+            trees.append((env["profile"], env_dir / env["profile"], "home"))
+        for name, parent, leaf in trees:
+            if restore_keys is not None and (identifier, name) not in restore_keys:
+                continue
+            try:
+                check_root_owned(parent)
+                tree = (parent / leaf).lstat()
+            except FileNotFoundError:
+                continue
+            if (not stat.S_ISDIR(tree.st_mode) or tree.st_uid not in (legacy, upstream)
+                    or tree.st_gid != tree.st_uid):
+                raise RuntimeError("unexpected Gemini profile ownership")
+            record = {"id": identifier, "profile": name, "slot": slot, "uid": tree.st_uid,
+                      "device": tree.st_dev, "inode": tree.st_ino}
+            current[(identifier, name)] = (record, parent, leaf)
+
+    if action == "snapshot":
+        manifest["profiles"] = [tree[0] for tree in current.values()]
+        private_json(args.manifest, manifest)
+        return
+
+    operations = []
+    for index, record in enumerate(manifest["profiles"]):
+        key = (record["id"], record["profile"])
+        if action == "restore" and index not in touched:
+            continue
+        live = current.get(key)
+        if not live or any(record[k] != live[0][k] for k in ("slot", "device", "inode")):
+            raise RuntimeError("Gemini profiles changed since snapshot")
+        slot = record["slot"]
+        legacy, upstream = args.uid_base + slot % LEGACY_ENV_UID_SLOTS, args.uid_base + slot
+        target = {"legacy": legacy, "upstream": upstream, "restore": record["uid"]}[action]
+        operations.append((index, live[1], live[2], legacy, upstream, target, (record["device"], record["inode"])))
+    if action != "restore" and keys != current.keys():
+        raise RuntimeError("Gemini profiles changed since snapshot")
+
+    # Validate every affected tree before changing the first one. Record the
+    # tree durably immediately before its first chown, including on retry.
+    for preflight in (True, False):
+        for index, parent, leaf, legacy, upstream, target, identity in operations:
+            def mark():
+                if index not in touched:
+                    touched.append(index)
+                    private_json(args.manifest, manifest)
+            migrate_profile_uid(parent, legacy, upstream, target, leaf=leaf, preflight=preflight,
+                                identity=identity, before_change=mark, force=index in touched)
+    if action == "restore":
+        touched.clear()
+        private_json(args.manifest, manifest)
+
+
+
 def recover_environment_networks(state, uid_base):
     """Offline maintenance cleanup, without starting workers or rewriting profiles.
 
@@ -13583,6 +13840,7 @@ def recover_environment_networks(state, uid_base):
                 raise RuntimeError("invalid Gemini environment identity or slot")
             slots.add(env["slot"])
         host = Host.__new__(Host)
+        host.uid_base = uid_base
         host.egress_uid = uid_base + ENV_UID_SLOTS
         host.network_scope = os.stat("/proc/self/ns/net").st_ino
         for identifier, env in environments.items():
@@ -13590,7 +13848,7 @@ def recover_environment_networks(state, uid_base):
             if not env_dir.exists():
                 continue
             check_root_owned(env_dir)
-            for slot in dict.fromkeys((env["slot"], env["slot"] % ENV_UID_SLOTS)):
+            for slot in dict.fromkeys((env["slot"], env["slot"] % LEGACY_ENV_UID_SLOTS)):
                 host.recover_network(env_dir, slot, strict=True)
     finally:
         os.close(lock)
@@ -13624,7 +13882,7 @@ def main():
         parser.error(
             "--default-public-key and --default-release-verifier must be used together"
         )
-    if os.geteuid() != 0 or not 1024 <= args.uid_base <= 65524:
+    if os.geteuid() != 0 or not 1024 <= args.uid_base <= 65534 - MAX_NETNS_SLOTS:
         raise SystemExit("Gemini host setup requires root and a dedicated UID range")
     os.umask(0o077)
     for uid in range(args.uid_base, args.uid_base + ENV_UID_SLOTS + 1):
@@ -13721,6 +13979,8 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:2] == ["--recover-networks-only"]:
             recover_networks_main()
+        elif sys.argv[1:2] == ["--profile-uid-migration"]:
+            profile_uid_migration_main()
         else:
             main()
     except (OSError, RuntimeError, subprocess.SubprocessError):

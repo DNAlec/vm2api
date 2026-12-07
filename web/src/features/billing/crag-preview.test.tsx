@@ -403,6 +403,99 @@ describe('access-pass quote preview', () => {
     expect(quote).toContain('后续可按需单独购买月度扩展槽位')
   })
 
+  it('suppresses only the totals that exceed the order limit', () => {
+    const quote = quoteFrom(
+      renderToStaticMarkup(
+        <PreviewCanvas
+          draft={{
+            plans: [fixedPlan],
+            commerce: { ...commerce, max_amount_minor: 55000 },
+          }}
+          product='craggemini'
+          selected='fixed'
+          onPick={vi.fn()}
+        />
+      )
+    )
+    expect(quote).not.toContain('新用户一次结账应付（预览）')
+    expect(quote).toContain('老用户仅买套餐应付（预览）')
+    expect(quote).toContain('未使用优惠码时金额超过订单上限')
+    expect(quote).not.toContain('锁定原价')
+  })
+
+  it.each([
+    { selected: 'custom', max: 3000, minSlots: 2, pass: 10000 },
+    { selected: 'access_pass', max: 9000, minSlots: 1, pass: 10000 },
+    {
+      selected: 'custom',
+      max: Number.MAX_SAFE_INTEGER,
+      minSlots: Number.MAX_SAFE_INTEGER,
+      pass: 10000,
+    },
+  ])(
+    'does not show an invalid total for $selected',
+    ({ selected, max, minSlots, pass }) => {
+      const quote = quoteFrom(
+        renderToStaticMarkup(
+          <PreviewCanvas
+            draft={{
+              plans: [],
+              commerce: {
+                ...commerce,
+                max_amount_minor: max,
+                min_slots: minSlots,
+                max_slots: minSlots,
+                access_pass: { ...commerce.access_pass, amount_minor: pass },
+              },
+            }}
+            product='craggemini'
+            selected={selected}
+            onPick={vi.fn()}
+          />
+        )
+      )
+      expect(quote).not.toContain('应付（预览）')
+      expect(quote).not.toContain('锁定原价')
+      expect(quote).toContain('未使用优惠码时金额超过订单上限')
+    }
+  )
+
+  it('accepts a total exactly at the order limit', () => {
+    const quote = quoteFrom(
+      renderToStaticMarkup(
+        <PreviewCanvas
+          draft={{
+            plans: [fixedPlan],
+            commerce: { ...commerce, max_amount_minor: 60000 },
+          }}
+          product='craggemini'
+          selected='fixed'
+          onPick={vi.fn()}
+        />
+      )
+    )
+    expect(quote).toContain('新用户一次结账应付（预览）')
+    expect(quote).toContain('¥600')
+  })
+
+  it('does not quote an over-limit extension for a grandfathered buyer', () => {
+    const quote = quoteFrom(
+      renderToStaticMarkup(
+        <PreviewCanvas
+          draft={{
+            plans: [fixedPlan],
+            commerce: { ...commerce, max_amount_minor: 40000 },
+          }}
+          selected='fixed'
+          viewerMode='grandfathered'
+          onPick={vi.fn()}
+        />
+      )
+    )
+    expect(quote).not.toContain('应付（预览）')
+    expect(quote).toContain('未使用优惠码时金额超过订单上限')
+  })
+
   it.each(['new', 'grandfathered'] as const)(
     'does not promise a locked renewal price for a nonrenewable fixed plan in the %s view',
     (viewerMode) => {

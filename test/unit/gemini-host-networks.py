@@ -30,7 +30,7 @@ def environment(slot):
 class NetworkTests(unittest.TestCase):
     def test_all_environment_networks_are_distinct_and_keep_profile_uids(self):
         host = impl.Host.__new__(impl.Host)
-        host.uid_base, host.egress_uid = 29000, 29008
+        host.uid_base, host.egress_uid = 29000, 29256
         host.directory = Path("/unused")
         namespaces, addresses = set(), set()
         # Only construct identities; never launch a sandbox or touch the network.
@@ -39,10 +39,10 @@ class NetworkTests(unittest.TestCase):
                 env = environment(slot)
                 worker = impl.Agy(host, env, "socks5h://192.0.2.1:1080")
                 self.assertEqual(worker.slot, slot)
-                self.assertEqual(worker.uid, 29000 + slot % 8)
+                self.assertEqual(worker.uid, 29000 + slot)
                 self.assertEqual(host.env_uid(env), worker.uid)
                 self.assertNotEqual(worker.uid, host.egress_uid)
-                self.assertEqual(worker.network[:2], [str(slot), "29008"])
+                self.assertEqual(worker.network[:2], [str(slot), "29256"])
                 namespaces.add(worker.namespace)
                 gateway, guest = impl.slot_network_addrs(worker.slot)
                 subnet = ipaddress.ip_network(f"{gateway}/30", strict=False)
@@ -79,7 +79,7 @@ class NetworkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             host = impl.Host.__new__(impl.Host)
             host.directory = Path(temp)
-            host.uid_base, host.egress_uid = 29000, 29008
+            host.uid_base, host.egress_uid = 29000, 29256
             host.egress = Path("/unused/kin-egress")
             host.spawn = lambda fn: fn()
             workers, processes = [], []
@@ -158,6 +158,7 @@ class NetworkTests(unittest.TestCase):
             )
             with (
                 patch.object(impl, "check_root_owned"),
+                patch.object(impl, "read_root_file", side_effect=lambda path, limit: path.read_bytes()),
                 patch.object(impl, "NATIVE_RUNTIME_ROOT", root / "native"),
                 patch.object(impl.Host, "inspect_payload"),
                 patch.object(impl.Host, "_heal_env_dir_perms"),
@@ -166,7 +167,7 @@ class NetworkTests(unittest.TestCase):
                 patch.object(impl.Host, "network") as network,
             ):
                 host = impl.Host(args)
-                self.assertEqual(host.egress_uid, 29008)
+                self.assertEqual(host.egress_uid, 29256)
                 network.assert_called_once()
                 self.assertEqual(network.call_args.args[:2], ("stop", ["0", "29008", "192.0.2.1", "1080"]))
                 self.assertFalse(journal.exists())
@@ -175,12 +176,13 @@ class NetworkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             host = impl.Host.__new__(impl.Host)
-            host.egress_uid = 29008
+            host.uid_base, host.egress_uid = 29000, 29256
             journal, lock_path = root / "net.json", root / "net.lock"
             owner, other = root / "owner", root / "other"
             journal.write_text(json.dumps({"directory": str(owner / ".net-fixture"), "uid": 29008, "namespace": [5, 123]}))
             with (
                 patch.object(host, "network_paths", return_value=(lock_path, journal)),
+                patch.object(impl, "read_root_file", side_effect=lambda path, limit: path.read_bytes()),
                 patch.object(host, "network") as network,
                 lock_path.open("w") as held,
             ):
@@ -228,6 +230,25 @@ class OfflineRecoveryTests(unittest.TestCase):
         self.assertEqual(self.state_file.read_bytes(), original_state)
         self.recover()
         self.network.assert_called_once()
+
+    def test_recovers_both_upstream_and_legacy_egress_uid(self):
+        for uid in (29008, 29256):
+            with self.subTest(uid=uid):
+                self.journal.write_text(json.dumps({**self.record, "uid": uid}))
+                self.recover()
+                self.assertEqual(self.network.call_args.args[:2], ("stop", ["8", str(uid), "192.0.2.1", "1080"]))
+                self.assertFalse(self.journal.exists())
+
+    def test_non_strict_recovery_preserves_changed_owner_or_namespace(self):
+        host = impl.Host.__new__(impl.Host)
+        host.uid_base, host.egress_uid = 29000, 29256
+        for change in ({"uid": 29009}, {"namespace": [5, 456]}):
+            with self.subTest(change=change):
+                record = {**self.record, **change}
+                self.journal.write_text(json.dumps(record))
+                host.recover_network(self.env_dir, 8)
+                self.assertEqual(json.loads(self.journal.read_bytes()), record)
+                self.network.assert_not_called()
 
     def test_recovers_owned_legacy_slot_and_ignores_foreign_journal(self):
         legacy = self.root / "net-0.json"
@@ -348,6 +369,65 @@ class MaintenanceRecoveryTests(unittest.TestCase):
                             self.assertEqual(events, ["stop", "cleanup", "restore", "reload"] + (["start"] if active else []))
                             self.assertFalse(broker.pending.exists())
 
+    def test_uid_snapshot_is_restored_before_old_service_restarts_and_retries(self):
+        for new_unit in (False, True):
+            with self.subTest(new_unit=new_unit), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                broker = maintenance.Maintenance.__new__(maintenance.Maintenance)
+                broker.transaction = root / "transaction"
+                (broker.transaction / "before").mkdir(parents=True)
+                (broker.transaction / "after").mkdir()
+                (broker.transaction / "profile-uids.json").write_text("snapshot")
+                if not new_unit:
+                    (broker.transaction / "before/unit").write_bytes(b"old-unit")
+                (broker.transaction / "after/unit").write_bytes(b"candidate-unit")
+                broker.current = root / "current"
+                broker.current.mkdir()
+                broker.unit = root / "unit"
+                broker.unit.write_bytes(b"candidate-unit")
+                broker.pending = root / "pending"
+                broker.pending.write_bytes(b"pending")
+                events = []
+                broker.service = SimpleNamespace(
+                    stop=lambda: events.append("stop"), reload=lambda: events.append("reload"),
+                    start=lambda: events.append("start"), set_enabled=lambda _value: events.append("disable"),
+                )
+                value = {"directory": [1, 1], "previous": [1, 2], "candidate": None,
+                         "active": not new_unit, "new_unit": new_unit, "known_good": False, "committed": False}
+                attempts = 0
+
+                def restore(action, unit):
+                    nonlocal attempts
+                    self.assertEqual((action, unit), ("restore", b"candidate-unit" if new_unit else b"old-unit"))
+                    events.append("restore-uid")
+                    attempts += 1
+                    if attempts == 1:
+                        raise maintenance.fail("profile_uid_migration_failed")
+
+                def read_optional(path, _limit):
+                    return path.read_bytes() if path.exists() else None
+
+                with (
+                    patch.object(maintenance, "read_root", return_value=json.dumps(value).encode()),
+                    patch.object(maintenance, "read_optional", side_effect=read_optional),
+                    patch.object(maintenance, "identity", side_effect=lambda path, kind: [1, 1] if path == broker.transaction else [1, 2]),
+                    patch.object(broker, "unit_bytes", return_value=b"candidate-unit"),
+                    patch.object(broker, "recover_runtime_networks", side_effect=lambda _: events.append("cleanup")),
+                    patch.object(broker, "profile_uid_migration", side_effect=restore),
+                    patch.object(broker, "apply_inputs", side_effect=lambda _: events.append("restore-inputs")),
+                    patch.object(maintenance, "atomic_file", side_effect=lambda path, value: path.unlink()),
+                ):
+                    with self.assertRaises(maintenance.Failure):
+                        broker.finish_transaction()
+                    self.assertEqual(events, ["stop", "cleanup", "restore-uid"])
+                    self.assertTrue(broker.pending.exists())
+                    self.assertTrue((broker.transaction / "profile-uids.json").exists())
+                    broker.finish_transaction()
+                    self.assertEqual(events[3:], ["stop", "cleanup", "restore-uid"] +
+                                     (["disable"] if new_unit else []) + ["restore-inputs", "reload"] +
+                                     ([] if new_unit else ["start"]))
+                    self.assertFalse(broker.pending.exists())
+
 
 class InstallerRecoveryTests(unittest.TestCase):
     def run_installer(self, failure="", *, active=True, enabled=False, payload=False, patch_agy=False,
@@ -358,6 +438,7 @@ class InstallerRecoveryTests(unittest.TestCase):
         for relative in ("host/scripts", "state", "install/share/gemini/current", "tmp"):
             (root / relative).mkdir(parents=True)
         (root / "host").chmod(0o755)
+        (root / "host/scripts").chmod(0o755)
         originals = {
             "host/scripts/gemini-host.py": b"--recover-networks-only\nold-host\n",
             "host/scripts/gemini-host-egress.sh": b"old-egress\n",
@@ -507,7 +588,7 @@ python3() {
 fetch_gemini_host_file() {
   mkdir -p "$(dirname "$4")"
   if [[ $3 == deploy/payload.json ]]; then cp "$ROOT/descriptor" "$4";
-  elif [[ $3 == deploy/gemini-host.service.example ]]; then echo '@DEFAULT_PAYLOAD_ARGS@ new-unit' > "$4";
+  elif [[ $3 == deploy/gemini-host.service.example ]]; then echo "ExecStart=/usr/bin/python3 --state $ROOT/state --uid-base 29000 @DEFAULT_PAYLOAD_ARGS@ new-unit" > "$4";
   else
     echo "new-$3" > "$4"
     if [[ $3 == scripts/gemini-host.py && $CANDIDATE_RECOVERY == 1 ]]; then echo --recover-networks-only >> "$4"; fi
@@ -516,7 +597,7 @@ fetch_gemini_host_file() {
 install() {
   local target=${@: -1} count
   [[ $target == "$ROOT/"* ]] || return 99
-  if [[ $1 == -D ]]; then
+  if [[ $target == "$ROOT/host/"*".install."* ]]; then
     [[ $(cat "$ROOT/service-state") != active ]] || echo runtime-copy-active >> "$ROOT/events"
     echo install-runtime >> "$ROOT/events"
     count=$(grep -c '^install-runtime$' "$ROOT/events")
@@ -526,7 +607,7 @@ install() {
       echo partial > "$target"
       return 1
     fi
-  elif [[ $target == "$ROOT/unit" ]]; then
+  elif [[ $target == "$ROOT/unit.install."* ]]; then
     echo install-unit >> "$ROOT/events"
     if [[ $FAILURE == unit ]]; then echo partial-unit > "$target"; return 1; fi
   fi
@@ -564,7 +645,15 @@ curl() {
                 held = stack.enter_context((root / "state/maintenance.lock").open("w"))
                 fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
             result = subprocess.run(
-                ["bash", "-c", "set -euo pipefail\n" + harness + source +
+                ["bash", "-c", "set -euo pipefail\n" + harness + source + r'''
+# This fixture exercises network and file recovery with synthetic host files;
+# real UID layouts and migration helpers are covered by test_install_arch.py.
+prepare_gemini_profile_uid_migration() { profile_uid_exec_start="${4:-$3}"; }
+if [[ $FAILURE != uid-state-change ]]; then
+  # Use a different candidate state to verify candidate-network cleanup.
+  gemini_profile_uid_args_match() { return 0; }
+fi
+''' +
                  "\nstatus=0\nprepare_gemini_host fixture source || status=$?\nexit \"$status\"\n"],
                 text=True, capture_output=True, env=env, timeout=10,
             )
@@ -580,6 +669,15 @@ curl() {
         # Default payload downloads are harmless cache entries, not runtime files.
         actual = {path for path in actual if "defaults" not in path.parts}
         self.assertEqual(actual, expected)
+
+    def test_changed_candidate_state_does_not_start_and_restores_original(self):
+        root, originals, events, result = self.run_installer("uid-state-change")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("install-unit", events)
+        self.assertNotIn("restart", events)
+        self.assertTrue(any("状态目录或 UID 与快照不一致" in event for event in events), events)
+        self.assert_originals(root, originals)
+        self.assertEqual((root / "service-state").read_text().strip(), "active")
 
     def test_copy_failures_restore_old_runtime_and_original_activity(self):
         for failure in ("first-copy", "partial-copy"):
@@ -667,6 +765,16 @@ curl() {
         self.assertNotIn("runtime-copy-active", events)
         self.assertEqual((root / "service-state").read_text().strip(), "active")
         self.assertIn("initialize", events)
+
+    def test_fresh_install_honours_admission_and_pending_maintenance(self):
+        for failure in ("lock", "pending"):
+            with self.subTest(failure=failure):
+                root, _, events, result = self.run_installer(failure, unit_layout="fresh")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("install-runtime", events)
+                self.assertNotIn("restart", events)
+                self.assertFalse((root / "unit").exists())
+                self.assertFalse(list((root / "host").glob(".prepare-backup.*")))
 
     def test_preflight_refusals_do_not_start_or_replace_runtime(self):
         for failure in ("backup", "lock", "pending", "stop"):

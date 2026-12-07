@@ -5,9 +5,9 @@
 #   查 GitHub Release → 停服务 → 换版本 → 保留配置 → 拉起。
 #
 # 安装:
-#   curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash
+#   curl -sSL https://raw.githubusercontent.com/DNAlec/vm2api/main/deploy/install.sh | sudo bash
 # 更新:
-#   curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
+#   curl -sSL https://raw.githubusercontent.com/DNAlec/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
 # 检查:
 #   sudo bash /opt/vm2api/deploy/install.sh check
 #
@@ -25,7 +25,7 @@ BLUE='\033[0;34m'
 CYAN='\033[0;36m'
 NC='\033[0m'
 
-GITHUB_REPO="${VM2API_GITHUB_REPO:-dofastted/vm2api}"
+GITHUB_REPO="${VM2API_GITHUB_REPO:-DNAlec/vm2api}"
 SQLITE_LAST_TAG="${VM2API_SQLITE_LAST_TAG:-v1.5.160}"
 PG_ONLY_MIN_VERSION="${VM2API_PG_ONLY_MIN_VERSION:-2.0.0}"
 INSTALL_DIR="${VM2API_DIR:-/opt/vm2api}"
@@ -44,6 +44,12 @@ HOST_ARCH=""
 REQUESTED_ARCH=""
 GEMINI_PAYLOAD_SOURCE=""
 PREV_IMAGE_TAG=""
+UPGRADE_SNAPSHOT_DIR=""
+UPGRADE_START_ATTEMPTED=0
+UPGRADE_ORIGINAL_CONTAINER=""
+UPGRADE_SNAPSHOT_READY=0
+UPGRADE_SNAPSHOT_FILES=(.env VERSION docker-compose.yml)
+OBSERVED_DB_ENGINE=""
 DB_DRIVER_ARG=""
 DATABASE_URL_ARG=""
 REDIS_URL_ARG=""
@@ -101,7 +107,7 @@ semver_ge() {
 
 resolve_host_data_dir() {
   local mode="${1:-}" cf arch
-  cf="$(env_get COMPOSE_FILE)"
+  cf="${COMPOSE_FILE:-$(compose_setting COMPOSE_FILE)}" || return 1
   if [ -n "$cf" ] && printf '%s' "$cf" | grep -Fq 'docker-compose.arm64.yml'; then
     echo "${INSTALL_DIR}/.local/arm64/data"
     return
@@ -113,25 +119,200 @@ resolve_host_data_dir() {
       *) arch="amd64" ;;
     esac
   fi
-  if [ "$arch" = "arm64" ] && { [ "$mode" = "source" ] || [ -d "${INSTALL_DIR}/.git" ]; }; then
+  if [ "$arch" = "arm64" ] && { [ "$mode" = "source" ] || [ -e "${INSTALL_DIR}/.git" ]; }; then
     echo "${INSTALL_DIR}/.local/arm64/data"
     return
   fi
   echo "${INSTALL_DIR}/data"
 }
 
+configured_db_driver() {
+  local driver url key
+  driver="$(compose_setting VM2API_DB_DRIVER)" || return 1
+  if [ -z "$driver" ]; then driver="$(compose_setting DB_DRIVER)" || return 1; fi
+  case "${driver,,}" in
+    pg|postgres|postgresql) printf postgres; return ;;
+    sqlite|sqlite3) printf sqlite; return ;;
+  esac
+  for key in VM2API_DATABASE_URL DATABASE_URL; do
+    url="$(compose_setting "$key")" || return 1
+    case "$url" in postgres://*|postgresql://*) printf postgres; return ;; esac
+  done
+  printf '%s' "$driver"
+}
+
+# A removed container leaves only the Compose model; a stopped container still
+# records the database and binds of the last deployed service. Select by project
+# directory even when the operator has changed the Compose project name on disk.
+database_control_container() (
+  cd "$INSTALL_DIR" || return 1
+  if [ -f bluegreen/active ]; then project_control_container -a; return; fi
+  directory_control_container -a
+)
+
+cli_database_state() (
+  local mode="$1" phase="${2:-}" data_dir driver rendered raw inspected=null cid live="" bootstrap=0 host_keys="" key value
+  data_dir="$(resolve_host_data_dir "$mode")" || return 2
+  driver="$(configured_db_driver)" || return 2
+  if [ ! -f "$INSTALL_DIR/docker-compose.yml" ]; then
+    case "$driver" in postgres|sqlite) printf '%s' "$driver";; ""|auto)
+      if [ -f "$data_dir/kin.db" ]; then printf sqlite; else printf fresh; fi ;;
+      *) err "未知数据库驱动"; return 2 ;; esac
+    return
+  fi
+  cd "$INSTALL_DIR" || return 2
+  cid="$(database_control_container)" || return 2
+  for key in VM2API_PG_HOST DATABASE_HOST PGHOST; do
+    value="$(compose_setting "$key")" || return 2
+    if [ -n "$value" ]; then host_keys+="$key "; fi
+  done
+  if [ -n "$cid" ]; then
+    inspected="$(docker inspect --type container "$cid")" || return 2
+    # Old images may not expose database metrics. Inspect the configuration of
+    # that exact container as a fallback; no credential leaves the container.
+    live="$(docker exec "$cid" node -e '
+      (async () => {
+        const key = process.env.VM2API_API_KEY || process.env.KIN_API_KEY
+        if (key) {
+          try {
+            const port = Number(process.env.PORT || 8787)
+            const res = await fetch("http://127.0.0.1:"+port+"/api/panel/database/metrics", {
+              headers:{Authorization:"Bearer "+key}, redirect:"error", signal:AbortSignal.timeout(2000)})
+            const e = res.ok && (await res.json()).data?.database?.engine
+            if (["sqlite","postgres"].includes(e)) { process.stdout.write(e); return }
+          } catch {}
+        }
+        // SQLite-only releases can predate the metrics route and driver setting.
+        // An open database handle distinguishes their active DB from a leftover.
+        const fs=require("node:fs"), path=require("node:path")
+        const db=fs.realpathSync(process.env.KIN_DB_PATH || path.join(process.env.KIN_DATA_DIR || "data","kin.db"))
+        for (const pid of fs.readdirSync("/proc").filter(n => /^\d+$/.test(n))) {
+          try {
+            if (fs.readFileSync("/proc/"+pid+"/comm","utf8").trim() !== "node") continue
+            for (const fd of fs.readdirSync("/proc/"+pid+"/fd")) {
+              if (fs.readlinkSync("/proc/"+pid+"/fd/"+fd) === db) { process.stdout.write("sqlite"); return }
+            }
+          } catch {}
+        }
+      })().catch(() => {})' 2>/dev/null || true)"
+  fi
+  # First install from a checkout has no generated passwords or service .env.
+  # Supply interpolation placeholders only for a read-only preview and only
+  # without an existing container. Never replace missing service env files with
+  # defaults in a deployed instance.
+  if [ "$phase" = bootstrap ] && [ -z "$cid" ] && { [ ! -f .env ] || [ -z "$(env_get POSTGRES_PASSWORD)" ] || [ -z "$(env_get REDIS_PASSWORD)" ]; }; then
+    [ -n "$(env_get POSTGRES_PASSWORD)" ] || export POSTGRES_PASSWORD="${POSTGRES_PASSWORD:-vm2api-preview}"
+    [ -n "$(env_get REDIS_PASSWORD)" ] || export REDIS_PASSWORD="${REDIS_PASSWORD:-vm2api-preview}"
+    if [ ! -f .env ]; then bootstrap=1; fi
+  fi
+  raw="$(compose config --no-interpolate --no-env-resolution --format json "$SERVICE_NAME")" || return 2
+  if [ "$bootstrap" = 1 ] && ! rendered="$(compose config --format json "$SERVICE_NAME" 2>/dev/null)"; then
+    # Compose validates required service env files even with --no-env-resolution.
+    # Replay the merged model in memory, omitting only our not-yet-generated
+    # .env; every other service file, interpolation and bind must still resolve.
+    local base="$PWD" first="${COMPOSE_FILE:-}"
+    if [ -n "$first" ]; then first="${first%%"${COMPOSE_PATH_SEPARATOR:-:}"*}"; base="$(dirname "$(realpath "$first")")" || return 2; fi
+    rendered="$(compose config --no-interpolate --no-env-resolution --no-path-resolution --format json "$SERVICE_NAME" |
+      python3 -c '
+import json, os, sys
+model = json.load(sys.stdin)
+for s in model["services"].values():
+    files = s.get("env_file") or []
+    if files:
+        s["env_file"] = [e for e in files if os.path.abspath(os.path.join(sys.argv[1],e["path"] if isinstance(e,dict) else e)) != os.path.abspath(".env")]
+json.dump(model,sys.stdout)' "$base" |
+      compose --project-directory "$base" -f - config --format json "$SERVICE_NAME")" || return 2
+  elif [ "$bootstrap" != 1 ]; then
+    rendered="$(compose config --format json "$SERVICE_NAME")" || return 2
+  fi
+  python3 -c '
+import json, os, re, sys
+from pathlib import PurePosixPath as P
+def engine(env):
+    k = "VM2API_DB_DRIVER" if env.get("VM2API_DB_DRIVER") else "DB_DRIVER"
+    v = str(env.get(k) or "").strip().lower()
+    if v in ("sqlite", "sqlite3"): return "sqlite", [k]
+    if v not in ("", "auto", "pg", "postgres", "postgresql"): raise ValueError("未知数据库驱动")
+    url = next((x for x in ("VM2API_DATABASE_URL","DATABASE_URL") if env.get(x)), "")
+    keys = ([k] if v in ("pg","postgres","postgresql") else []) + ([url] if str(env.get(url) or "").startswith(("postgres://","postgresql://")) else [])
+    return ("postgres" if keys else ""), keys
+def split_config(env):
+    def field(keys, default):
+        return next((str(env[k]) for k in keys.split() if env.get(k)),default)
+    return (field("VM2API_PG_HOST DATABASE_HOST PGHOST",""), field("VM2API_PG_PORT DATABASE_PORT PGPORT","5432"),
+            field("VM2API_PG_DATABASE DATABASE_DBNAME PGDATABASE","vm2api"), field("VM2API_PG_USER DATABASE_USER PGUSER","vm2api"))
+def dbpath(env, workdir, mounts):
+    db = P(os.path.normpath(str(P(workdir or "/opt/vm2api") / (env.get("KIN_DB_PATH") or P(env.get("KIN_DATA_DIR") or "data") / "kin.db"))))
+    def host(p):
+        match = max((m for m in mounts if m[0] == p or m[0] in p.parents), key=lambda m:len(m[0].parts), default=None)
+        if not match or match[1] != "bind" or not os.path.isabs(match[2]): raise ValueError("无法核实 SQLite 宿主绑定")
+        return os.path.normpath(os.path.join(match[2],str(p.relative_to(match[0]))))
+    path = host(db)
+    if any(host(P(str(db)+s)) != path+s for s in ("-wal","-shm","-journal")): raise ValueError("SQLite 与日志未绑定到相同宿主目录")
+    return os.path.realpath(path)
+def decide():
+    svc, configured, live, bootstrap, legacy, host_keys, phase = sys.argv[1:]
+    model = json.load(sys.stdin); service = model["services"][svc]
+    raw = json.load(os.fdopen(3))["services"][svc]; inspected = json.load(os.fdopen(4))
+    env = service.get("environment") or {}; rawenv = raw.get("environment") or {}
+    disk, keys = engine(env)
+    split_only = not disk and bool(split_config(env)[0])
+    if split_only:
+        disk = "postgres"
+        keys = [next(k for k in ("VM2API_PG_HOST","DATABASE_HOST","PGHOST") if env.get(k))]
+    if configured not in ("", "auto", "postgres", "sqlite"): raise ValueError("未知 .env 数据库驱动")
+    if disk and configured in ("postgres","sqlite") and disk != configured: raise ValueError("Compose 服务数据库驱动与 .env 冲突")
+    def deliberate(key):
+        if key not in rawenv: return bool(raw.get("env_file"))
+        v = str(rawenv.get(key) or "")
+        if split_only:
+            # A host default in a SQLite-compatible Compose template is not a
+            # migration record. Trust an operator-supplied split host or the
+            # same connection settings reported by a running PG service below.
+            if key in host_keys.split() and (v == "$"+key or v.startswith("${"+key+"}") or v.startswith("${"+key+":-")): return True
+            return bool(v) and "$" not in v and (key != "DATABASE_HOST" or v.lower() not in ("127.0.0.1","localhost","::1"))
+        if "$" not in v: return engine({key:v})[0] == "postgres"
+        return bool(re.fullmatch(r"\$\{[a-zA-Z_]\w*(?::?\?[^}]*)?\}|\$[a-zA-Z_]\w*",v)) or v.startswith(("postgres://","postgresql://"))
+    proven_pg = disk == "postgres" and (configured == "postgres" or any(deliberate(k) for k in keys))
+    container, = inspected if inspected is not None else [None]
+    current = ""; currpath = None
+    if container:
+        cfg = container["Config"]
+        renv = dict(i.split("=",1) for i in cfg.get("Env",[]) if "=" in i)
+        chosen, _ = engine(renv)
+        if live and (live not in ("sqlite","postgres") or (chosen and live != chosen)): raise ValueError("运行数据库与容器配置不一致")
+        current = live or chosen
+        if current != "postgres":
+            mounts = [(P(m["Destination"]),m["Type"],m.get("Source","")) for m in container["Mounts"]]
+            currpath = dbpath(renv,cfg.get("WorkingDir"),mounts)
+            if not current and not container.get("State",{}).get("Running",False) and os.path.isfile(currpath): current = "sqlite"
+            if not current: raise ValueError("无法核实已部署容器使用的数据库")
+    if current == "postgres":
+        if phase == "pg_boot":
+            url = str(env.get("VM2API_DATABASE_URL") or env.get("DATABASE_URL") or "")
+            if url and not url.startswith(("postgres://","postgresql://")): raise ValueError("目标控制面的 PostgreSQL 连接串无效")
+            if not url and not split_config(env)[0]: raise ValueError("仅支持 PostgreSQL 的目标控制面缺少连接串或数据库主机")
+        if disk != "postgres" or configured == "sqlite" or (split_only and split_config(renv) != split_config(env)):
+            raise ValueError("运行的 PostgreSQL 与磁盘部署配置不一致")
+        return current
+    if proven_pg:
+        if current == "sqlite": raise ValueError("运行的 SQLite 与磁盘 PostgreSQL 配置不一致")
+        return "postgres"
+    mounts = [(P(m["target"]),m["type"],m.get("source","")) for m in service.get("volumes",[])]
+    path = dbpath(env,service.get("working_dir"),mounts)
+    if currpath and currpath != path: raise ValueError("容器与部署配置绑定到不同的 SQLite 文件")
+    if current == "sqlite" and disk == "postgres" and not os.path.isfile(path): raise ValueError("运行的 SQLite 与磁盘部署配置不一致")
+    if current == "sqlite" or disk == "sqlite" or configured == "sqlite" or os.path.isfile(path) or (bootstrap == "1" and os.path.isfile(legacy)): return "sqlite"
+    return "fresh"
+try: print(decide())
+except (ValueError, KeyError, TypeError, OSError, IndexError) as e:
+    print(e,file=sys.stderr); sys.exit(2)' "$SERVICE_NAME" "$driver" "$live" "$bootstrap" "$data_dir/kin.db" "$host_keys" "$phase" \
+    <<<"$rendered" 3<<<"$raw" 4<<<"$inspected"
+)
+
 has_unmigrated_sqlite() {
-  local mode="${1:-}" data_dir driver
-  data_dir="$(resolve_host_data_dir "$mode")"
-  [ -f "${data_dir}/kin.db" ] || return 1
-  driver="$(env_get VM2API_DB_DRIVER)"
-  if [ "$driver" = "postgres" ]; then
-    return 1
-  fi
-  if [ -n "$(env_get DATABASE_URL)" ] || [ -n "$(env_get VM2API_DATABASE_URL)" ]; then
-    return 1
-  fi
-  return 0
+  OBSERVED_DB_ENGINE="$(cli_database_state "$@")" || return 2
+  case "$OBSERVED_DB_ENGINE" in sqlite) return 0 ;; postgres|fresh) return 1 ;; *) return 2 ;; esac
 }
 
 need_root() {
@@ -230,8 +411,35 @@ normalize_tag() {
   echo "v${v}"
 }
 
+# Only release tags, not arbitrary refs, may be used in URLs and bundle paths.
+is_release_tag() {
+  [[ "${1:-}" =~ ^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-nekocloud\.[0-9]{1,9})?$ ]]
+}
+
 version_of_tag() {
   echo "${1#v}"
+}
+
+# Match the panel's ordering: compare base versions first, then fork revision.
+# Reject unknown installed versions so an implicit update cannot downgrade them.
+compare_release_versions() {
+  local left right base_left base_right rev_left=0 rev_right=0 i
+  left="$(normalize_tag "$1")"; right="$(normalize_tag "$2")"
+  is_release_tag "$left" && is_release_tag "$right" || return 1
+  base_left="${left#v}"; base_right="${right#v}"
+  if [[ "$base_left" == *-nekocloud.* ]]; then rev_left="${base_left##*.}"; fi
+  if [[ "$base_right" == *-nekocloud.* ]]; then rev_right="${base_right##*.}"; fi
+  base_left="${base_left%%-*}"; base_right="${base_right%%-*}"
+  local -a lparts rparts
+  IFS=. read -r -a lparts <<< "$base_left"
+  IFS=. read -r -a rparts <<< "$base_right"
+  for i in 0 1 2; do
+    if (( 10#${lparts[$i]} > 10#${rparts[$i]} )); then echo 1; return; fi
+    if (( 10#${lparts[$i]} < 10#${rparts[$i]} )); then echo -1; return; fi
+  done
+  if (( 10#$rev_left > 10#$rev_right )); then echo 1
+  elif (( 10#$rev_left < 10#$rev_right )); then echo -1
+  else echo 0; fi
 }
 
 # uname / Docker / Node 的写法统一成 Docker 架构名；不支持时为空。
@@ -277,7 +485,7 @@ local_version() {
 
 # 宿主的 DOCKER_DEFAULT_PLATFORM 只该影响槽位；控制面镜像按宿主架构选择，
 # ARM64 上若带着 linux/amd64 去拉 -arm64 镜像会直接失败。槽位平台由控制面镜像自己设置。
-compose() {
+compose_cli() {
   if docker compose version >/dev/null 2>&1; then
     env -u DOCKER_DEFAULT_PLATFORM docker compose "$@"
   elif command -v docker-compose >/dev/null 2>&1; then
@@ -286,6 +494,36 @@ compose() {
     err "需要 Docker Compose（docker compose 或 docker-compose）"
     exit 1
   fi
+}
+
+# Compose selects containers by project name alone. The same directory name
+# (or an explicit -p) on another checkout must never give this CLI control of it.
+check_compose_project_owner() (
+  cd "$INSTALL_DIR" || return 1
+  local project inventory
+  project="$(compose_cli config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])')" || {
+    err "无法确认 Compose 项目名，未操作容器"; return 1;
+  }
+  [[ "$project" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || return 1
+  inventory="$(docker ps -a --filter 'label=com.docker.compose.project' --format \
+    '[{{json (.Label "com.docker.compose.project")}},{{json (.Label "com.docker.compose.project.working_dir")}},{{json (.Label "com.docker.compose.service")}}]')" || return 1
+  python3 -c '
+import json, os, sys
+project, root, control = sys.argv[1:]
+for line in sys.stdin:
+    if not line.strip(): continue
+    name, directory, service = json.loads(line)
+    same_dir = bool(directory and os.path.isabs(directory) and os.path.realpath(directory) == root)
+    if name == project and not same_dir:
+        sys.exit("Compose 项目名已被其他安装目录占用，未操作容器: " + project)
+    if same_dir and name != project and service in (control, "postgres", "redis"):
+        sys.exit("当前目录的服务属于另一个 Compose 项目，请使用原项目名: " + name)
+' "$project" "$(pwd -P)" "$SERVICE_NAME" <<<"$inventory"
+)
+
+compose() {
+  case "${1:-}" in up|down|stop|start|restart|rm|run|exec|create|kill) check_compose_project_owner || return 1 ;; esac
+  compose_cli "$@"
 }
 
 detect_pkg_mgr() {
@@ -476,12 +714,12 @@ latest_release_tag() {
   local json tag
   json="$(github_api "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" 2>/dev/null || true)"
   tag="$(printf '%s' "$json" | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
-  if [ -n "$tag" ]; then
-    normalize_tag "$tag"
+  if is_release_tag "$tag"; then
+    echo "$tag"
     return
   fi
   tag="$(git ls-remote --tags --refs "https://github.com/${GITHUB_REPO}.git" 2>/dev/null \
-    | awk -F/ '{print $NF}' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -t. -k1,1 -k2,2n -k3,3n | tail -n1 || true)"
+    | awk '{sub(/^refs\/tags\//, "", $2); print $2}' | grep -E '^v[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(-nekocloud\.[0-9]{1,9})?$' | sort -V | tail -n1 || true)"
   if [ -z "$tag" ]; then
     err "拿不到 GitHub 最新 Release。可设 GITHUB_TOKEN，或指定 --version vX.Y.Z"
     exit 1
@@ -509,31 +747,23 @@ print_changelog_slice() {
   fi
   python3 - "$file" "$from_ver" "$to_ver" <<'PY'
 import re, sys
-path, current, target = sys.argv[1], sys.argv[2].lstrip("v"), sys.argv[3].lstrip("v")
+path, current, target = sys.argv[1:]
 text = open(path, encoding="utf-8").read()
 chunks = re.split(r"^## ", text, flags=re.M)[1:]
-def ver(h):
-    m = re.match(r"v?(\d+\.\d+\.\d+)", h)
-    return m.group(1) if m else None
-def tup(v):
-    if not v: return (0,0,0)
-    return tuple(int(x) for x in v.split(".")[:3])
-cur, tgt = tup(current), tup(target)
-shown = 0
+def version(s):
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)(?:-nekocloud\.(\d+))?(?:-(?:amd64|arm64|x86_64|aarch64))?", s)
+    return tuple(int(n or 0) for n in m.groups()) if m else None
+cur, tgt = version(current), version(target)
+if cur is None or tgt is None:
+    sys.exit(0)
 for chunk in chunks:
     heading, _, body = chunk.partition("\n")
     heading = heading.strip()
-    v = ver(heading)
-    if not v or v == "unreleased":
-        continue
-    tv = tup(v)
-    if tv > cur and tv <= tgt:
-        print(f"## {heading.strip()}")
+    tv = version(heading.split()[0]) if heading else None
+    if tv is not None and cur < tv <= tgt:
+        print(f"## {heading}")
         print(body.strip())
         print()
-        shown += 1
-if shown == 0:
-    sys.exit(0)
 PY
 }
 
@@ -549,25 +779,50 @@ gen_secret() {
 env_get() {
   local name="$1"
   local envf="${2:-${INSTALL_DIR}/.env}"
-  local line
   [ -f "$envf" ] || return 0
-  line="$(grep -E "^${name}=" "$envf" 2>/dev/null | tail -n1 || true)"
-  [ -n "$line" ] || return 0
-  printf '%s' "$line" | cut -d= -f2- | tr -d "'" | tr -d '"' | tr -d '\r'
+  awk -v key="$name" '
+    { sub(/^[[:space:]]*/, ""); sub(/^export[[:space:]]+/, "") }
+    $0 ~ ("^" key "[[:space:]]*=") {
+      sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]+$/, "")
+      q = substr($0, 1, 1)
+      if (q == "\"" || q == "\047") {
+        sub(q "[[:space:]]*(#.*)?$", ""); value = substr($0, 2)
+      } else {
+        sub(/[[:space:]]+#.*$/, ""); value = $0
+      }
+    }
+    END { printf "%s", value }
+  ' "$envf"
 }
+
+# Resolve references in installation settings with Compose itself. Plain
+# values also work on a fresh host before Compose has been installed.
+compose_setting() (
+  local key="$1" raw
+  raw="$(env_get "$key")" || return 1
+  if [[ "$raw" != *'$'* ]]; then printf '%s' "$raw"; return; fi
+  unset "$key"  # Read the installed value; the caller handles explicit overrides.
+  printf 'services:\n  probe:\n    image: scratch\n    environment:\n      VALUE: "${%s-}"\n' "$key" |
+    compose -p vm2api-settings --project-directory "$INSTALL_DIR" --env-file "$INSTALL_DIR/.env" \
+      -f - config --format json | python3 -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)["services"]["probe"]["environment"]["VALUE"])'
+)
 
 env_set() {
   local name="$1"
   local value="$2"
   local envf="${3:-${INSTALL_DIR}/.env}"
   local tmp
+  # Compose accepts a linked .env. Replace the file at its target, not the link.
+  if [ -L "$envf" ]; then
+    [ -f "$envf" ] || { err "无效的配置文件链接: ${envf}"; return 1; }
+    envf="$(readlink -f -- "$envf")" || return 1
+  fi
   touch "$envf"
   tmp="$(mktemp "${envf}.XXXXXX")"
   _VM2API_ENV_KEY="$name" _VM2API_ENV_VAL="$value" awk '
     BEGIN { key = ENVIRON["_VM2API_ENV_KEY"]; val = ENVIRON["_VM2API_ENV_VAL"]; done = 0 }
     {
-      idx = index($0, "=")
-      if (idx > 0 && substr($0, 1, idx - 1) == key) {
+      if ($0 ~ ("^[[:space:]]*(export[[:space:]]+)?" key "[[:space:]]*=")) {
         print key "=" val
         done = 1
         next
@@ -588,6 +843,194 @@ ensure_compose_file_includes() {
   elif ! printf ':%s:' "$cur" | grep -Fq ":${extra}:"; then
     env_set COMPOSE_FILE "${cur}:${extra}"
   fi
+}
+
+supports_bound_rollback() {
+  [ -f "$1" ] && grep -Fxq '# VM2API_UPGRADE_SNAPSHOT_PROTOCOL=1' "$1" &&
+    grep -Fxq '# VM2API_SAFE_SQLITE_ROLLBACK=3' "$1"
+}
+
+copy_migrate_helper() {
+  local dest="$1" ref="${2:-main}" self_dir="" candidate
+  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+    self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  fi
+  for candidate in "${self_dir:+${self_dir}/replace-db-to-pg.sh}" "${INSTALL_DIR}/deploy/replace-db-to-pg.sh"; do
+    if supports_bound_rollback "$candidate"; then
+      cp -- "$candidate" "$dest"
+      return
+    fi
+  done
+  info "正在获取 ${ref}/deploy/replace-db-to-pg.sh ..." >&2
+  if [ "$ref" != main ]; then
+    fetch_file "$ref" deploy/replace-db-to-pg.sh "$dest" 1 || return 1
+    if supports_bound_rollback "$dest"; then return 0; fi
+  fi
+  fetch_file main deploy/replace-db-to-pg.sh "$dest" 0 || return 1
+  supports_bound_rollback "$dest" || { err "迁移脚本不支持绑定原数据库的回滚快照，已中止操作"; return 1; }
+}
+
+# Keep a private, exact pre-upgrade snapshot until the control plane switches.
+snapshot_upgrade_state() {
+  local file
+  UPGRADE_SNAPSHOT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/vm2api-upgrade.XXXXXXXX")"
+  chmod 700 "$UPGRADE_SNAPSHOT_DIR"
+  if [ ! -e "${INSTALL_DIR}/.git" ]; then
+    # Image installs refresh these assets before validating the target Compose
+    # model. Restore the matching maintenance scripts and operator backups too.
+    UPGRADE_SNAPSHOT_FILES+=(.env.example CHANGELOG.md docker-compose.yml.bak docker-compose.yml.upstream
+      docker-compose.local.yml docker-compose.local.yml.upstream deploy/install.sh deploy/install-pg.sh
+      deploy/replace-db-to-pg.sh scripts/migrate-sqlite-to-pg.mjs)
+    [ "${HOST_ARCH:-}" != arm64 ] || UPGRADE_SNAPSHOT_FILES+=(deploy/prepare-arm64.py)
+  fi
+  for file in "${UPGRADE_SNAPSHOT_FILES[@]}"; do
+    if [ -L "${INSTALL_DIR}/${file}" ]; then
+      [ -f "${INSTALL_DIR}/${file}" ] || { err "无法备份无效文件链接: ${INSTALL_DIR}/${file}"; return 1; }
+      mkdir -p "$(dirname "${UPGRADE_SNAPSHOT_DIR}/links/${file}")"
+      cp -a -- "${INSTALL_DIR}/${file}" "${UPGRADE_SNAPSHOT_DIR}/links/${file}"
+    fi
+    if [ -e "${INSTALL_DIR}/${file}" ]; then
+      [ -f "${INSTALL_DIR}/${file}" ] || { err "无法备份非普通文件: ${INSTALL_DIR}/${file}"; return 1; }
+      mkdir -p "$(dirname "${UPGRADE_SNAPSHOT_DIR}/${file}")"
+      cp -pL -- "${INSTALL_DIR}/${file}" "${UPGRADE_SNAPSHOT_DIR}/${file}"
+    fi
+  done
+  if [ -e "${INSTALL_DIR}/.git" ]; then
+    ensure_git_safe
+    git -C "$INSTALL_DIR" rev-parse HEAD >"${UPGRADE_SNAPSHOT_DIR}/git-head"
+    git -C "$INSTALL_DIR" symbolic-ref -q --short HEAD >"${UPGRADE_SNAPSHOT_DIR}/git-branch" || true
+  fi
+  UPGRADE_SNAPSHOT_READY=1
+  # Freeze a protocol-aware migration script before checkout replaces the files.
+  if [ "${UPGRADE_SQLITE_ACTION:-}" = migrate_pg ] && [ "$NO_START" = 0 ] && semver_ge "$1" "$PG_ONLY_MIN_VERSION"; then
+    copy_migrate_helper "${UPGRADE_SNAPSHOT_DIR}/migrate.sh"
+  fi
+}
+
+restore_upgrade_state() {
+  local file head branch current_head current_branch failed=0
+  [ "$UPGRADE_SNAPSHOT_READY" = 1 ] && [ -n "$UPGRADE_SNAPSHOT_DIR" ] && [ -d "$UPGRADE_SNAPSHOT_DIR" ] || return 0
+  if [ -s "${UPGRADE_SNAPSHOT_DIR}/git-head" ]; then
+    head="$(cat "${UPGRADE_SNAPSHOT_DIR}/git-head")"
+    branch="$(cat "${UPGRADE_SNAPSHOT_DIR}/git-branch" 2>/dev/null || true)"
+    current_head="$(git -C "$INSTALL_DIR" rev-parse HEAD)" || return 1
+    current_branch="$(git -C "$INSTALL_DIR" symbolic-ref -q --short HEAD || true)"
+    if [ "$current_head" != "$head" ] || [ "$current_branch" != "$branch" ]; then
+      staged_checkout_safe "$head" || return 1
+      # Never reset the index or working tree just because a fetch failed.
+      # A conflicting local edit must stop recovery instead of being discarded.
+      if [ -n "$branch" ] && [ "$(git -C "$INSTALL_DIR" rev-parse "refs/heads/$branch" 2>/dev/null || true)" = "$head" ]; then
+        git -C "$INSTALL_DIR" checkout --no-overwrite-ignore "$branch" || return 1
+      else
+        git -C "$INSTALL_DIR" checkout --no-overwrite-ignore --detach "$head" || return 1
+      fi
+    fi
+  fi
+  for file in "${UPGRADE_SNAPSHOT_FILES[@]}"; do
+    if [ -L "${UPGRADE_SNAPSHOT_DIR}/links/${file}" ]; then
+      cp -aT --remove-destination -- "${UPGRADE_SNAPSHOT_DIR}/links/${file}" "${INSTALL_DIR}/${file}" &&
+        cp -p -- "${UPGRADE_SNAPSHOT_DIR}/${file}" "${INSTALL_DIR}/${file}" || failed=1
+    elif [ -f "${UPGRADE_SNAPSHOT_DIR}/${file}" ]; then
+      cp -aT --remove-destination -- "${UPGRADE_SNAPSHOT_DIR}/${file}" "${INSTALL_DIR}/${file}" || failed=1
+    else
+      rm -f "${INSTALL_DIR}/${file}" || failed=1
+    fi
+  done
+  if [ "$failed" = 1 ]; then
+    err "未能完整还原部署配置，快照保留在 ${UPGRADE_SNAPSHOT_DIR}，请手动恢复"
+    return 1
+  fi
+  warn "已还原升级前的部署配置和版本"
+}
+
+# Labels preserve the spelling used by Compose, including a deployment's old
+# symlink alias. Compare physical host paths before accepting any container ID.
+directory_container_matching() (
+  cd "$INSTALL_DIR" || return 1
+  docker ps --no-trunc "$@" --format '[{{json .ID}},{{json (.Label "com.docker.compose.project.working_dir")}}]' |
+    python3 -c '
+import json, os, sys
+root = sys.argv[1]
+matches = []
+for row in sys.stdin:
+    cid, directory = json.loads(row)
+    if directory and os.path.isabs(directory) and os.path.realpath(directory) == root:
+        matches.append(cid)
+if len(matches) > 1: sys.exit("安装目录内存在多个符合条件的容器，无法唯一定位")
+if matches: print(matches[0])
+' "$(pwd -P)"
+)
+
+directory_service_container() {
+  local service="$1"; shift
+  directory_container_matching "$@" --filter "label=com.docker.compose.service=$service" \
+    --filter "label=com.docker.compose.oneoff=False"
+}
+
+directory_control_container() { directory_service_container "$SERVICE_NAME" "$@"; }
+
+project_control_container() (
+  cd "$INSTALL_DIR" || return 1
+  local cid active name
+  if [ -f bluegreen/active ]; then
+    active="$(cat bluegreen/active)" && [[ "$active" = blue || "$active" = green ]] || return 1
+    name="$(cat bluegreen/container)" && [[ "$name" = *-"$active" && "$name" != -* ]] || return 1
+    # bg-deploy names its project after the active container.
+    cid="$(directory_container_matching "$@" --filter "label=com.docker.compose.project=$name" \
+      --filter "name=^/${name}$" --filter "label=com.docker.compose.oneoff=False")" || return 1
+  else
+    cid="$(directory_control_container "$@")" || return 1
+  fi
+  [ -n "$cid" ] && [[ "$cid" != *$'\n'* ]] || return 1
+  printf '%s\n' "$cid"
+)
+
+upgrade_container_identity() {
+  local cid
+  cid="$(project_control_container -a)" || return 1
+  docker inspect --format '{{.Id}} {{.State.StartedAt}}' "$cid"
+}
+record_upgrade_container() {
+  [ "$UPGRADE_SNAPSHOT_READY" = 1 ] || return 0
+  UPGRADE_ORIGINAL_CONTAINER="$(upgrade_container_identity 2>/dev/null || true)"
+  UPGRADE_START_ATTEMPTED=1
+}
+
+finish_upgrade_snapshot() {
+  local status=$? restored=1
+  trap - EXIT
+  if [ "$status" -ne 0 ] && [ ! -f "${UPGRADE_SNAPSHOT_DIR}/migration-committed" ]; then
+    set +e
+    if [ "$UPGRADE_START_ATTEMPTED" = 1 ]; then
+      local current_container
+      current_container="$(upgrade_container_identity 2>/dev/null || true)"
+      if [ -z "$UPGRADE_ORIGINAL_CONTAINER" ] || [ "$current_container" != "$UPGRADE_ORIGINAL_CONTAINER" ]; then
+        restored=0
+        err "无法确认控制面仍为原容器，保留目标配置；升级前快照保存在 ${UPGRADE_SNAPSHOT_DIR}"
+      fi
+    fi
+    if [ "$restored" = 1 ]; then
+      restore_upgrade_state || restored=0
+    fi
+    if [ "$restored" = 1 ] && [ "$UPGRADE_START_ATTEMPTED" = 1 ]; then
+      warn "尝试使用原配置恢复控制面"
+      if [ -s "${UPGRADE_SNAPSHOT_DIR}/git-head" ]; then
+        (cd "$INSTALL_DIR" && compose up -d --no-deps --build "$SERVICE_NAME") || true
+      else
+        (cd "$INSTALL_DIR" && compose up -d --no-deps "$SERVICE_NAME") || true
+      fi
+    fi
+  fi
+  if [ "$restored" = 1 ] && [ -n "$UPGRADE_SNAPSHOT_DIR" ]; then
+    rm -rf "$UPGRADE_SNAPSHOT_DIR"
+  fi
+  exit "$status"
+}
+
+commit_upgrade_snapshot() {
+  trap - EXIT
+  [ -z "$UPGRADE_SNAPSHOT_DIR" ] || rm -rf "$UPGRADE_SNAPSHOT_DIR"
+  UPGRADE_SNAPSHOT_DIR=""
 }
 
 # 写入目标镜像 tag 前记下原值；pull 失败时还原，避免 .env 指向不存在的镜像。
@@ -616,7 +1059,7 @@ env_set_if_empty() {
 }
 
 ensure_git_safe() {
-  if [ -d "${INSTALL_DIR}/.git" ]; then
+  if [ -e "${INSTALL_DIR}/.git" ]; then
     git config --global --add safe.directory "${INSTALL_DIR}" 2>/dev/null || true
   fi
 }
@@ -630,7 +1073,7 @@ guide_changelog_error() {
   echo "    grep -q '!CHANGELOG.md' .dockerignore || echo '!CHANGELOG.md' >> .dockerignore"
   echo "    docker compose up -d --build"
   echo "  或一键升到已修复版本:"
-  echo "    curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade"
+  echo "    curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo env VM2API_GITHUB_REPO=${GITHUB_REPO} bash -s -- upgrade"
   echo ""
 }
 
@@ -691,7 +1134,7 @@ ensure_build_context() {
 ensure_env() {
   local mode="${1:-}"
   local envf="${INSTALL_DIR}/.env"
-  local host_data_dir sqlite_db
+  local host_data_dir sqlite_db driver existing_sqlite=0
   if [ ! -f "$envf" ]; then
     local example="${INSTALL_DIR}/.env.example"
     if [ ! -f "$example" ]; then
@@ -700,7 +1143,16 @@ ensure_env() {
     fi
     cp "$example" "$envf"
   fi
+  driver="$(configured_db_driver)" || { err "无法解析数据库驱动，未修改部署配置"; return 1; }
+  host_data_dir="$(resolve_host_data_dir "$mode")" || { err "无法解析控制面数据目录，未修改部署配置"; return 1; }
   chmod 600 "$envf" || true
+  # Persist the chosen release source for future CLI and panel upgrades.
+  if [ -n "${VM2API_GITHUB_REPO:-}" ] || [ -z "$(env_get VM2API_GITHUB_REPO)" ]; then
+    env_set VM2API_GITHUB_REPO "$GITHUB_REPO"
+  fi
+  if [ "$mode" = image ] && [ "${GITHUB_REPO,,}" = dnalec/vm2api ]; then
+    env_set_if_empty VM2API_IMAGE ghcr.io/dnalec/vm2api || true
+  fi
   env_set_if_empty VM2API_ADMIN_USER "$DEFAULT_ADMIN_USER" || true
   if env_set_if_empty VM2API_ADMIN_PASSWORD "$DEFAULT_ADMIN_PASSWORD"; then
     WROTE_DEFAULT_PASSWORD=1
@@ -717,14 +1169,20 @@ ensure_env() {
   env_set_if_empty REDIS_PASSWORD "$(gen_secret)" || true
   env_set_if_empty VM2API_REDIS_PORT "6379" || true
 
-  host_data_dir="$(resolve_host_data_dir "$mode")"
   sqlite_db="${host_data_dir}/kin.db"
+  # Keep the preflight decision across asset refresh: the target release is not
+  # evidence about the old runtime, and a migrated PG can retain an old kin.db.
+  case "$OBSERVED_DB_ENGINE" in
+    postgres) driver=postgres ;;
+    sqlite) existing_sqlite=1 ;;
+    *) if [ -f "$sqlite_db" ] && [ "$driver" != postgres ]; then existing_sqlite=1; fi ;;
+  esac
 
   # Apply explicit PostgreSQL / Redis CLI overrides when provided.
   # When upgrading an existing unmigrated SQLite install with --auto-migrate/--migrate-pg, defer writing
   # DATABASE_URL / REDIS_URL until replace-db-to-pg.sh backs up .env and completes data cutover.
   local defer_pg_cutover=0
-  if [ "$AUTO_MIGRATE" = 1 ] && [ -f "$sqlite_db" ] && [ "$(env_get VM2API_DB_DRIVER)" != "postgres" ]; then
+  if [ "$AUTO_MIGRATE" = 1 ] && [ "$existing_sqlite" = 1 ]; then
     defer_pg_cutover=1
   fi
 
@@ -737,7 +1195,7 @@ ensure_env() {
     fi
     if [ -n "$DATABASE_URL_ARG" ]; then
       env_set DATABASE_URL "$DATABASE_URL_ARG"
-      if [ -z "$DB_DRIVER_ARG" ] && [ ! -f "$sqlite_db" ]; then
+      if [ -z "$DB_DRIVER_ARG" ] && [ "$existing_sqlite" = 0 ]; then
         DB_DRIVER_ARG="postgres"
       fi
     fi
@@ -768,14 +1226,14 @@ ensure_env() {
     env_set VM2API_DB_DRIVER "sqlite"
     info "检测到既有 SQLite (${sqlite_db})，将执行 Migrate-Before-Boot 无缝迁移切换至 PostgreSQL 18 + Redis 8"
   elif [ -n "$DB_DRIVER_ARG" ]; then
-    if [ "$DB_DRIVER_ARG" = "postgres" ] && [ -f "$sqlite_db" ] && [ "$(env_get VM2API_DB_DRIVER)" != "postgres" ]; then
+    if [ "$DB_DRIVER_ARG" = "postgres" ] && [ "$existing_sqlite" = 1 ]; then
       env_set VM2API_DB_DRIVER "sqlite"
       warn "检测到既有 SQLite (${sqlite_db})，暂保持 sqlite 防止误启空 PG 库；请加 --migrate-pg 或运行 replace-db-to-pg.sh 完成迁移"
     else
       env_set VM2API_DB_DRIVER "$DB_DRIVER_ARG"
     fi
-  elif [ -z "$(env_get VM2API_DB_DRIVER)" ]; then
-    if [ -f "$sqlite_db" ] && [ -z "$(env_get DATABASE_URL)" ] && [ -z "$(env_get VM2API_DATABASE_URL)" ]; then
+  elif [ -z "$driver" ] || [ -z "$(env_get VM2API_DB_DRIVER)" ] || { [ "$existing_sqlite" = 1 ] && [ "$driver" != sqlite ]; }; then
+    if [ "$existing_sqlite" = 1 ]; then
       env_set VM2API_DB_DRIVER "sqlite"
       warn "检测到已有 SQLite 数据库 (${sqlite_db})，暂保持 VM2API_DB_DRIVER=sqlite 以防数据切换丢失"
       info "请运行以下命令平滑迁移并切换至 PostgreSQL："
@@ -789,7 +1247,7 @@ ensure_env() {
 
 wait_health() {
   local port url i
-  port="$(grep -E '^PORT=' "${INSTALL_DIR}/.env" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
+  port="$(env_get PORT)"
   port="${port:-$DEFAULT_PORT}"
   url="http://127.0.0.1:${port}/health"
   info "等待控制面 ${url}"
@@ -805,8 +1263,7 @@ wait_health() {
 }
 
 read_env_key() {
-  local name="$1"
-  grep -E "^${name}=" "${INSTALL_DIR}/.env" 2>/dev/null | tail -n1 | cut -d= -f2- | tr -d "'" | tr -d '"'
+  env_get "$1"
 }
 
 pause_schedulable_slots() {
@@ -891,7 +1348,7 @@ RAW_BASE="https://raw.githubusercontent.com/${GITHUB_REPO}"
 
 # 有 .git 就是源码安装（本机构建），否则是镜像安装（只拉预构建镜像）。
 install_mode() {
-  if [ -d "${INSTALL_DIR}/.git" ]; then
+  if [ -e "${INSTALL_DIR}/.git" ]; then
     echo source
   else
     echo image
@@ -1245,7 +1702,7 @@ prepare_gemini_maintenance() (
   local tag="$1" mode="$2" root=/usr/local/lib/vm2api-gemini-maintenance
   local state=/var/lib/vm2api-gemini config=/etc/vm2api/gemini-maintenance.json
   local unit=/etc/systemd/system/vm2api-gemini-maintenance.service file bundle
-  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { err "Gemini 维护组件需要固定发行标签"; return 1; }
+  is_release_tag "$tag" || { err "Gemini 维护组件需要固定发行标签"; return 1; }
   command -v systemctl >/dev/null || { err "Gemini 维护组件需要 systemd"; return 1; }
   if ! command -v python3 >/dev/null; then
     command -v apt-get >/dev/null || { err "请先安装 python3"; return 1; }
@@ -1445,7 +1902,10 @@ PY
 
 stop_gemini_before_runtime_replace() {
   local host_dir="$1" unit="$2" existing_exec_start="$3"
-  local load_state active_state fragment
+  local load_state active_state fragment fresh=0
+  local state_pattern='(^|[[:space:]])--state(=|[[:space:]]+)(/[A-Za-z0-9._/-]+)([[:space:]]|$)'
+  local uid_pattern='(^|[[:space:]])--uid-base(=|[[:space:]]+)([0-9]{4,5})([[:space:]]|$)'
+  local state=/var/lib/vm2api-gemini lock
   load_state="$(systemctl show --property=LoadState --value vm2api-gemini.service)" &&
     active_state="$(systemctl show --property=ActiveState --value vm2api-gemini.service)" &&
     [ -n "$load_state" ] && [ -n "$active_state" ] || {
@@ -1454,29 +1914,24 @@ stop_gemini_before_runtime_replace() {
     }
   if [ ! -e "$unit" ] && [ ! -L "$unit" ] && [ -z "$existing_exec_start" ] &&
     [ "$load_state" = not-found ] && [ "$active_state" = inactive ]; then
-    [ -z "${4:-}" ] || "$4" || return 1
-    return 0
-  fi
-  # A vendor unit or a unit already loaded by systemd can exist without our
-  # /etc unit. Use the effective command, including drop-ins, before stopping it.
-  existing_exec_start="$(systemctl show --property=ExecStart --value vm2api-gemini.service)" || {
-    err "无法读取现有 Gemini 服务启动命令；已保留原宿主脚本"
-    return 1
-  }
-  if [ ! -f "$unit" ]; then
-    fragment="$(systemctl show --property=FragmentPath --value vm2api-gemini.service)" || return 1
-    if [ -z "$fragment" ] || [ ! -f "$fragment" ]; then
-      err "现有 Gemini 服务的 unit 文件已缺失，无法保证失败后恢复；请先恢复 unit 文件"
+    fresh=1
+  else
+    # Include loaded vendor units and effective drop-ins.
+    existing_exec_start="$(systemctl show --property=ExecStart --value vm2api-gemini.service)" || {
+      err "无法读取现有 Gemini 服务启动命令；已保留原宿主脚本"
       return 1
+    }
+    if [ ! -f "$unit" ]; then
+      fragment="$(systemctl show --property=FragmentPath --value vm2api-gemini.service)" || return 1
+      if [ -z "$fragment" ] || [ ! -f "$fragment" ]; then
+        err "现有 Gemini 服务的 unit 文件已缺失，无法保证失败后恢复；请先恢复 unit 文件"
+        return 1
+      fi
     fi
+    [[ "$existing_exec_start" =~ $state_pattern ]] || { err "无法确认 Gemini 状态目录；已保留原宿主脚本"; return 1; }
+    state="${BASH_REMATCH[3]}"
+    [[ "$existing_exec_start" =~ $uid_pattern ]] || { err "无法确认 Gemini UID；已保留原宿主脚本"; return 1; }
   fi
-  local state_pattern='(^|[[:space:]])--state(=|[[:space:]]+)(/[A-Za-z0-9._/-]+)([[:space:]]|$)'
-  local uid_pattern='(^|[[:space:]])--uid-base(=|[[:space:]]+)([0-9]{4,5})([[:space:]]|$)'
-  local state uid lock file
-  [[ "$existing_exec_start" =~ $state_pattern ]] || { err "无法确认 Gemini 状态目录；已保留原宿主脚本"; return 1; }
-  state="${BASH_REMATCH[3]}"
-  [[ "$existing_exec_start" =~ $uid_pattern ]] || { err "无法确认 Gemini UID；已保留原宿主脚本"; return 1; }
-  uid="${BASH_REMATCH[3]}"
   python3 - "$state" "$host_dir" <<'PY' || return 1
 import stat, sys
 from pathlib import Path
@@ -1496,8 +1951,30 @@ PY
     err "Gemini 上次维护未完成；请先通过维护服务恢复"
     return 1
   fi
+  local interrupted="$host_dir/.prepare-uid-recovery"
+  if [ -e "$interrupted" ] || [ -L "$interrupted" ]; then
+    # Never take a new snapshot of a partially converted tree. The boot
+    # pre-start hook uses the same recovery entrypoint with its own lock.
+    [[ "$active_state" = inactive || "$active_state" = failed ]] &&
+      [ ! -L "$interrupted" ] && [ -f "$interrupted" ] &&
+      [ "$(stat -c '%u:%a' -- "$interrupted")" = 0:700 ] &&
+      /bin/bash "$interrupted" --lock-held "$state" || {
+        err "Gemini 未完成的 UID 迁移尚未恢复；请检查备份和宿主服务状态"; return 1;
+      }
+  fi
+
+  if [ "$fresh" = 1 ]; then
+    # Discovery happened before acquiring admission. A panel install that won
+    # that race must be treated as an existing service on the next invocation.
+    [ ! -e "$unit" ] && [ ! -L "$unit" ] &&
+      [ "$(systemctl show --property=LoadState --value vm2api-gemini.service)" = not-found ] &&
+      [ "$(systemctl show --property=ActiveState --value vm2api-gemini.service)" = inactive ] || {
+        err "Gemini 服务在准备期间发生变化，请重试"; return 1;
+      }
+  fi
   # Snapshot under the same admission lock, before stopping the old service.
   [ -z "${4:-}" ] || "$4" || return 1
+  [ "$fresh" = 0 ] || return 0
   systemctl stop vm2api-gemini.service || { err "无法停止 Gemini，已保留原宿主脚本"; return 1; }
   # Only a successful stop may arm rollback. Retain the effective old command
   # so a failed initial cleanup can be retried before restoring service.
@@ -1548,6 +2025,352 @@ recover_gemini_started_runtime() {
   local exec_start
   exec_start="$(systemctl show --property=ExecStart --value vm2api-gemini.service)" || return 1
   recover_gemini_runtime_networks "$1" "$exec_start" "$2"
+}
+
+gemini_profile_uid_snapshot() {
+  local helper="$1" exec_start="$2" manifest="$3" action="$4" state uid
+  local state_pattern='(^|[[:space:]])--state(=|[[:space:]]+)(/[A-Za-z0-9._/-]+)([[:space:]]|$)'
+  local uid_pattern='(^|[[:space:]])--uid-base(=|[[:space:]]+)([0-9]{4,5})([[:space:]]|$)'
+  [[ "$exec_start" =~ $state_pattern ]] || return 1
+  state="${BASH_REMATCH[3]}"
+  [[ "$exec_start" =~ $uid_pattern ]] || return 1
+  uid="${BASH_REMATCH[3]}"
+  python3 -I "$helper" --profile-uid-migration "$action" --state "$state" --uid-base "$uid" --manifest "$manifest"
+}
+
+gemini_profile_uid_args_match() {
+  local first="$1" second="$2" state uid
+  local state_pattern='(^|[[:space:]])--state(=|[[:space:]]+)(/[A-Za-z0-9._/-]+)([[:space:]]|$)'
+  local uid_pattern='(^|[[:space:]])--uid-base(=|[[:space:]]+)([0-9]{4,5})([[:space:]]|$)'
+  [[ "$first" =~ $state_pattern ]] || return 1
+  state="${BASH_REMATCH[3]}"
+  [[ "$first" =~ $uid_pattern ]] || return 1
+  uid="${BASH_REMATCH[3]}"
+  [[ "$second" =~ $state_pattern ]] && [ "${BASH_REMATCH[3]}" = "$state" ] || return 1
+  [[ "$second" =~ $uid_pattern ]] && [ "${BASH_REMATCH[3]}" = "$uid" ]
+}
+
+# Inspect unexecuted release code: only the two known UID expressions are safe
+# to convert. Also require all four migration actions from a selected helper.
+gemini_profile_uid_capabilities() {
+  python3 - "$1" "${2:-installed}" <<'PY'
+import ast, sys
+from pathlib import Path
+try:
+    tree = ast.parse(Path(sys.argv[1]).read_bytes())
+    constants = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            name, value = node.targets[0].id, node.value
+            if name in constants:
+                raise ValueError('duplicate constant')
+            if isinstance(value, ast.Constant) and type(value.value) is int:
+                constants[name] = value.value
+            elif isinstance(value, ast.Name) and value.id in constants:
+                constants[name] = constants[value.id]
+    hosts = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Host']
+    methods = [n for n in hosts[0].body if isinstance(n, ast.FunctionDef) and n.name == 'env_uid'] if len(hosts) == 1 else []
+    layout = 'unknown'
+    if len(methods) == 1 and len(methods[0].body) == 1 and isinstance(methods[0].body[0], ast.Return):
+        expr = methods[0].body[0].value
+        if (isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add)
+                and isinstance(expr.left, ast.Attribute) and isinstance(expr.left.value, ast.Name)
+                and expr.left.value.id == 'self' and expr.left.attr == 'uid_base'
+                and isinstance(expr.right, ast.BinOp) and isinstance(expr.right.op, ast.Mod)
+                and isinstance(expr.right.left, ast.Subscript)
+                and isinstance(expr.right.left.value, ast.Name) and expr.right.left.value.id == 'env'
+                and isinstance(expr.right.left.slice, ast.Constant) and expr.right.left.slice.value == 'slot'):
+            divisor = expr.right.right
+            count = (constants.get(divisor.id) if isinstance(divisor, ast.Name) else
+                     divisor.value if isinstance(divisor, ast.Constant) and type(divisor.value) is int else None)
+            layout = {8: 'legacy', 256: 'upstream'}.get(count, 'unknown')
+    elif sys.argv[2] == 'installed' and not methods and len(hosts) == 1 and constants.get('MAX_ENVIRONMENTS') == 8:
+        # Early upstream hosts only had slots 0..7; Login (later its Agy
+        # base class) assigned the UID before Host.env_uid() was introduced.
+        # Only recognise these as sources: converting owners cannot make a
+        # newer 256-slot state database readable by an eight-slot target.
+        runtimes = [n for n in tree.body if isinstance(n, ast.ClassDef) and n.name in ('Login', 'Agy')]
+        def contains(class_node, snippet):
+            parsed = ast.parse(snippet).body[0]
+            expr = ast.dump(parsed.value if isinstance(parsed, ast.Expr) else parsed)
+            return any(ast.dump(n) == expr for method in class_node.body
+                       if isinstance(method, ast.FunctionDef) and method.name == '__init__'
+                       for n in ast.walk(method))
+        if (any(contains(n, 'self.slot = environment["slot"]') and
+                contains(n, 'self.uid = host.uid_base + self.slot') for n in runtimes)
+                and contains(hosts[0], '0 <= slot < MAX_ENVIRONMENTS')):
+            layout = 'legacy'
+    actions, migration_option = set(), False
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == 'add_argument' and node.args
+                and isinstance(node.args[0], ast.Constant) and node.args[0].value == '--profile-uid-migration'):
+            migration_option = True
+            for kw in node.keywords:
+                if kw.arg == 'choices' and isinstance(kw.value, (ast.Tuple, ast.List)):
+                    actions.update(v.value for v in kw.value.elts if isinstance(v, ast.Constant) and isinstance(v.value, str))
+    print(layout, 'complete' if {'snapshot', 'restore', 'legacy', 'upstream'} <= actions else 'partial' if migration_option else 'none')
+except (OSError, SyntaxError, ValueError, RecursionError):
+    print('unknown none')
+PY
+}
+
+# Bootstrap creates the state directory and maintenance.lock before installing
+# the first host. Only that known, empty state is safe to skip without a helper.
+gemini_profile_state_is_empty() (
+  local state="$1" entry
+  [ ! -L "$state" ] || return 1
+  [ -e "$state" ] || return 0
+  [ -d "$state" ] && [ -r "$state" ] && [ -x "$state" ] || return 1
+  shopt -s nullglob dotglob
+  for entry in "$state"/*; do
+    case "${entry##*/}" in
+      maintenance.lock|service.lock) [ ! -L "$entry" ] && [ -f "$entry" ] && [ ! -s "$entry" ] || return 1 ;;
+      environments.json)
+        [ ! -L "$entry" ] && [ -f "$entry" ] || return 1
+        python3 -I - "$entry" <<'PY' || return 1
+import json, os, stat, sys
+with os.fdopen(os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as file:
+    info = os.fstat(file.fileno())
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 16384:
+        raise SystemExit(1)
+    try:
+        raise SystemExit(0 if json.loads(file.read(16385)) == {} else 1)
+    except (ValueError, RecursionError):
+        raise SystemExit(1)
+PY
+        ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+)
+
+prepare_gemini_profile_uid_migration() {
+  local candidate="$1" old="$2" target_exec="$3" old_exec="$4" manifest="$5"
+  local candidate_layout candidate_cap old_layout=missing old_cap=none state
+  local state_pattern='(^|[[:space:]])--state(=|[[:space:]]+)(/[A-Za-z0-9._/-]+)([[:space:]]|$)'
+  read -r candidate_layout candidate_cap < <(gemini_profile_uid_capabilities "$candidate" target)
+  if [ -f "$old" ]; then
+    read -r old_layout old_cap < <(gemini_profile_uid_capabilities "$old")
+  fi
+  profile_uid_exec_start="${old_exec:-$target_exec}"
+  [[ "$profile_uid_exec_start" =~ $state_pattern ]] || { err "无法确定 Gemini 状态目录，拒绝迁移账号 UID"; return 1; }
+  state="${BASH_REMATCH[3]}"
+  if [ "$candidate_layout" = unknown ] || { [ "$old_layout" = unknown ] && ! gemini_profile_state_is_empty "$state"; }; then
+    err "无法识别 Gemini 账号 UID 布局，拒绝自动迁移"
+    return 1
+  fi
+  if [ "$candidate_cap" = complete ]; then
+    profile_uid_helper="$candidate"
+  elif [ "$old_cap" = complete ]; then
+    profile_uid_helper="$old"
+  fi
+  if [ -z "$profile_uid_helper" ]; then
+    if { [ "$old_layout" = "$candidate_layout" ] && [ "$candidate_cap" = none ]; } ||
+      { [[ "$old_layout" = missing || "$old_layout" = unknown ]] && gemini_profile_state_is_empty "$state"; }; then
+      [ -z "${6:-}" ] || "$6" "$candidate" "$old" "$candidate_layout" "" || return 1
+      return 0
+    fi
+    err "Gemini 账号 UID 布局需要安全迁移，但没有支持完整迁移操作的运行文件"
+    return 1
+  fi
+  gemini_profile_uid_snapshot "$profile_uid_helper" "$profile_uid_exec_start" "$manifest" snapshot || return 1
+  [ -z "${6:-}" ] || "$6" "$candidate" "$old" "$candidate_layout" "$manifest" || return 1
+  gemini_profile_uid_snapshot "$profile_uid_helper" "$profile_uid_exec_start" "$manifest" "$candidate_layout"
+}
+
+gemini_effective_uid_boot_config() {
+  local state="$1" uid="$2" marker="$3" host="$4" mode="${5:-hook}"
+  local object=/org/freedesktop/systemd1/unit/vm2api_2dgemini_2eservice start pre
+  # Inspect the final systemd argv, not the text of the drop-in we wrote:
+  # ExecStartPre= in a later operator drop-in can reset the whole list.
+  start="$(busctl --system --json=short get-property org.freedesktop.systemd1 "$object" org.freedesktop.systemd1.Service ExecStart)" || return 1
+  pre="$(busctl --system --json=short get-property org.freedesktop.systemd1 "$object" org.freedesktop.systemd1.Service ExecStartPre)" || return 1
+  python3 -I - "$host" "$state" "$uid" "$marker" "$mode" "$start" "$pre" <<'PY'
+import json, sys
+host, state, uid, marker, mode, start, pre = sys.argv[1:]
+def commands(raw):
+    value = json.loads(raw)
+    if value["type"] != "a(sasbttttuii)" or not isinstance(value["data"], list):
+        raise ValueError("invalid systemd command list")
+    return value["data"]
+try:
+    command, = commands(start)
+    path, args, ignore = command[:3]
+    if path != "/usr/bin/python3" or args[:3] != [path, "-I", host] or ignore is not False:
+        raise ValueError("effective Gemini executable is not the saved host")
+    def option(name):
+        matches = [arg[len(name)+1:] if arg.startswith(name+"=") else args[i+1]
+                   for i, arg in enumerate(args) if arg == name or arg.startswith(name+"=")]
+        selected, = matches
+        return selected
+    if option("--state") != state or option("--uid-base") != uid:
+        raise ValueError("effective Gemini state or UID changed")
+    expected = ["/bin/sh", "-ec", f"if test -e {marker}; then exec /bin/bash {marker}; fi"]
+    if mode == "hook" and not any(path == "/bin/sh" and argv == expected and ignore is False
+            for path, argv, ignore, *_ in commands(pre)):
+        raise ValueError("effective Gemini UID recovery hook is missing")
+except (KeyError, TypeError, ValueError, IndexError) as err:
+    sys.exit(f"Gemini UID recovery: {err}")
+PY
+}
+
+# Never follow a redirected directory when replaying the managed file list.
+gemini_runtime_parent() {
+  local dir="$1" rest="$2" create="${3:-no}"
+  while [[ "$rest" == */* ]]; do
+    dir="$dir/${rest%%/*}"; rest="${rest#*/}"
+    [ ! -L "$dir" ] || return 1
+    if [ ! -e "$dir" ]; then
+      [ "$create" = yes ] || return 0
+      mkdir -m 755 -- "$dir" || return 1
+    fi
+    [ -d "$dir" ] && [ -O "$dir" ] && [ "$((0$(stat -c %a -- "$dir") & 022))" = 0 ] || return 1
+  done
+}
+
+# A missing file is part of the old release when the new release added it.
+gemini_file_matches() {
+  local live="$1" saved="$2"
+  [ ! -L "$live" ] && [ ! -L "$saved" ] || return 1
+  if [ ! -e "$saved" ]; then [ ! -e "$live" ]; return; fi
+  [ -f "$live" ] && [ -f "$saved" ] && cmp -s -- "$saved" "$live" &&
+    [ "$(stat -c '%a:%u:%g' -- "$saved")" = "$(stat -c '%a:%u:%g' -- "$live")" ]
+}
+
+# Keep both complete sets of managed files on the host, independent of /tmp.
+# Do not reconstruct code from an unrecognised file or erase an operator edit.
+arm_gemini_uid_recovery() {
+  local candidate="$1" old="$2" layout="$3" manifest="$4"
+  local hook="$unit.d/90-vm2api-prepare-uid.conf" marker="$host_dir/.prepare-uid-recovery"
+  local recovery="$runtime_backup/uid-recovery" state uid before after live_digest file
+  local state_pattern='(^|[[:space:]])--state(=|[[:space:]]+)(/[A-Za-z0-9._/-]+)([[:space:]]|$)'
+  local uid_pattern='(^|[[:space:]])--uid-base(=|[[:space:]]+)([0-9]{4,5})([[:space:]]|$)'
+  # No account can change ownership in a snapshot with no profiles.
+  local count=0
+  if [ -n "$manifest" ]; then
+    count="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["profiles"]))' "$manifest")" || return 1
+  fi
+  # A fresh install has no old service to restart. Publish its unit only
+  # after syncing the installed files. Existing services need recovery even
+  # when they own no profiles.
+  if [ ! -f "$old" ] && [ "$count" = 0 ] && [ -z "${cleanup_exec_start:-}" ]; then return 0; fi
+  [[ "$profile_uid_exec_start" =~ $state_pattern ]] || return 1
+  state="${BASH_REMATCH[3]}"
+  [[ "$profile_uid_exec_start" =~ $uid_pattern ]] || return 1
+  uid="${BASH_REMATCH[3]}"
+  # A fresh host with leftover accounts has no effective unit to validate.
+  # Refuse instead of converting accounts without a proven boot guard.
+  gemini_effective_uid_boot_config "$state" "$uid" "$marker" "$host_dir/scripts/gemini-host.py" host || return 1
+  [ -f "$old" ] && [ ! -L "$old" ] && [ -f "$host_dir/scripts/gemini-host.py" ] &&
+    [ ! -L "$host_dir/scripts/gemini-host.py" ] || return 1
+  before="$(sha256sum -- "$old")" || return 1; before="${before%% *}"
+  live_digest="$(sha256sum -- "$host_dir/scripts/gemini-host.py")" || return 1
+  [ "${live_digest%% *}" = "$before" ] || { err "Gemini 宿主脚本自快照后已更改"; return 1; }
+  after="$(sha256sum -- "$candidate")" || return 1; after="${after%% *}"
+  for file in "${files[@]:1}"; do
+    gemini_file_matches "$host_dir/$file" "$runtime_backup/runtime/$file" || { err "Gemini 运行文件自快照后已更改: $file"; return 1; }
+    install -D -m 644 -- "$staging/$file" "$runtime_backup/candidate/$file" || return 1
+  done
+  if [ -n "$manifest" ]; then
+    mkdir -m 700 -- "$runtime_backup/uid-helper" || return 1
+    cp -p -- "${profile_uid_helper%/*}"/*.py "$runtime_backup/uid-helper/" || return 1
+  fi
+  (
+    set -e
+    printf '#!/bin/bash\nset -euo pipefail\n'
+    printf 'marker=%q\nexpected=%q\nhost=%q\nbefore=%q\nafter=%q\nlayout=%q\n' \
+      "$marker" "$recovery" "$host_dir/scripts/gemini-host.py" "$before" "$after" "$layout"
+    printf 'state=%q\nuid=%q\nhelper=%q\nmanifest=%q\n' "$state" "$uid" \
+      "$runtime_backup/uid-helper/gemini-host.py" "$manifest"
+    printf 'directory=%q\nbackup=%q\nmembers=(' "$host_dir" "$runtime_backup"
+    printf ' %q' "${files[@]:1}"
+    printf ' )\n'
+    declare -f gemini_effective_uid_boot_config gemini_runtime_parent gemini_file_matches restore_gemini_prepare_file
+    cat <<'BOOT'
+if [ "${1:-}" = --lock-held ]; then
+  [ "${2:-}" = "$state" ]
+else
+  exec 8<>"$state/maintenance.lock"
+  flock -n 8 || { echo 'Gemini installer still holds admission' >&2; exit 1; }
+fi
+# A concurrent prepare may have consumed this recovery while we waited.
+[ -e "$marker" ] || exit 0
+[ "$marker" -ef "$expected" ] || exit 1
+actual=missing
+if [ -e "$host" ] || [ -L "$host" ]; then
+  [ -f "$host" ] && [ ! -L "$host" ] || exit 1
+  actual="$(sha256sum -- "$host")"; actual="${actual%% *}"
+fi
+gemini_effective_uid_boot_config "$state" "$uid" "$marker" "$host" host
+complete_candidate=1
+for file in "${members[@]}"; do
+  gemini_runtime_parent "$directory" "$file"
+  live="$directory/$file"
+  if ! gemini_file_matches "$live" "$backup/candidate/$file"; then
+    complete_candidate=0
+    gemini_file_matches "$live" "$backup/runtime/$file" || {
+      echo "Unknown Gemini runtime file during recovery: $file; backup: $backup" >&2; exit 1;
+    }
+  fi
+done
+if [ -e "$backup/restore-requested" ] || { [ "$actual" = "$before" ] && { [ "$before" != "$after" ] || [ "$complete_candidate" = 0 ]; }; }; then
+  action=restore; tree=runtime
+elif [ "$actual" = "$after" ]; then action="$layout"; tree=candidate
+else echo "Unknown Gemini host during recovery; backup: $backup" >&2; exit 1
+fi
+for file in "${members[@]}"; do
+  if [ -f "$backup/$tree/$file" ]; then gemini_runtime_parent "$directory" "$file" yes; fi
+  restore_gemini_prepare_file "$backup/$tree/$file" "$directory/$file"
+done
+sync -f -- "$directory"
+if [ -n "$manifest" ]; then
+  /usr/bin/python3 -I "$helper" --profile-uid-migration "$action" --state "$state" --uid-base "$uid" --manifest "$manifest"
+fi
+sync -f -- "$state" "${marker%/*}"
+rm -- "$marker"
+sync -f -- "${marker%/*}"
+echo "Gemini UID recovery complete ($action); retained snapshot: ${expected%/*}" >&2
+BOOT
+  ) > "$recovery" || return 1
+  chmod 700 -- "$recovery" || return 1
+  if [ ! -e "$unit.d" ] && [ ! -L "$unit.d" ]; then mkdir -m 755 -- "$unit.d" || return 1; fi
+  [ ! -L "$unit.d" ] && [ -d "$unit.d" ] && [ "$(stat -c %u -- "$unit.d")" = 0 ] &&
+    [ "$((0$(stat -c %a -- "$unit.d") & 022))" = 0 ] || return 1
+  printf "[Service]\nExecStartPre=/bin/sh -ec 'if test -e %s; then exec /bin/bash %s; fi'\n" "$marker" "$marker" > "$runtime_backup/boot-hook" || return 1
+  if [ -e "$hook" ] || [ -L "$hook" ]; then
+    [ ! -L "$hook" ] && [ -f "$hook" ] && [ "$(stat -c '%u:%a:%h' -- "$hook")" = 0:644:1 ] &&
+      cmp -s -- "$hook" "$runtime_backup/boot-hook" || return 1
+  else
+    local tmp
+    tmp="$(mktemp "$unit.d/.prepare-uid.XXXXXX")" || return 1
+    if ! install -m 644 -- "$runtime_backup/boot-hook" "$tmp" || ! ln -- "$tmp" "$hook"; then rm -f -- "$tmp"; return 1; fi
+    rm -- "$tmp" || return 1
+  fi
+  sync -f -- "$runtime_backup" "$unit.d" || return 1
+  systemctl daemon-reload || return 1
+  gemini_effective_uid_boot_config "$state" "$uid" "$marker" "$host_dir/scripts/gemini-host.py" || return 1
+  ln -- "$recovery" "$marker" || return 1
+  uid_recovery_armed=1
+  sync -f -- "$host_dir"
+}
+
+disarm_gemini_uid_recovery() {
+  local file tree=candidate
+  local marker="$host_dir/.prepare-uid-recovery" state_pattern='(^|[[:space:]])--state(=|[[:space:]]+)(/[A-Za-z0-9._/-]+)([[:space:]]|$)'
+  local uid_pattern='(^|[[:space:]])--uid-base(=|[[:space:]]+)([0-9]{4,5})([[:space:]]|$)' state uid
+  [ -e "$marker" ] || return 0
+  [ "$marker" -ef "$runtime_backup/uid-recovery" ] && [[ "$profile_uid_exec_start" =~ $state_pattern ]] || return 1
+  state="${BASH_REMATCH[3]}"
+  [[ "$profile_uid_exec_start" =~ $uid_pattern ]] || return 1; uid="${BASH_REMATCH[3]}"
+  gemini_effective_uid_boot_config "$state" "$uid" "$marker" "$host_dir/scripts/gemini-host.py" || return 1
+  [ ! -e "$runtime_backup/restore-requested" ] || tree=runtime
+  for file in "${files[@]:1}"; do
+    gemini_runtime_parent "$host_dir" "$file" && gemini_file_matches "$host_dir/$file" "$runtime_backup/$tree/$file" || return 1
+  done
+  sync -f -- "$state" "$host_dir" "${unit%/*}" || return 1
+  rm -- "$marker" && sync -f -- "$host_dir"
 }
 
 exchange_gemini_payload() {
@@ -1606,6 +2429,16 @@ restore_gemini_prepare_file() {
     fi
   else
     rm -f -- "$target" || return 1
+  fi
+}
+
+install_gemini_prepare_file() {
+  local source="$1" target="$2" staged
+  mkdir -p -- "$(dirname -- "$target")" || return 1
+  staged="$(mktemp "${target}.install.XXXXXX")" || return 1
+  if ! install -m 644 -- "$source" "$staged" || ! mv -fT -- "$staged" "$target"; then
+    rm -f -- "$staged"
+    return 1
   fi
 }
 
@@ -1687,7 +2520,7 @@ prepare_gemini_host() (
   fi
 
   local runtime_backup="" rollback_pending=0 was_active=0 was_enabled="" enable_attempted=0
-  local initial_cleanup_pending=0 cleanup_exec_start=""
+  local initial_cleanup_pending=0 cleanup_exec_start="" profile_uid_helper="" profile_uid_exec_start="" uid_recovery_armed=0
   local swapped_old="" agy_replaced=0 payload_exchange_uncertain=0 restart_attempted=0
   finish_gemini_prepare() {
     local result=$? restored=1 restore_file payload_backup_kind=原载荷
@@ -1705,6 +2538,15 @@ prepare_gemini_host() (
       elif [ "$restart_attempted" = 1 ] && ! systemctl stop vm2api-gemini.service; then
         restored=0
       elif [ "$restart_attempted" = 1 ] && ! recover_gemini_started_runtime "$host_dir" "$runtime_backup/runtime"; then
+        restored=0
+      elif [ "$uid_recovery_armed" = 1 ] && ! {
+        touch "$runtime_backup/restore-requested" && sync -f -- "$runtime_backup" &&
+          { [ -e "$host_dir/.prepare-uid-recovery" ] || ln -- "$runtime_backup/uid-recovery" "$host_dir/.prepare-uid-recovery"; } &&
+          sync -f -- "$host_dir";
+      }; then
+        restored=0
+      elif [ -f "$runtime_backup/profile-uids.json" ] && ! gemini_profile_uid_snapshot "$profile_uid_helper" "$profile_uid_exec_start" "$runtime_backup/profile-uids.json" restore; then
+        err "Gemini 账号目录属主恢复失败；保留备份并停止服务"
         restored=0
       elif [ -n "$swapped_old" ] && ! exchange_gemini_payload "$swapped_old" "$current"; then
         restored=0
@@ -1725,6 +2567,9 @@ prepare_gemini_host() (
             enabled) systemctl enable vm2api-gemini.service || restored=0 ;;
             enabled-runtime) systemctl enable --runtime vm2api-gemini.service || restored=0 ;;
           esac
+        fi
+        if [ "$restored" = 1 ] && [ "$uid_recovery_armed" = 1 ]; then
+          disarm_gemini_uid_recovery || restored=0
         fi
         if [ "$restored" = 1 ] && [ "$was_active" = 1 ]; then
           systemctl start vm2api-gemini.service || restored=0
@@ -1750,6 +2595,7 @@ prepare_gemini_host() (
     local saved_file
     runtime_backup="$(mktemp -d "${host_dir}/.prepare-backup.XXXXXX")" || return 1
     for saved_file in "${files[@]:1}"; do
+      gemini_runtime_parent "$host_dir" "$saved_file" || return 1
       if [ -e "$host_dir/$saved_file" ] || [ -L "$host_dir/$saved_file" ]; then
         [ -f "$host_dir/$saved_file" ] && [ ! -L "$host_dir/$saved_file" ] || return 1
         (umask 077; mkdir -p -- "$runtime_backup/runtime/$(dirname "$saved_file")") || return 1
@@ -1949,8 +2795,18 @@ PY
   stop_gemini_before_runtime_replace "$host_dir" "$unit" "$existing_exec_start" snapshot_gemini_prepare arm_gemini_prepare_rollback || return 1
   initial_cleanup_pending=0
   rollback_pending=1
+  # The candidate may migrate legacy profile owners during its first startup.
+  # Record the exact prior owners while the service is stopped so a failed
+  # restart can safely return to either an upstream or an older fork runtime.
+  local target_exec_start
+  target_exec_start="$(grep -m1 -E '^[[:space:]]*ExecStart=' "${staging}/${files[0]}" | sed 's/^[[:space:]]*ExecStart=//')" || return 1
+  target_exec_start="${target_exec_start//@INSTALL_DIR@/$INSTALL_DIR}"
+  prepare_gemini_profile_uid_migration "${staging}/scripts/gemini-host.py" \
+    "$runtime_backup/runtime/scripts/gemini-host.py" "$target_exec_start" "$cleanup_exec_start" \
+    "$runtime_backup/profile-uids.json" arm_gemini_uid_recovery || return 1
   for file in "${files[@]:1}"; do
-    install -D -m 644 "${staging}/${file}" "${host_dir}/${file}" || return 1
+    gemini_runtime_parent "$host_dir" "$file" yes || return 1
+    install_gemini_prepare_file "${staging}/${file}" "${host_dir}/${file}" || return 1
   done
   local source_arg="${source:+--payload-source $source}"
   local public_key_path=/etc/vm2api/gemini-ed25519.pub
@@ -2030,12 +2886,26 @@ PY
     fi
   fi
 
-  install -m 644 "${staging}/vm2api-gemini.service" "$unit" || return 1
+  sync -f -- "$host_dir" || return 1
+  install_gemini_prepare_file "${staging}/vm2api-gemini.service" "$unit" || return 1
   enable_attempted=1
-  if ! systemctl daemon-reload || ! systemctl enable vm2api-gemini.service; then
+  if ! systemctl daemon-reload; then
     err "Gemini 宿主服务配置失败，请检查 journalctl -u vm2api-gemini.service"
     return 1
   fi
+  local started_exec_start
+  started_exec_start="$(systemctl show --property=ExecStart --value vm2api-gemini.service)" || return 1
+  if ! gemini_profile_uid_args_match "$profile_uid_exec_start" "$started_exec_start"; then
+    err "Gemini 新服务的状态目录或 UID 与快照不一致，已阻止启动"
+    return 1
+  fi
+  if ! systemctl enable vm2api-gemini.service; then
+    err "Gemini 宿主服务配置失败，请检查 journalctl -u vm2api-gemini.service"
+    return 1
+  fi
+  # Both the new runtime and its matching owners must be durable before the
+  # boot callback is consumed. The ordinary failure path rearms it on rollback.
+  [ "$uid_recovery_armed" = 0 ] || disarm_gemini_uid_recovery || return 1
   restart_attempted=1
   if ! systemctl restart vm2api-gemini.service; then
     err "Gemini 宿主服务未就绪，请检查 journalctl -u vm2api-gemini.service"
@@ -2225,34 +3095,71 @@ prepare_crag_host() {
   if [ -z "$configured" ]; then env_set VM2API_CRAG_HOST_ID_FILE "$snapshot"; fi
 }
 
+staged_checkout_safe() (
+  cd "$INSTALL_DIR" || return 1
+  git diff --cached --name-only --no-renames -z HEAD -- |
+    xargs -0 -r git --literal-pathspecs diff --quiet HEAD "$1" -- || {
+      err "目标提交改动了已暂存文件，无法安全切换，请先处理暂存区"
+      return 1
+    }
+)
+
+installed_env_checkout_safe() {
+  [ -e .env ] || [ -L .env ] || return 0
+  # A tracked dotenv, its target, or any symlink on the way there can
+  # change in a clean checkout. Protect the configuration actually in use.
+  python3 -I - "$1" <<'PY'
+import os, subprocess, sys
+from collections import deque
+from pathlib import Path
+root = current = Path.cwd()
+pending, inputs, followed = deque([".env"]), set(), 0
+while pending:
+    part = pending.popleft()
+    if part == "..":
+        current = current.parent
+        continue
+    current /= part
+    if root in current.parents:
+        inputs.add(os.fsencode(current.relative_to(root)))
+    if current.is_symlink():
+        followed += 1
+        if followed > 40:
+            sys.exit("无法解析部署的 .env 链接")
+        target = Path(os.readlink(current))
+        current = Path(target.anchor) if target.is_absolute() else current.parent
+        pending.extendleft(reversed(target.parts[1:] if target.is_absolute() else target.parts))
+if not current.is_file():
+    sys.exit("部署的 .env 不是可读取的普通文件")
+changed = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", "HEAD", sys.argv[1], "--"])
+if inputs.intersection(changed.split(b"\0")):
+    sys.exit("目标提交会替换正在使用的 .env 或其链接目标，已取消切换")
+PY
+}
+
 checkout_tag() {
-  local tag="$1"
+  local tag="$1" commit
+  is_release_tag "$tag" || { err "无效发行标签 ${tag}"; return 1; }
   cd "${INSTALL_DIR}"
-  if [ ! -d .git ]; then
+  if [ ! -e .git ]; then
     err "${INSTALL_DIR} 不是 git 仓库。请重新安装，或手动 git clone。"
     exit 1
   fi
   ensure_git_safe
-  info "fetch tags"
-  # History was rewritten once to drop build artifacts; --force lets old clones take the new tags.
-  git fetch --force --tags origin
-  if ! git rev-parse -q --verify "refs/tags/${tag}" >/dev/null && \
-     ! git rev-parse -q --verify "origin/${tag}" >/dev/null && \
-     ! git cat-file -t "${tag}" >/dev/null 2>&1; then
-    # fetch may have created the tag
-    if ! git ls-remote --tags origin "refs/tags/${tag}" | grep -q .; then
-      err "找不到 tag ${tag}"
-      exit 1
-    fi
-  fi
+  info "从 ${GITHUB_REPO} 获取 ${tag}"
+  # Resolve the selected repository's tag without replacing any local tag.
+  git fetch --no-tags "https://github.com/${GITHUB_REPO}.git" "refs/tags/${tag}" || return 1
+  commit="$(git rev-parse --verify 'FETCH_HEAD^{commit}')" || return 1
   info "checkout ${tag}（不碰 .env / vms / data）"
-  git checkout -f "${tag}"
-  chmod 755 bin/kin-* 2>/dev/null || true
+  # Let Git carry non-conflicting operator edits and refuse to overwrite others.
+  staged_checkout_safe "$commit" || return 1
+  installed_env_checkout_safe "$commit" || return 1
+  git checkout --no-overwrite-ignore --detach "$commit" || return 1
 }
 
 fresh_clone() {
   local tag="$1"
-  if [ -d "${INSTALL_DIR}/.git" ]; then
+  if [ -e "${INSTALL_DIR}/.git" ]; then
     info "已有仓库，改为升级路径"
     checkout_tag "$tag"
     return
@@ -2264,11 +3171,7 @@ fresh_clone() {
   info "clone ${GITHUB_REPO} → ${INSTALL_DIR}"
   git clone --branch "$tag" --depth 1 "https://github.com/${GITHUB_REPO}.git" "${INSTALL_DIR}" \
     || git clone "https://github.com/${GITHUB_REPO}.git" "${INSTALL_DIR}"
-  cd "${INSTALL_DIR}"
-  ensure_git_safe
-  git fetch --force --tags origin
-  git checkout -f "$tag"
-  chmod 755 bin/kin-* 2>/dev/null || true
+  checkout_tag "$tag"
 }
 
 # Run on the Docker host, not inside the control-plane container. Ubuntu's
@@ -2323,18 +3226,54 @@ url_points_to_local_host() {
   esac
 }
 
+# Use the control plane's resolved environment, including service env_file and
+# overrides. A loopback URL can belong to a host-managed server when the
+# project has no matching service; a bridge-network service DNS name is local.
+compose_local_dependency() {
+  local svc="$1" plan
+  plan="$(cd "$INSTALL_DIR" && compose config --format json | python3 -c '
+import json, sys
+from urllib.parse import urlsplit
+def select(services, service, dependency):
+    env = service.get("environment") or {}
+    def value(*keys):
+        return next((str(env[k]) for k in keys if env.get(k)), "")
+    if dependency not in services or value("VM2API_DB_DRIVER","DB_DRIVER").lower() in ("sqlite","sqlite3"): return False
+    if dependency == "redis":
+        if value("VM2API_REDIS_DISABLED").lower() in ("1","true","yes","on"): return False
+        url, host = value("VM2API_REDIS_URL","REDIS_URL"), value("VM2API_REDIS_HOST","REDIS_HOST")
+    else:
+        url, host = value("VM2API_DATABASE_URL","DATABASE_URL"), value("VM2API_PG_HOST","DATABASE_HOST","PGHOST")
+    if url:
+        host = urlsplit(url).hostname
+        if not host: raise ValueError("无法解析数据库或缓存 URL 的主机")
+    if not host or host.lower() in ("127.0.0.1","localhost","::1"): return True
+    target = services[dependency]
+    names = {dependency, target.get("container_name","")}
+    shared = set(service.get("networks") or {}) & set(target.get("networks") or {})
+    for network in shared: names.update((target["networks"][network] or {}).get("aliases") or [])
+    return bool(shared) and host.lower() in {n.lower() for n in names}
+try:
+    services = json.load(sys.stdin)["services"]
+    print(int(select(services,services[sys.argv[1]],sys.argv[2])))
+except (ValueError,KeyError,TypeError):
+    sys.exit("无法解析控制面数据库或缓存依赖")' "$SERVICE_NAME" "$svc")" || return 2
+  [ "$plan" = 1 ]
+}
+
 need_local_pg() {
+  if [ -f "$INSTALL_DIR/docker-compose.yml" ]; then compose_local_dependency postgres; return; fi
   local driver db_url db_host
-  driver="$(env_get VM2API_DB_DRIVER)"
-  if [ "$driver" = "sqlite" ] || [ "$driver" = "sqlite3" ]; then
+  driver="$(configured_db_driver)" || return 2
+  if [ "$driver" = "sqlite" ]; then
     return 1
   fi
-  db_url="$(env_get DATABASE_URL)"
-  db_url="${db_url:-$(env_get VM2API_DATABASE_URL)}"
+  db_url="$(compose_setting DATABASE_URL)" || return 2
+  if [ -z "$db_url" ]; then db_url="$(compose_setting VM2API_DATABASE_URL)" || return 2; fi
   if [ -n "$db_url" ] && ! url_points_to_local_host "$db_url"; then
     return 1
   fi
-  db_host="$(env_get DATABASE_HOST)"
+  db_host="$(compose_setting DATABASE_HOST)" || return 2
   if [ -n "$db_host" ] && [ "$db_host" != "127.0.0.1" ] && [ "$db_host" != "localhost" ] && [ "$db_host" != "::1" ]; then
     return 1
   fi
@@ -2342,21 +3281,22 @@ need_local_pg() {
 }
 
 need_local_redis() {
+  if [ -f "$INSTALL_DIR/docker-compose.yml" ]; then compose_local_dependency redis; return; fi
   local driver redis_disabled redis_url redis_host
-  driver="$(env_get VM2API_DB_DRIVER)"
-  if [ "$driver" = "sqlite" ] || [ "$driver" = "sqlite3" ]; then
+  driver="$(configured_db_driver)" || return 2
+  if [ "$driver" = "sqlite" ]; then
     return 1
   fi
-  redis_disabled="$(env_get VM2API_REDIS_DISABLED)"
+  redis_disabled="$(compose_setting VM2API_REDIS_DISABLED)" || return 2
   if [ "$redis_disabled" = "1" ] || [ "$redis_disabled" = "true" ]; then
     return 1
   fi
-  redis_url="$(env_get REDIS_URL)"
-  redis_url="${redis_url:-$(env_get VM2API_REDIS_URL)}"
+  redis_url="$(compose_setting REDIS_URL)" || return 2
+  if [ -z "$redis_url" ]; then redis_url="$(compose_setting VM2API_REDIS_URL)" || return 2; fi
   if [ -n "$redis_url" ] && ! url_points_to_local_host "$redis_url"; then
     return 1
   fi
-  redis_host="$(env_get REDIS_HOST)"
+  redis_host="$(compose_setting REDIS_HOST)" || return 2
   if [ -n "$redis_host" ] && [ "$redis_host" != "127.0.0.1" ] && [ "$redis_host" != "localhost" ] && [ "$redis_host" != "::1" ]; then
     return 1
   fi
@@ -2380,9 +3320,9 @@ sys.exit(0 if rc==0 else 1)' "$port" 2>/dev/null && return 0
 }
 
 container_owns_port() {
-  local cname="$1" port="$2"
-  command -v docker >/dev/null 2>&1 || return 1
-  docker ps --filter "name=^/${cname}$" --format '{{.Ports}}' 2>/dev/null | grep -qE "127\.0\.0\.1:${port}->|:${port}->"
+  local cid port="$2"
+  cid="$(directory_service_container "$1")" && [ -n "$cid" ] || return 1
+  docker ps --filter "id=$cid" --format '{{.Ports}}' 2>/dev/null | grep -qE "127\.0\.0\.1:${port}->|:${port}->"
 }
 
 resolve_local_db_ports() {
@@ -2392,12 +3332,10 @@ resolve_local_db_ports() {
   command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 || return 0
 
   if [ "$want_pg" = 1 ]; then
-    local pg_port pg_cname p found=0
+    local pg_port p found=0
     pg_port="$(env_get VM2API_PG_PORT)"
     pg_port="${pg_port:-5432}"
-    pg_cname="$(env_get VM2API_PG_CONTAINER_NAME)"
-    pg_cname="${pg_cname:-vm2api-postgres}"
-    if is_local_port_busy "$pg_port" && ! container_owns_port "$pg_cname" "$pg_port"; then
+    if is_local_port_busy "$pg_port" && ! container_owns_port postgres "$pg_port"; then
       if [ "$PG_PORT_EXPLICIT" = 1 ]; then
         err "PostgreSQL 指定端口 127.0.0.1:${pg_port} 已被本机其他服务占用，请更换 --pg-port"
         exit 1
@@ -2418,12 +3356,10 @@ resolve_local_db_ports() {
   fi
 
   if [ "$want_redis" = 1 ]; then
-    local r_port r_cname p found=0
+    local r_port p found=0
     r_port="$(env_get VM2API_REDIS_PORT)"
     r_port="${r_port:-6379}"
-    r_cname="$(env_get VM2API_REDIS_CONTAINER_NAME)"
-    r_cname="${r_cname:-vm2api-redis}"
-    if is_local_port_busy "$r_port" && ! container_owns_port "$r_cname" "$r_port"; then
+    if is_local_port_busy "$r_port" && ! container_owns_port redis "$r_port"; then
       if [ "$REDIS_PORT_EXPLICIT" = 1 ]; then
         err "Redis 指定端口 127.0.0.1:${r_port} 已被本机其他服务占用，请更换 --redis-port"
         exit 1
@@ -2453,8 +3389,7 @@ wait_local_service_ready() {
     pg_user="$(env_get POSTGRES_USER)"; pg_user="${pg_user:-vm2api}"
     pg_db="$(env_get POSTGRES_DB)"; pg_db="${pg_db:-vm2api}"
     for i in $(seq 1 45); do
-      cid="$(compose ps -q postgres 2>/dev/null | head -n1 || true)"
-      [ -n "$cid" ] || cid="$(docker ps -q --filter "name=^/${cname}$" 2>/dev/null | head -n1 || true)"
+      cid="$(directory_service_container postgres)" || return 1
       if [ -n "$cid" ] && docker exec "$cid" pg_isready -U "$pg_user" -d "$pg_db" >/dev/null 2>&1; then
         ok "本地 PostgreSQL 容器已就绪"
         return 0
@@ -2469,8 +3404,7 @@ wait_local_service_ready() {
     local r_pass
     r_pass="$(env_get REDIS_PASSWORD)"
     for i in $(seq 1 25); do
-      cid="$(compose ps -q redis 2>/dev/null | head -n1 || true)"
-      [ -n "$cid" ] || cid="$(docker ps -q --filter "name=^/${cname}$" 2>/dev/null | head -n1 || true)"
+      cid="$(directory_service_container redis)" || return 1
       if [ -n "$cid" ] && docker exec "$cid" redis-cli -a "$r_pass" --no-auth-warning ping 2>/dev/null | grep -qx PONG; then
         ok "本地 Redis 容器已就绪"
         return 0
@@ -2503,7 +3437,7 @@ except Exception:
 }
 
 start_stack() {
-  local mode auto_sync_wrap log local_pg=0 local_redis=0
+  local mode auto_sync_wrap log local_pg=0 local_redis=0 status=0
   mode="$(install_mode)"
   if [ "$NO_START" = 1 ]; then
     warn "--no-start：跳过 compose up"
@@ -2518,8 +3452,11 @@ start_stack() {
     info "切换到新版本：deploy/bluegreen/bg-deploy.sh（带新迁移时用 --restart），见 docs/BLUEGREEN.md"
     return
   fi
-  need_local_pg && local_pg=1 || local_pg=0
-  need_local_redis && local_redis=1 || local_redis=0
+  need_local_pg || status=$?
+  case "$status" in 0) local_pg=1 ;; 1) ;; *) err "无法解析 PostgreSQL 服务配置，未启动控制面"; return 1 ;; esac
+  status=0
+  need_local_redis || status=$?
+  case "$status" in 0) local_redis=1 ;; 1) ;; *) err "无法解析 Redis 服务配置，未启动控制面"; return 1 ;; esac
   resolve_local_db_ports "$local_pg" "$local_redis"
 
   auto_sync_wrap="${KIN_AUTO_SYNC_WRAP:-0}"
@@ -2542,6 +3479,7 @@ start_stack() {
       restore_image_tag
       exit 1
     fi
+    record_upgrade_container
     if [ "$local_pg" = 1 ] && [ "$local_redis" = 1 ]; then
       if KIN_AUTO_SYNC_WRAP="$auto_sync_wrap" compose up -d; then
         wait_health || true
@@ -2581,6 +3519,7 @@ start_stack() {
     fi
     build_up_args=(up -d --no-deps --build "$SERVICE_NAME")
   fi
+  record_upgrade_container
   if KIN_AUTO_SYNC_WRAP="$auto_sync_wrap" compose "${build_up_args[@]}" >"$log" 2>&1; then
     cat "$log"
     rm -f "$log"
@@ -2618,10 +3557,12 @@ refresh_slot_services() {
   # A stale kin-egress can keep the old binary and its listen port after this
   # refresh. Leaving that as a warning reports the upgrade done while the old
   # exit is still serving traffic.
-  if ! docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
+  local cid
+  cid="$(project_control_container)" || { err "无法定位部署的控制面容器"; return 1; }
+  if ! docker exec "$cid" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
     err "控制面缺少槽刷新脚本，不能确认槽内二进制已换到当前版本"
     exit 1
-  elif ! docker exec "$SERVICE_NAME" node /opt/vm2api/scripts/fleet-services.mjs; then
+  elif ! docker exec "$cid" node /opt/vm2api/scripts/fleet-services.mjs; then
     err "槽内二进制刷新失败，见上方逐槽报告；失败的槽可能仍在跑旧的 cli-node / kin-egress"
     exit 1
   fi
@@ -2661,8 +3602,9 @@ cmd_update_crag() {
     err "crag-update 需要更新槽内运行二进制，不能与 --no-start 一起使用"
     return 1
   fi
-  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
-    docker exec "$SERVICE_NAME" node /opt/vm2api/scripts/update-crag.mjs /opt/vm2api "$CRAG_TARGET_VERSION"
+  local cid
+  if cid="$(project_control_container 2>/dev/null)"; then
+    docker exec "$cid" node /opt/vm2api/scripts/update-crag.mjs /opt/vm2api "$CRAG_TARGET_VERSION"
     return
   fi
   node "${INSTALL_DIR}/scripts/update-crag.mjs" "$INSTALL_DIR" "$CRAG_TARGET_VERSION"
@@ -2684,7 +3626,8 @@ cmd_fleet_reconcile() {
   if [ "$RECONCILE_DRY_RUN" != 1 ]; then
     refresh_kvm_runner_images
   fi
-  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" != true ]; then
+  local cid
+  if ! cid="$(project_control_container 2>/dev/null)"; then
     err "控制面容器 ${SERVICE_NAME} 未运行，请先启动控制面后执行 fleet-reconcile"
     return 1
   fi
@@ -2694,7 +3637,7 @@ cmd_fleet_reconcile() {
   [ "$RECONCILE_RECREATE_OUTDATED" = 1 ] && args+=(--recreate-outdated)
   [ -n "$CRAG_TARGET_VERSION" ] && args+=("--crag-tag=${CRAG_TARGET_VERSION}")
   [ -n "$RECONCILE_COMPONENTS" ] && args+=("--components=${RECONCILE_COMPONENTS}")
-  docker exec "$SERVICE_NAME" node "${args[@]}"
+  docker exec "$cid" node "${args[@]}"
 }
 
 cmd_vm_maintain() {
@@ -2736,13 +3679,13 @@ cmd_vm_maintain() {
   [ "$MAINTAIN_STRICT" = 1 ] && args+=(--strict)
   [ "$MAINTAIN_OFFLINE" = 1 ] && args+=(--offline)
 
-  local rc=0
-  if [ "$MAINTAIN_OFFLINE" != 1 ] && [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
-    if ! docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
+  local rc=0 cid
+  if [ "$MAINTAIN_OFFLINE" != 1 ] && cid="$(project_control_container 2>/dev/null)"; then
+    if ! docker exec "$cid" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
       err "控制面容器 ${SERVICE_NAME} 中未找到 /opt/vm2api/scripts/vm-maintain.mjs，请先升级控制面版本"
       return 1
     fi
-    docker exec "$SERVICE_NAME" node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api "${args[@]}" || rc=$?
+    docker exec "$cid" node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api "${args[@]}" || rc=$?
     return "$rc"
   fi
 
@@ -2772,11 +3715,12 @@ run_upgrade_vm_maintain() {
     warn "蓝绿部署（bluegreen/active=$(cat "${INSTALL_DIR}/bluegreen/active")）：尚未切换运行容器，跳过自动 VM 巡检修复；切换后可执行 vm-maintain --apply"
     return 0
   fi
-  if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" != true ]; then
+  local cid
+  if ! cid="$(project_control_container 2>/dev/null)"; then
     err "控制面容器 ${SERVICE_NAME} 未运行，无法执行升级后 VM 统一巡检修复"
     return 1
   fi
-  if ! docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
+  if ! docker exec "$cid" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
     warn "当前控制面镜像未包含 scripts/vm-maintain.mjs，跳过自动 VM 巡检修复"
     return 0
   fi
@@ -2784,7 +3728,7 @@ run_upgrade_vm_maintain() {
     refresh_kvm_runner_images
   fi
   info "执行升级后 VM 状态/配置漂移/磁盘统一巡检修复..."
-  if ! docker exec "$SERVICE_NAME" node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
+  if ! docker exec "$cid" node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
     err "升级后 VM 统一巡检修复失败，请检查上方逐项报告或手动执行: bash ${INSTALL_DIR}/deploy/install.sh vm-maintain --apply"
     return 1
   fi
@@ -2812,20 +3756,29 @@ cmd_install() {
     info "如需安装最终 SQLite 兼容版，请指定: --version ${SQLITE_LAST_TAG} --db sqlite"
     exit 1
   fi
-  if [ "$FROM_SOURCE" = 1 ] || [ -d "${INSTALL_DIR}/.git" ]; then
+  # Re-running the install command must not bypass upgrade's migration gate.
+  require_compatible_database "$tag" "$(install_mode)" bootstrap || return 1
+  if [ -e "${INSTALL_DIR}/.git" ] || [ -f "${INSTALL_DIR}/docker-compose.yml" ] || [ -f "${INSTALL_DIR}/.env" ]; then
+    trap finish_upgrade_snapshot EXIT
+    snapshot_upgrade_state "$tag"
+  fi
+  if [ "$FROM_SOURCE" = 1 ] || [ -e "${INSTALL_DIR}/.git" ]; then
     mode=source
     fresh_clone "$tag"
     ensure_git_safe
-    ensure_env "$mode"
   else
     mode=image
     fetch_release_files "$tag"
-    ensure_env "$mode"
-    set_image_tag "$tag"
   fi
+  # Preview new binds before creating .env from today's PostgreSQL example.
+  if [ "$OBSERVED_DB_ENGINE" != postgres ]; then require_compatible_database "$tag" "$mode" bootstrap || return 1; fi
+  ensure_env "$mode"
+  if [ "$mode" = image ]; then set_image_tag "$tag"; fi
   prepare_arch_env "$mode"
+  require_compatible_database "$tag" "$mode" boot || return 1
   prepare_arm64_host
   start_stack
+  commit_upgrade_snapshot
   if [ "$NO_START" = 0 ]; then
     prepare_gemini_host "$tag" "$mode" || warn "Gemini 宿主服务未就绪；控制面继续安装，请修复后单独执行 prepare-gemini"
   fi
@@ -2836,7 +3789,20 @@ cmd_install() {
   ok "安装完成  ${INSTALL_DIR}  @ $(local_version)"
 
   print_login_banner
-  info "以后更新: curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade"
+  info "以后更新: curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo env VM2API_GITHUB_REPO=${GITHUB_REPO} bash -s -- upgrade"
+}
+
+require_compatible_database() {
+  local result=0 phase="${3:-}"
+  if [ "$phase" = boot ] && semver_ge "$1" "$PG_ONLY_MIN_VERSION"; then phase=pg_boot; fi
+  has_unmigrated_sqlite "$2" "$phase" || result=$?
+  case "$result" in
+    1) return 0 ;;
+    0) semver_ge "$1" "$PG_ONLY_MIN_VERSION" || return 0
+       err "目标 $1 不支持现有 SQLite 配置；请使用 upgrade --migrate-pg，或保留 SQLite 兼容版" ;;
+    *) err "无法核实实际部署的数据库，已中止安装或升级" ;;
+  esac
+  return 1
 }
 
 select_sqlite_keep_action() {
@@ -2850,6 +3816,9 @@ select_sqlite_keep_action() {
     { [ "${GITHUB_REPO,,}" != dofastted/vm2api ] ||
       { [ -n "$image_repo" ] && [ "${image_repo,,}" != ghcr.io/dofastted/vm2api ]; }; }; then
     UPGRADE_SQLITE_ACTION="keep_current_sqlite"
+  elif ! is_release_tag "$SQLITE_LAST_TAG" || semver_ge "$SQLITE_LAST_TAG" "$PG_ONLY_MIN_VERSION"; then
+    err "VM2API_SQLITE_LAST_TAG 必须是低于 v${PG_ONLY_MIN_VERSION} 的 SQLite 兼容发行标签（当前: ${SQLITE_LAST_TAG}）"
+    return 1
   fi
 }
 
@@ -2858,9 +3827,10 @@ resolve_sqlite_upgrade_choice() {
   UPGRADE_RESOLVED_TAG="$target_tag"
   UPGRADE_SQLITE_ACTION="normal"
 
-  if ! has_unmigrated_sqlite "$mode"; then
-    return 0
-  fi
+  local sqlite_status=0
+  has_unmigrated_sqlite "$mode" || sqlite_status=$?
+  case "$sqlite_status" in 0) ;; 1) return 0 ;; *) err "无法确认数据库驱动，已中止升级"; return 1 ;; esac
+  if [ "$AUTO_MIGRATE" != 1 ] && [ "$KEEP_SQLITE" != 1 ] && ! semver_ge "$target_tag" "$PG_ONLY_MIN_VERSION"; then return 0; fi
 
   if [ "$KEEP_SQLITE" = 1 ] && [ "$AUTO_MIGRATE" = 1 ]; then
     err "--keep-sqlite 与 --migrate-pg / --auto-migrate 不能同时使用"
@@ -2872,6 +3842,10 @@ resolve_sqlite_upgrade_choice() {
   fi
 
   if [ "$AUTO_MIGRATE" = 1 ]; then
+    if [ "$NO_START" = 1 ] && semver_ge "$target_tag" "$PG_ONLY_MIN_VERSION"; then
+      err "--no-start 不会执行数据库迁移，不能把仅支持 PostgreSQL 的部署文件留给仍使用 SQLite 的实例"
+      return 1
+    fi
     UPGRADE_SQLITE_ACTION="migrate_pg"
     return 0
   fi
@@ -2882,7 +3856,7 @@ resolve_sqlite_upgrade_choice() {
       exit 1
     fi
     if semver_ge "$target_tag" "$PG_ONLY_MIN_VERSION"; then
-      select_sqlite_keep_action
+      select_sqlite_keep_action || return 1
     else
       UPGRADE_SQLITE_ACTION="keep_sqlite"
     fi
@@ -2910,7 +3884,7 @@ resolve_sqlite_upgrade_choice() {
           ;;
         2)
           KEEP_SQLITE=1
-          select_sqlite_keep_action
+          select_sqlite_keep_action || return 1
           return 0
           ;;
         *)
@@ -2920,20 +3894,32 @@ resolve_sqlite_upgrade_choice() {
       esac
     elif [ -n "$existing_pin" ]; then
       KEEP_SQLITE=1
-      select_sqlite_keep_action
+      select_sqlite_keep_action || return 1
       warn "非交互模式沿用已保存的保持 SQLite 策略（VM2API_LEGACY_SQLITE_PIN=${existing_pin}）"
       info "如需迁移至 PG18 + Redis 8 并升级到 ${target_tag}，请执行:"
-      info "  curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version ${target_tag}"
+      info "  curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo env VM2API_GITHUB_REPO=${GITHUB_REPO} bash -s -- upgrade --migrate-pg --version ${target_tag}"
       return 0
     else
       err "检测到未迁移的 SQLite 数据库（$(resolve_host_data_dir "$mode")/kin.db），而目标版本 ${target_tag} 仅支持 PostgreSQL 18 + Redis 8。"
       err "当前为非交互模式，已安全中止（未做任何改动）。请明确选择其一："
       info "  1) 迁移至 PG18 + Redis 8 并升级到 ${target_tag}:"
-      info "     curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg --version ${target_tag}"
+      info "     curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo env VM2API_GITHUB_REPO=${GITHUB_REPO} bash -s -- upgrade --migrate-pg --version ${target_tag}"
       info "  2) 保持 SQLite（上游锁定 ${SQLITE_LAST_TAG}，自定义仓库保留当前运行版本）:"
-      info "     curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --keep-sqlite"
+      info "     curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo env VM2API_GITHUB_REPO=${GITHUB_REPO} bash -s -- upgrade --keep-sqlite"
       exit 1
     fi
+  fi
+}
+
+guard_implicit_upgrade() {
+  local comparison
+  if ! comparison="$(compare_release_versions "$1" "$2")"; then
+    err "无法比较当前版本 ${2} 与目标版本 ${1}；请检查后使用 --version 指定目标。"
+    return 2
+  fi
+  if [ "$comparison" = -1 ]; then
+    warn "当前版本 ${2} 高于目标版本 ${1}，已取消自动升级；如需降级，请使用 --version ${1}。"
+    return 1
   fi
 }
 
@@ -2943,22 +3929,37 @@ cmd_upgrade() {
   resolve_host_arch
   print_banner
   if [ ! -f "${INSTALL_DIR}/docker-compose.yml" ]; then
-    err "未安装。先: curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash"
+    err "未安装。先: curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo env VM2API_GITHUB_REPO=${GITHUB_REPO} bash"
     exit 1
   fi
-  local current tag mode target_image_tag
+  local current tag mode target_image_tag guard_status
   current="$(local_version)"
   tag="${TARGET_VERSION:-$(latest_release_tag)}"
   tag="$(normalize_tag "$tag")"
   mode="$(install_mode)"
 
-  resolve_sqlite_upgrade_choice "$tag" "$mode"
+  if [ -z "$TARGET_VERSION" ] && [ "$KEEP_SQLITE" != 1 ]; then
+    guard_status=0
+    guard_implicit_upgrade "$tag" "$current" || guard_status=$?
+    [ "$guard_status" = 0 ] || { [ "$guard_status" = 1 ] && return 0; exit 1; }
+  fi
+  resolve_sqlite_upgrade_choice "$tag" "$mode" || return 1
   if [ "$UPGRADE_SQLITE_ACTION" = keep_current_sqlite ]; then
     info "当前使用自定义控制面仓库；已保留正在运行的 SQLite 版本、镜像和部署文件，不拉取上游的 ${SQLITE_LAST_TAG} 标签。"
     info "升级到 PostgreSQL 版本请使用 --migrate-pg；如仓库另有已发布的 SQLite 兼容版，可显式指定 --version。"
     return 0
   fi
   tag="$UPGRADE_RESOLVED_TAG"
+
+  if [ -z "$TARGET_VERSION" ] && [ "$KEEP_SQLITE" != 1 ]; then
+    guard_status=0
+    guard_implicit_upgrade "$tag" "$current" || guard_status=$?
+    [ "$guard_status" = 0 ] || { [ "$guard_status" = 1 ] && return 0; exit 1; }
+  fi
+
+  # Install the trap before snapshot creation so failures also remove partial snapshots.
+  trap finish_upgrade_snapshot EXIT
+  snapshot_upgrade_state "$tag"
 
   info "当前 ${current}  →  目标 ${tag}（linux/${HOST_ARCH}）"
   if [ "v${current}" = "$tag" ]; then
@@ -2999,7 +4000,12 @@ cmd_upgrade() {
     [ -n "$REDIS_DATA_DIR_ARG" ] && margs+=(--redis-data-dir "$REDIS_DATA_DIR_ARG")
     [ "$AUTO_INSTALL_DEPS" = 0 ] && margs+=(--no-install-deps)
     [ "$ASSUME_YES" = 1 ] && margs+=(--yes)
-    cmd_db_migrate "${margs[@]}"
+    VM2API_UPGRADE_SNAPSHOT_DIR="$UPGRADE_SNAPSHOT_DIR" cmd_db_migrate "${margs[@]}"
+    if [ ! -f "${UPGRADE_SNAPSHOT_DIR}/migration-committed" ]; then
+      warn "迁移未完成，恢复升级前状态"
+      exit 1
+    fi
+    commit_upgrade_snapshot
     prepare_gemini_host "$tag" "$mode" || warn "Gemini 宿主服务未就绪；控制面继续升级，请修复后单独执行 prepare-gemini"
     if [ "$SYNC_WRAP" = 1 ]; then
       update_default_crag || { err "CRAG 二进制更新失败，升级未完成"; exit 1; }
@@ -3028,6 +4034,7 @@ cmd_upgrade() {
     info "已保持 SQLite 模式并锁定在最终兼容版 ${tag}（VM2API_LEGACY_SQLITE_PIN=${SQLITE_LAST_TAG}）"
   fi
   prepare_arch_env "$mode"
+  require_compatible_database "$tag" "$mode" boot || return 1
   echo ""
   info "本版 changelog"
   print_changelog_slice "${INSTALL_DIR}/CHANGELOG.md" "$current" "$(version_of_tag "$tag")" || true
@@ -3039,6 +4046,9 @@ cmd_upgrade() {
   fi
   prepare_arm64_host
   start_stack
+  # Once the control plane has switched (or the staged files are ready for
+  # --no-start / blue-green), later maintenance failures must not roll it back.
+  commit_upgrade_snapshot
   if [ "$NO_START" = 0 ]; then
     prepare_gemini_host "$tag" "$mode" || warn "Gemini 宿主服务未就绪；控制面继续升级，请修复后单独执行 prepare-gemini"
   fi
@@ -3068,25 +4078,29 @@ cmd_upgrade() {
   run_upgrade_vm_maintain || exit 1
   if [ "$UPGRADE_SQLITE_ACTION" = "keep_sqlite" ]; then
     info "提示：未来任何时候可执行以下命令一键迁移至 PG18 + Redis 8 并解锁后续版本："
-    info "  curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade --migrate-pg"
+    info "  curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo env VM2API_GITHUB_REPO=${GITHUB_REPO} bash -s -- upgrade --migrate-pg"
   fi
   ok "已更新到 $(local_version)"
   print_login_banner
 }
 
 cmd_check() {
-  local current tag
+  local current tag comparison
   current="$(local_version)"
   tag="$(latest_release_tag)"
   echo "当前: ${current}"
   echo "最新: ${tag}"
-  if [ "v${current}" = "$tag" ]; then
+  if ! comparison="$(compare_release_versions "$tag" "$current")"; then
+    warn "无法比较当前版本 ${current} 与最新发行版 ${tag}"
+  elif [ "$comparison" = 0 ]; then
     ok "已是最新"
+  elif [ "$comparison" = -1 ]; then
+    ok "当前版本高于最新发行版"
   else
     warn "有新版本 ${tag}"
     echo ""
     echo "一键更新:"
-    echo "  curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo bash -s -- upgrade"
+    echo "  curl -sSL https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh | sudo env VM2API_GITHUB_REPO=${GITHUB_REPO} bash -s -- upgrade"
     echo ""
     if [ -f "${INSTALL_DIR}/CHANGELOG.md" ]; then
       print_changelog_slice "${INSTALL_DIR}/CHANGELOG.md" "$current" "$(version_of_tag "$tag")" || true
@@ -3121,14 +4135,15 @@ cmd_status() {
   if [ -f "${INSTALL_DIR}/.env" ] && [ -n "$(env_get VM2API_IMAGE_TAG)" ]; then
     echo "镜像:    $(env_get VM2API_IMAGE_TAG)"
   fi
-  if [ -d "${INSTALL_DIR}/.git" ]; then
+  if [ -e "${INSTALL_DIR}/.git" ]; then
     echo "git:     $(git -C "${INSTALL_DIR}" describe --tags --always 2>/dev/null || echo unknown)"
   fi
   if [ -f "${INSTALL_DIR}/.env" ] && [ -n "$(env_get VM2API_DB_DRIVER)" ]; then
     echo "数据库:  $(env_get VM2API_DB_DRIVER)"
   fi
   if command -v docker >/dev/null 2>&1; then
-    docker ps --filter "name=${SERVICE_NAME}" --format '容器:    {{.Names}}  {{.Status}}' || true
+    local cid
+    cid="$(project_control_container -a 2>/dev/null)" && docker ps -a --filter "id=$cid" --format '容器:    {{.Names}}  {{.Status}}' || true
   fi
   port="$(read_env_key PORT 2>/dev/null || true)"
   port="${port:-$DEFAULT_PORT}"
@@ -3156,58 +4171,37 @@ cmd_uninstall() {
     esac
   fi
   if [ -d "${INSTALL_DIR}" ]; then
-    (cd "${INSTALL_DIR}" && compose down) || docker rm -f "${SERVICE_NAME}" 2>/dev/null || true
+    (cd "${INSTALL_DIR}" && compose down) || { err "无法停止此 Compose 项目，请核查部署配置"; return 1; }
   fi
   ok "控制面已停。数据仍在 ${INSTALL_DIR}/{.env,vms,data}"
   info "若要整目录删除: rm -rf ${INSTALL_DIR}"
 }
 
-ensure_migrate_script() {
+ensure_migrate_script() (
   local script="${INSTALL_DIR}/deploy/replace-db-to-pg.sh"
-  local self_dir=""
-  if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
-    self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    if [ -f "${self_dir}/replace-db-to-pg.sh" ]; then
-      if [ "${self_dir}/replace-db-to-pg.sh" != "$script" ]; then
-        mkdir -p "${INSTALL_DIR}/deploy"
-        cp -f "${self_dir}/replace-db-to-pg.sh" "$script"
-        chmod +x "$script" 2>/dev/null || true
-      fi
-      echo "$script"
-      return 0
-    fi
-  fi
-  if [ -f "$script" ] && grep -q 'SQLITE_CATCHUP_IMAGE_REPO=' "$script" 2>/dev/null; then
-    echo "$script"
-    return 0
-  fi
-  local ref="${TARGET_VERSION:-main}"
+  local stage
   mkdir -p "${INSTALL_DIR}/deploy"
-  info "未检测到最新版迁移脚本，正在自动获取 ${ref}/deploy/replace-db-to-pg.sh ..." >&2
-  fetch_file "$ref" deploy/replace-db-to-pg.sh "$script" 0
-  chmod +x "$script" 2>/dev/null || true
+  stage="$(mktemp "${script}.XXXXXXXX")" || return 1
+  trap 'rm -f -- "$stage" "${stage}.new"' EXIT
+  copy_migrate_helper "$stage" "${TARGET_VERSION:-main}" || return 1
+  if ! cmp -s -- "$stage" "$script"; then
+    chmod 755 "$stage" && mv -f -- "$stage" "$script" || return 1
+  fi
   echo "$script"
-}
+)
 
 cmd_db_migrate() {
   need_root
-  local has_dir=0 i=1
-  while [ $i -le $# ]; do
-    if [ "${!i}" = "--dir" ] && [ $((i + 1)) -le $# ]; then
-      local next=$((i + 1))
-      INSTALL_DIR="${!next}"
-      has_dir=1
-      break
-    fi
-    i=$((i + 1))
-  done
-  local script
-  script="$(ensure_migrate_script)"
-  if [ "$has_dir" = 1 ]; then
-    bash "$script" "$@"
-  else
-    bash "$script" --dir "$INSTALL_DIR" "$@"
+  if [ -f "$INSTALL_DIR/docker-compose.yml" ] && [ ! -f "$INSTALL_DIR/bluegreen/active" ] && docker info >/dev/null 2>&1; then
+    check_compose_project_owner || return 1
   fi
+  local script
+  if [ -n "${VM2API_UPGRADE_SNAPSHOT_DIR:-}" ]; then
+    script="${VM2API_UPGRADE_SNAPSHOT_DIR}/migrate.sh"
+  else
+    script="$(ensure_migrate_script)"
+  fi
+  VM2API_GITHUB_REPO="$GITHUB_REPO" bash "$script" --dir "$INSTALL_DIR" "$@"
 }
 
 cmd_db_status() {
@@ -3234,7 +4228,18 @@ while [ $# -gt 0 ]; do
       COMMAND="$1"
       shift
       if [ "$COMMAND" = "db-migrate" ]; then
-        EXTRA_ARGS=("$@")
+        # The helper accepts extra switches. Resolve its install directory
+        # before selecting the saved repository or downloading anything.
+        while [ $# -gt 0 ]; do
+          if [ "$1" = --dir ]; then
+            [ -n "${2:-}" ] || { err "--dir 需要安装目录"; exit 1; }
+            INSTALL_DIR="$2"
+            shift 2
+          else
+            EXTRA_ARGS+=("$1")
+            shift
+          fi
+        done
         break
       fi
       ;;
@@ -3245,8 +4250,8 @@ while [ $# -gt 0 ]; do
       fi
       REQUESTED_ARCH="$(suffix_arch "$2")"
       TARGET_VERSION="$(normalize_tag "$2")"
-      if ! [[ "$TARGET_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        err "无效版本 $2：格式 vX.Y.Z，可带 -amd64 / -arm64 后缀"
+      if ! is_release_tag "$TARGET_VERSION"; then
+        err "无效版本 $2：格式 vX.Y.Z[-nekocloud.N]，可带 -amd64 / -arm64 后缀"
         exit 1
       fi
       shift 2
@@ -3448,6 +4453,17 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+# Explicit invocation takes precedence; otherwise retain the installed source.
+if [ -z "${VM2API_GITHUB_REPO:-}" ]; then
+  GITHUB_REPO="$(compose_setting VM2API_GITHUB_REPO)" || { err "无法解析安装目录的发行仓库"; exit 1; }
+  GITHUB_REPO="${GITHUB_REPO:-DNAlec/vm2api}"
+fi
+if ! [[ "$GITHUB_REPO" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+  err "无效的 VM2API_GITHUB_REPO：需要 owner/repository 格式"
+  exit 1
+fi
+RAW_BASE="https://raw.githubusercontent.com/${GITHUB_REPO}"
+
 case "$COMMAND" in
   install) cmd_install ;;
   upgrade|update) cmd_upgrade ;;
@@ -3463,7 +4479,7 @@ case "$COMMAND" in
   prepare-gemini)
     need_root
     resolve_host_arch
-    if ! [[ "$(local_version)" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    if ! is_release_tag "$(normalize_tag "$(local_version)")"; then
       err "请先安装 vm2api"
       exit 1
     fi
