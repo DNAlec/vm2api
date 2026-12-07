@@ -115,6 +115,7 @@ const TRANSPORT_FALLBACK_CODES = new Set([
   'EPIPE',
   'ENOTDIR',
 ])
+const PRE_CONNECT_FALLBACK_CODES = new Set(['ENOENT', 'ECONNREFUSED', 'EACCES', 'EPERM', 'ENOTDIR'])
 
 /**
  * Prepare a Gemini request body for direct submission into CRAGGemini's
@@ -352,6 +353,9 @@ export function buildDirectEnvelope({
     }
     wireBody = { ...bodyObj, model }
     delete wireBody.system_prompt_mode
+    // The worker always streams (`envelope.stream` is true) and the public handler aggregates for
+    // `stream:false` clients. Only an explicit false is lifted; other non-boolean values stay for the worker to reject.
+    if (wireBody.stream === false) wireBody.stream = true
   } else if (wireProtocol === 'openai-responses') {
     if (
       !bodyObj ||
@@ -367,6 +371,7 @@ export function buildDirectEnvelope({
     }
     wireBody = { ...bodyObj, model }
     delete wireBody.system_prompt_mode
+    if (wireBody.stream === false) wireBody.stream = true
   } else {
     const nativeBody = prepareDirectNativeTurnBody(model, bodyObj, {
       preserveThought: wireProtocol === 'gemini',
@@ -488,6 +493,7 @@ export const WORKER_INVALID_REQUEST_CODES = new Set([
   'invalid_conversation',
   'invalid_conversation_id',
   'prompt_part_too_long',
+  'context_length_exceeded',
   'invalid_media',
   'unsupported_media_type',
   'gemini_invalid_request',
@@ -495,6 +501,7 @@ export const WORKER_INVALID_REQUEST_CODES = new Set([
 
 export const LOCAL_WORKER_VALIDATION_CODES = new Set([
   ...[...WORKER_INVALID_REQUEST_CODES].filter((c) => c !== 'gemini_invalid_request'),
+  'context_length_exceeded',
   'request_size',
   'unsupported_turn',
   'gemini_unsupported_turn',
@@ -580,15 +587,23 @@ export function extractCragErrorFields(payload) {
       : obj.response?.error && typeof obj.response.error === 'object' && !Array.isArray(obj.response.error)
         ? obj.response.error
         : null
+  const upstreamObj =
+    nested?.upstream && typeof nested.upstream === 'object' && !Array.isArray(nested.upstream)
+      ? nested.upstream
+      : obj.upstream && typeof obj.upstream === 'object' && !Array.isArray(obj.upstream)
+        ? obj.upstream
+        : null
   const details = Array.isArray(nested?.details) ? nested.details : Array.isArray(obj.details) ? obj.details : []
   const detailReasons = []
   let validationUrl =
     (typeof obj.validation_url === 'string' && obj.validation_url.trim()) ||
     (typeof nested?.validation_url === 'string' && nested.validation_url.trim()) ||
+    (typeof upstreamObj?.validation_url === 'string' && upstreamObj.validation_url.trim()) ||
     null
   let appealUrl =
     (typeof obj.appeal_url === 'string' && obj.appeal_url.trim()) ||
     (typeof nested?.appeal_url === 'string' && nested.appeal_url.trim()) ||
+    (typeof upstreamObj?.appeal_url === 'string' && upstreamObj.appeal_url.trim()) ||
     null
   let detailRetryable = null
   let detailFailoverable = null
@@ -654,6 +669,7 @@ export function extractCragErrorFields(payload) {
     undefined
 
   const grpcStatus =
+    (typeof upstreamObj?.grpc_status === 'string' && upstreamObj.grpc_status.trim().toUpperCase()) ||
     (typeof nested?.status === 'string' && nested.status.trim().toUpperCase()) ||
     (typeof obj.status === 'string' && obj.status.trim().toUpperCase()) ||
     null
@@ -672,6 +688,7 @@ export function extractCragErrorFields(payload) {
       : null
 
   const upstreamStatus =
+    validHttpErrorStatus(upstreamObj?.http_status) ??
     validHttpErrorStatus(obj.upstream_status) ??
     validHttpErrorStatus(nested?.upstream_status) ??
     validHttpErrorStatus(nested?.code) ??
@@ -681,15 +698,46 @@ export function extractCragErrorFields(payload) {
     null
 
   const explicitReason =
+    (typeof upstreamObj?.reason === 'string' && upstreamObj.reason.trim()) ||
     (typeof obj.upstream_reason === 'string' && obj.upstream_reason.trim()) ||
     (typeof nested?.upstream_reason === 'string' && nested.upstream_reason.trim()) ||
     detailReasons[0] ||
     (typeof nested?.code === 'string' && nested.code.trim()) ||
     null
 
-  const rawRetryMs = obj.retry_after_ms ?? nested?.retry_after_ms
-  const retryAfterMs = Number.isInteger(rawRetryMs) && rawRetryMs >= 1 && rawRetryMs <= 3_600_000 ? rawRetryMs : null
+  const upstreamModel =
+    (typeof upstreamObj?.model === 'string' && upstreamObj.model.trim()) ||
+    (typeof nested?.model === 'string' && nested.model.trim()) ||
+    (typeof obj.model === 'string' && obj.model.trim()) ||
+    null
 
+  const rawRetryMs = upstreamObj?.retry_after_ms ?? obj.retry_after_ms ?? nested?.retry_after_ms
+  let retryAfterMs = Number.isInteger(rawRetryMs) && rawRetryMs >= 1 && rawRetryMs <= 86_400_000 ? rawRetryMs : null
+  if (retryAfterMs == null && typeof upstreamObj?.retry_after_raw === 'string' && upstreamObj.retry_after_raw.trim()) {
+    const rawStr = upstreamObj.retry_after_raw.trim()
+    const secMatch = /^(\d+(?:\.\d+)?)\s*s?$/i.exec(rawStr)
+    if (secMatch) {
+      const parsedMs = Math.round(Number(secMatch[1]) * 1000)
+      if (Number.isFinite(parsedMs) && parsedMs >= 1 && parsedMs <= 86_400_000) {
+        retryAfterMs = parsedMs
+      }
+    }
+  }
+  if (retryAfterMs == null && typeof message === 'string' && message) {
+    const retryReqMatch =
+      /\b(?:retry\s+requires|provider\s+requested)\s+(\d{1,9})\s*ms\s+wait\b/i.exec(message) ||
+      /\bretry-after-ms\s*=\s*(\d{1,9})\b/i.exec(message)
+    if (retryReqMatch) {
+      const parsedMs = Number(retryReqMatch[1])
+      if (Number.isInteger(parsedMs) && parsedMs >= 1 && parsedMs <= 86_400_000) {
+        retryAfterMs = parsedMs
+      }
+    }
+  }
+  const cooldownFastFail =
+    obj.cooldown_fast_fail === true ||
+    nested?.cooldown_fast_fail === true ||
+    (typeof message === 'string' && /\bis in active\s+[a-z0-9_]+\s+cooldown\b/i.test(message))
   const nestedDetailsObj =
     nested?.details && typeof nested.details === 'object' && !Array.isArray(nested.details)
       ? nested.details
@@ -730,10 +778,12 @@ export function extractCragErrorFields(payload) {
     message,
     upstreamStatus,
     upstreamReason: explicitReason,
+    upstreamModel,
     detailReasons,
     grpcStatus,
     errorType,
     retryAfterMs,
+    cooldownFastFail,
     contentRejected,
     retryable,
     failoverable,
@@ -897,7 +947,8 @@ function mapEffective403(obj, message, makeErr, extracted = null) {
  * which reaches us as a generic 502. It is a context-window overflow of this request, identical on
  * every slot, so it must not fail over, trip circuits or count toward the scheduler poison guard.
  */
-const GEMINI_CONTEXT_OVERFLOW_RE = /maxMessageTokens must be positive/i
+const GEMINI_CONTEXT_OVERFLOW_RE =
+  /maxMessageTokens must be positive|serializing trajectory:.*(?:no messages fit|token budget|context length|context window|too many tokens)/i
 
 /** Google-native wording so downstream gateways and clients recognize context overflow. */
 export const GEMINI_CONTEXT_OVERFLOW_MESSAGE =
@@ -908,6 +959,15 @@ export const GEMINI_CONTEXT_OVERFLOW_REASON = 'context_length_exceeded'
 
 export function isGeminiContextOverflowMessage(message) {
   return typeof message === 'string' && GEMINI_CONTEXT_OVERFLOW_RE.test(message)
+}
+
+function isGeminiContextOverflowPayload(extracted, message) {
+  return (
+    extracted.code === GEMINI_CONTEXT_OVERFLOW_REASON ||
+    extracted.workerCode === GEMINI_CONTEXT_OVERFLOW_REASON ||
+    extracted.detailReasons.includes(GEMINI_CONTEXT_OVERFLOW_REASON) ||
+    isGeminiContextOverflowMessage(message)
+  )
 }
 
 /**
@@ -946,6 +1006,13 @@ export function mapCragWorkerError(httpStatus, payload) {
     err.upstreamStatus = upstream ?? (Number.isInteger(httpStatus) ? httpStatus : status)
     if (extracted.workerCode || code) err.workerCode = extracted.workerCode || code
     if (extracted.upstreamReason) err.upstreamReason = extracted.upstreamReason
+    if (extracted.grpcStatus) err.upstreamGrpcStatus = extracted.grpcStatus
+    if (extracted.upstreamModel) err.upstreamModel = extracted.upstreamModel
+    if (extracted.cooldownFastFail) err.cooldownFastFail = true
+    if (extracted.retryAfterMs != null) {
+      err.retryAfterMs = extracted.retryAfterMs
+      err.retryAfter = Math.ceil(extracted.retryAfterMs / 1000)
+    }
     if (extracted.validationUrl) err.validationUrl = extracted.validationUrl
     if (extracted.appealUrl) err.appealUrl = extracted.appealUrl
     if (typeof extracted.retryable === 'boolean') err.retryable = extracted.retryable
@@ -1002,8 +1069,9 @@ export function mapCragWorkerError(httpStatus, payload) {
     err.tripCircuit = false
     return err
   }
-  if (isGeminiContextOverflowMessage(message)) {
-    // Local agy rejection before any Google call; worker retry/failover hints do not apply.
+  if (isGeminiContextOverflowPayload(extracted, message)) {
+    // Request-side context overflow (legacy agy maxMessageTokens or craggemini 0.6.12
+    // HTTP 400 context_length_exceeded); worker retry/failover hints do not apply.
     const err = makeErr(400, 'gemini_invalid_request', GEMINI_CONTEXT_OVERFLOW_MESSAGE)
     err.upstreamStatus = 400
     err.details = { reason: GEMINI_CONTEXT_OVERFLOW_REASON }
@@ -1080,6 +1148,7 @@ export function mapCragWorkerError(httpStatus, payload) {
   if (effectiveStatus === 429 || code === 'gemini_quota_exhausted' || code === 'gemini_content_rejected') {
     const contentRejected = extracted.contentRejected
     const err = makeErr(429, contentRejected ? 'gemini_content_rejected' : 'gemini_quota_exhausted', message)
+    if (upstream == null) err.upstreamStatus = 429
     if (extracted.retryAfterMs != null) {
       err.retryAfterMs = extracted.retryAfterMs
       err.retryAfter = Math.ceil(extracted.retryAfterMs / 1000)
@@ -1093,15 +1162,9 @@ export function mapCragWorkerError(httpStatus, payload) {
       err.failoverable = false
       err.tripCircuit = false
     } else {
-      const reasonUpper =
-        typeof extracted.upstreamReason === 'string' ? extracted.upstreamReason.trim().toUpperCase() : ''
-      const isHardQuota = reasonUpper === 'QUOTA_EXHAUSTED' || reasonUpper === 'INSUFFICIENT_G1_CREDITS_BALANCE'
-      if (typeof extracted.retryable !== 'boolean') {
-        err.retryable = !isHardQuota
-      }
-      if (typeof extracted.failoverable !== 'boolean') {
-        err.failoverable = true
-      }
+      // Google upstream 429 never fails over to a second account within the same request.
+      err.retryable = false
+      err.failoverable = false
     }
     return err
   }
@@ -1286,6 +1349,9 @@ export function normalizeTargetCapabilities(rawCaps, rawProtoCaps) {
     ...(pc.per_session_mcp === true ? { per_session_mcp: true } : {}),
     ...(pc.acp_admission_v1 === true ? { acp_admission_v1: true } : {}),
     ...(pc.error_failoverable_v1 === true ? { error_failoverable_v1: true } : {}),
+    ...(pc.external_scheduler_ssot_v1 === true || capabilities.includes('external_scheduler_ssot_v1')
+      ? { external_scheduler_ssot_v1: true }
+      : {}),
     ...(typeof pc.kernel_version === 'string' && pc.kernel_version.trim()
       ? { kernel_version: pc.kernel_version.trim() }
       : {}),
@@ -1317,6 +1383,7 @@ export function resolveTargetAcpCapabilities(target) {
   if (typeof pc.agy_version === 'string' && pc.agy_version) out.agy_version = pc.agy_version
   if (typeof pc.min_agy_version === 'string' && pc.min_agy_version) out.min_agy_version = pc.min_agy_version
   if (typeof pc.agy_version_compatible === 'boolean') out.agy_version_compatible = pc.agy_version_compatible
+  if (pc.external_scheduler_ssot_v1 === true) out.external_scheduler_ssot_v1 = true
   if (typeof pc.acp_spec_sha256 === 'string' && pc.acp_spec_sha256) out.acp_spec_sha256 = pc.acp_spec_sha256
   if (Number.isInteger(pc.max_acp_prompt_text_bytes)) out.max_acp_prompt_text_bytes = pc.max_acp_prompt_text_bytes
   if (pc.prompt_overflow_policy === 'truncate' || pc.prompt_overflow_policy === 'reject') {
@@ -1540,6 +1607,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
     }
     return new Promise((resolve) => {
       let settled = false
+      let socketConnected = false
       let timer = null
       let req = null
       const onAbort = () => {
@@ -1579,7 +1647,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
           // Rotated token or account/route disappeared on shard -> fall back to Python /infer.
           if (res.statusCode === 401 || res.statusCode === 404) {
             res.resume()
-            finish({ ok: false, fallback: true })
+            finish({ ok: false, fallback: true, mayHaveSubmitted: false })
             return
           }
           const payload = await readJsonErrorBody(res)
@@ -1590,17 +1658,27 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
       // Attach a persistent 'error' handler immediately after http.request() so
       // destroying req on abort/timeout or post-response socket reset never escalates
       // into an uncaughtException (socket hang up).
+      req.on('socket', (sock) => {
+        if (sock.connecting === false) {
+          socketConnected = true
+        } else {
+          sock.once('connect', () => {
+            socketConnected = true
+          })
+        }
+      })
       req.on('error', (err) => {
         if (settled) return
         if (signal?.aborted) {
           onAbort()
           return
         }
+        const mayHaveSubmitted = socketConnected || !PRE_CONNECT_FALLBACK_CODES.has(err?.code)
         if (TRANSPORT_FALLBACK_CODES.has(err?.code)) {
-          finish({ ok: false, fallback: true })
+          finish({ ok: false, fallback: true, mayHaveSubmitted })
           return
         }
-        finish({ ok: false, fallback: true })
+        finish({ ok: false, fallback: true, mayHaveSubmitted })
       })
       timer = setTimeout(() => {
         if (!req.destroyed) req.destroy()
@@ -1654,6 +1732,21 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
     })
   }
 
+  const hasExternalSchedulerSsot = (envId = null) => {
+    if (envId != null) {
+      const entry = targets.get(envId)
+      if (!entry?.target) return null
+      return entry.target.protocolCapabilities?.external_scheduler_ssot_v1 === true
+    }
+    let sawAny = false
+    for (const entry of targets.values()) {
+      if (!entry?.target) continue
+      sawAny = true
+      if (entry.target.protocolCapabilities?.external_scheduler_ssot_v1 !== true) return false
+    }
+    return sawAny ? true : null
+  }
+
   const close = () => {
     targets.clear()
     cancelAgent.destroy()
@@ -1663,6 +1756,7 @@ export function createDirectCragClient({ callHost, now = () => Date.now() }) {
     resolveTarget,
     openDirectStream,
     cancelDirectTurn,
+    hasExternalSchedulerSsot,
     invalidate,
     close,
   }

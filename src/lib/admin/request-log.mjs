@@ -38,7 +38,7 @@ import { cacheHitStats } from './cache-metrics.mjs'
 import { classifyRequestError, collectErrors, ingressAuthSql, resolveMutedErrorClasses } from './error-class.mjs'
 import { advisorUsageFromIterations, costColumnsFromUsage, normalizeUsage } from './pricing.mjs'
 import { disjointOpenaiUsage } from '../protocol/openai-usage.mjs'
-import { REASONING_EFFORTS, modelMismatch, sessionIdForLog } from '../protocol/log-fields.mjs'
+import { REASONING_EFFORTS, isStickySelectionReason, modelMismatch, sessionIdForLog } from '../protocol/log-fields.mjs'
 
 /** Persist the token a client actually sent — only for failed ingress auth. */
 export function presentedApiKeyForLog(token) {
@@ -502,7 +502,7 @@ function imagePayloadSummary(value) {
   return '[omitted-image]'
 }
 
-function redactImagePayloads(value, seen = new WeakSet()) {
+export function redactImagePayloads(value, seen = new WeakSet()) {
   if (!value || typeof value !== 'object') return value
   if (seen.has(value)) return '[Circular]'
   seen.add(value)
@@ -670,6 +670,7 @@ export class RequestLogStore {
     forceSyncWrite = false,
     lifecycleTracker = null,
     slotRegistry = null,
+    evidenceStore = null,
   } = {}) {
     this.dataDir = dataDir || path.join(process.cwd(), 'data')
     this.db = resolveStoreDb({ db, dataDir: this.dataDir })
@@ -691,6 +692,7 @@ export class RequestLogStore {
     this._forceSyncWrite = !!forceSyncWrite
     this._lifecycleTracker = lifecycleTracker || null
     this._slotRegistry = slotRegistry || null
+    this._evidenceStore = evidenceStore || null
     this._recentNormalCount = 0
     this._memMax = 200
     this._totalRowsCache = { value: null, at: 0 }
@@ -716,6 +718,15 @@ export class RequestLogStore {
 
   setSlotRegistry(registry) {
     this._slotRegistry = registry || null
+  }
+
+  get evidenceStore() {
+    return this._evidenceStore
+  }
+
+  /** Optional `EvidenceStore`: keeps full bodies of problem requests in every log mode. */
+  setEvidenceStore(store) {
+    this._evidenceStore = store || null
   }
 
   _getCache() {
@@ -1015,6 +1026,9 @@ export class RequestLogStore {
       // readable by the owning tenant; only the operator's configured mode may
       // enable them, never the caller's x-kin-debug / x-kin-log header.
       capture_outbound: this.mode === 'debug',
+      // Keeps the inbound body until finish() so problem requests can be archived
+      // in full even when the request-log mode is normal.
+      capture_evidence: this._evidenceStore?.captureEnabled?.() === true,
       _liveSettled: false,
       _detachLifecycle: null,
     }
@@ -1376,6 +1390,7 @@ export class RequestLogStore {
       usage_account_id: extra.usage_account_id || null,
       session_id: sessionIdForLog(extra.session_id),
       outbound_session_id: sessionIdForLog(extra.outbound_session_id),
+      scheduler_session_id: sessionIdForLog(extra.scheduler_session_id),
       reasoning_effort: REASONING_EFFORTS.has(extra.reasoning_effort) ? extra.reasoning_effort : null,
       inbound_device_id: sessionIdForLog(extra.inbound_device_id),
       // Gate verdict JSON from intercept-gate; the risk audit groups on it.
@@ -1457,6 +1472,12 @@ export class RequestLogStore {
       }
     } else {
       this._invalidateTotalRowsCache()
+    }
+
+    if (this._evidenceStore && ctx.capture_evidence) {
+      try {
+        this._evidenceStore.onRequestFinished({ summary, inboundBody: extra.classifier ? null : extra.inbound_body })
+      } catch {}
     }
 
     const pgWriter = this._activePgLogWriter()
@@ -1545,9 +1566,12 @@ export class RequestLogStore {
     return { pending: this._jsonlQueue.length, dropped: this._jsonlDropped }
   }
 
-  /** Graceful shutdown helper: stop retention scheduler and drain pending JSONL mirror writes. */
+  /** Graceful shutdown helper: stop retention scheduler, await in-flight cleanup, and drain pending JSONL writes. */
   async close() {
     this.stopCleanupScheduler()
+    if (this._cleanupInFlight) {
+      await this._cleanupInFlight.catch(() => {})
+    }
     await this.flushJsonl()
   }
 
@@ -1604,9 +1628,8 @@ export class RequestLogStore {
   }
 
   _dashboardCacheScope() {
-    if (this.db?.engine === 'postgres') return 'pg'
-    if (isDbOpen() && this.db === getDb()) return 'sqlite'
-    return String(this.db?.[DB_INSTANCE_ID] || 'isolated')
+    if (isDbOpen() && this.db === getDb()) return 'pg'
+    return String(this.db?.[DB_INSTANCE_ID] || 'pg')
   }
 
   _canUseReadPool() {
@@ -1905,7 +1928,7 @@ export class RequestLogStore {
     for (const row of stickyRes?.rows || []) {
       const n = Number(row.n || 0)
       selections += n
-      if (String(row.selection_reason || '') === 'sticky') hits += n
+      if (isStickySelectionReason(row.selection_reason)) hits += n
     }
 
     const ingressHits = (ingressRes?.rows || []).map((row) => ({
@@ -2069,7 +2092,7 @@ export class RequestLogStore {
       max_mb: this.maxMb,
       muted_error_classes: this.mutedErrorClasses.slice(),
       recent_normal: this._recentNormalCount,
-      backend: this.db?.engine === 'postgres' ? 'postgres' : 'sqlite',
+      backend: 'postgres',
       jsonl_mirror: this.jsonlMirror,
       total_rows: this._snapshotTotalRows(),
       inflight_count: this._snapshotInflightCount(),
@@ -2077,11 +2100,38 @@ export class RequestLogStore {
     }
   }
 
+  _runAsyncCleanup(runner) {
+    if (this._cleanupInFlight) return this._cleanupInFlight
+    const task = (async () => {
+      try {
+        const result = await runner()
+        this._invalidateTotalRowsCache()
+        if (result && !result.skipped) {
+          if (result.usage_logs > 0) this.repo.invalidateBillingCache?.()
+          if (result.usage_logs > 0 || result.request_log_debug > 0 || result.request_attempts > 0) {
+            await this._getCache()
+              ?.dashboard?.invalidateNamespaces?.(CLEANUP_INVALIDATE_NAMESPACES)
+              .catch(() => {})
+          }
+        }
+        this._cleanupLegacyFiles(this.retainDays, this.root)
+        this._cleanupLegacyFiles(this.debugRetainDays, path.join(this.root, 'debug'))
+        await this._cleanupEvidenceAsync()
+        return result
+      } catch (err) {
+        console.warn('[request-log] async retention cleanup failed:', err?.message || err)
+        return null
+      } finally {
+        this._cleanupInFlight = null
+      }
+    })()
+    this._cleanupInFlight = task
+    return task
+  }
+
   /**
    * Retention: delete rows older than retain windows, then enforce max_mb.
-   * On PostgreSQL with an async pool, runs non-blocking ctid-batched cleanup off
-   * the main thread and invalidates dashboard caches afterward; on SQLite runs
-   * the synchronous repository cleanup.
+   * Runs non-blocking ctid-batched cleanup on PostgreSQL when an async pool is available.
    */
   cleanup() {
     const opts = {
@@ -2092,34 +2142,11 @@ export class RequestLogStore {
     this._invalidateTotalRowsCache()
 
     const pool = this._resolvePgPool()
-    if (this.db?.engine === 'postgres' && pool && typeof pool.query === 'function') {
-      if (this._cleanupInFlight) return this._cleanupInFlight
-      const task = (async () => {
-        try {
-          const result = await runRetentionCleanupAsync(pool, opts)
-          this._invalidateTotalRowsCache()
-          if (
-            result &&
-            !result.skipped &&
-            (result.usage_logs > 0 || result.request_log_debug > 0 || result.request_attempts > 0)
-          ) {
-            await this._getCache()
-              ?.dashboard?.invalidateNamespaces?.(CLEANUP_INVALIDATE_NAMESPACES)
-              .catch(() => {})
-          }
-          this._cleanupLegacyFiles(this.retainDays, this.root)
-          this._cleanupLegacyFiles(this.debugRetainDays, path.join(this.root, 'debug'))
-          return result
-        } catch (err) {
-          console.warn('[request-log] async retention cleanup failed:', err?.message || err)
-          return null
-        } finally {
-          this._cleanupInFlight = null
-        }
-      })()
-      this._cleanupInFlight = task
-      return task
+    if (pool && typeof pool.query === 'function') {
+      return this._runAsyncCleanup(() => runRetentionCleanupAsync(pool, opts))
     }
+
+    const attemptsCutoff = new Date(Date.now() - Math.max(1, Number(this.retainDays) || 7) * 86400_000).toISOString()
 
     let result = null
     try {
@@ -2127,9 +2154,8 @@ export class RequestLogStore {
     } catch {}
     let attemptsDeleted = 0
     try {
-      const cutoff = new Date(Date.now() - Math.max(1, Number(this.retainDays) || 7) * 86400_000).toISOString()
       attemptsDeleted = Number(
-        this.db.prepare('DELETE FROM request_attempts WHERE started_at < ?').run(cutoff).changes || 0,
+        this.db.prepare('DELETE FROM request_attempts WHERE started_at < ?').run(attemptsCutoff).changes || 0,
       )
     } catch {}
     if (result && typeof result === 'object') {
@@ -2142,7 +2168,24 @@ export class RequestLogStore {
     }
     this._cleanupLegacyFiles(this.retainDays, this.root)
     this._cleanupLegacyFiles(this.debugRetainDays, path.join(this.root, 'debug'))
+    this._cleanupEvidence()
     return result
+  }
+
+  _cleanupEvidence() {
+    try {
+      this._evidenceStore?.cleanup?.()
+    } catch {}
+  }
+
+  async _cleanupEvidenceAsync() {
+    try {
+      if (typeof this._evidenceStore?.cleanupAsync === 'function') {
+        await this._evidenceStore.cleanupAsync()
+      } else {
+        this._evidenceStore?.cleanup?.()
+      }
+    } catch {}
   }
 
   startCleanupScheduler({ intervalMs = CLEANUP_INTERVAL_MS } = {}) {

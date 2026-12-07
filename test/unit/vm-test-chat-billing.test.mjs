@@ -1,3 +1,4 @@
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
@@ -69,9 +70,15 @@ async function startLoopbackServer(t, respond) {
   return { baseUrl: `http://127.0.0.1:${server.address().port}`, calls }
 }
 
-test('runVmTestChat without project/vm does not invent a panel request_log', async () => {
+test('runVmTestChat without project/vm does not invent a panel request_log', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-testchat-'))
-  const store = new RequestLogStore({ dataDir: dir, mode: 'normal' })
+  const testDb = await openTestDatabase({ prefix: 'vm_testchat_billing' })
+  const store = new RequestLogStore({ dataDir: dir, mode: 'normal', db: testDb.db, forceSyncWrite: true })
+  t.after(async () => {
+    await store.close()
+    await testDb.close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
   const result = await runVmTestChat({ vmId: 'vm-01', requestLog: store })
   assert.equal(result.ok, false)
   assert.equal(result.error?.code, 'invalid_request')
@@ -229,6 +236,11 @@ test('health probe mode uses the full official Claude Code prompt', () => {
   }
   const fullInbound = {
     ...inbound,
+    tools: [
+      { name: 'Bash', input_schema: { type: 'object' } },
+      { name: 'Read', input_schema: { type: 'object' } },
+      { name: 'Edit', input_schema: { type: 'object' } },
+    ],
     metadata: {
       user_id: JSON.stringify({
         device_id: 'a'.repeat(64),

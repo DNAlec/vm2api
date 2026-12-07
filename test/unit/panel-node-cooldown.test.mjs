@@ -1,3 +1,14 @@
+import { beforeEach as beforeDatabaseTest, afterEach as afterDatabaseTest } from 'node:test'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+
+let testDatabase
+beforeDatabaseTest(async () => {
+  testDatabase = await openTestDatabase({ global: true, prefix: 'panel_node_cooldown' })
+})
+afterDatabaseTest(async () => {
+  await testDatabase?.close()
+})
+
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -59,7 +70,7 @@ function penalty(repo, over = {}) {
   })
 }
 
-test('activeNodePenalties returns timed node-level cooldowns of Claude slots only', (t) => {
+test('activeNodePenalties filters timed node-level cooldowns to requested Claude slots', async (t) => {
   const { runtime, repo } = makeRuntime(t)
   const now = Date.now()
   penalty(repo)
@@ -68,7 +79,8 @@ test('activeNodePenalties returns timed node-level cooldowns of Claude slots onl
   penalty(repo, { node_id: 'vm-expired', cooldown_until_ms: now - 1000 })
   penalty(repo, { node_type: 'gemini_env', node_id: 'gem-1' })
 
-  const found = runtime.activeNodePenalties(now)
+  await runtime.refreshActiveNodePenaltiesAsync(now)
+  const found = runtime.activeNodePenalties(now, { nodeTypes: ['claude_vm', 'codex_vm'] })
   assert.deepEqual([...found.keys()], ['vm-06'])
   assert.equal(found.get('vm-06').reason, 'content_filter_refusal')
   assert.ok(found.get('vm-06').until > now)
@@ -226,7 +238,7 @@ test('test-chat reports node_cooldown instead of a generic pinned-node-busy over
   assert.match(plain.error.message, /pinned node claude_vm:vm-06 is busy/)
 })
 
-test('activeNodePenalties exposes codex_vm cooldowns (SQLite & async PG) and panel surfaces them', async (t) => {
+test('activeNodePenalties exposes codex_vm cooldowns (PostgreSQL & async cache) and panel surfaces them', async (t) => {
   const { runtime, repo } = makeRuntime(t)
   const now = Date.now()
   const until = now + 180_000
@@ -234,7 +246,8 @@ test('activeNodePenalties exposes codex_vm cooldowns (SQLite & async PG) and pan
   penalty(repo, { node_type: 'codex_vm', node_id: 'vm-codex-01', reason: 'http_503', cooldown_until_ms: until })
   penalty(repo, { node_type: 'gemini_env', node_id: 'gem-1', cooldown_until_ms: until })
 
-  const found = runtime.activeNodePenalties(now)
+  await runtime.refreshActiveNodePenaltiesAsync(now)
+  const found = runtime.activeNodePenalties(now, { nodeTypes: ['claude_vm', 'codex_vm'] })
   assert.deepEqual([...found.keys()].sort(), ['vm-c1', 'vm-codex-01'])
   assert.equal(found.get('vm-codex-01').node_type, 'codex_vm')
   assert.equal(found.get('vm-codex-01').reason, 'http_503')
@@ -257,6 +270,14 @@ test('activeNodePenalties exposes codex_vm cooldowns (SQLite & async PG) and pan
             reason: 'http_503',
             cooldown_until_ms: until,
             ladder_step: 2,
+          },
+          {
+            node_type: 'gemini_env',
+            node_id: 'gemini-banned',
+            model_scope: '*',
+            reason: 'permanent_ban',
+            cooldown_until_ms: 8e15,
+            ladder_step: 0,
           },
         ],
       }
@@ -285,6 +306,13 @@ test('activeNodePenalties exposes codex_vm cooldowns (SQLite & async PG) and pan
   const pgFound = pgRuntime.activeNodePenalties(now)
   assert.equal(pgFound.get('vm-codex-01')?.reason, 'http_503')
   assert.equal(pgFound.get('vm-codex-01')?.node_type, 'codex_vm')
+
+  // A banned slot the daemon snapshot does not list still reads as banned, not as cooling down.
+  pgRuntime.invalidateAuxiliaryCaches()
+  const banned = pgRuntime.liveNodeState('gemini_env:gemini-banned', now)
+  assert.equal(banned.permanent_unschedulable, true)
+  assert.equal(banned.permanent_reason, 'permanent_ban')
+  assert.equal(pgRuntime.liveNodeState('codex_vm:vm-codex-01', now).permanent_unschedulable, false)
 
   const cleared = await pgRuntime.unrestNode('codex_vm:vm-codex-01')
   assert.equal(cleared.db_cleared, 1)
@@ -399,4 +427,58 @@ test('panel VM list & detail surface live Codex inflight and rpm from Concurrenc
   const postItem = postList.data.items.find((item) => item.id === 'vm-codex-obs-1')
   assert.equal(postItem.inflight, 0)
   assert.equal(postItem.rpm, 1)
+})
+
+test('liveNodeState refreshes expired PG penalty cache without activeNodePenalties() calls (#2896)', async () => {
+  const now = Date.now()
+  let bannedInPg = true
+  let selectQueries = 0
+  const pgPool = {
+    async query() {
+      selectQueries += 1
+      return {
+        rows: bannedInPg
+          ? [
+              {
+                node_type: 'gemini_env',
+                node_id: 'gemini-banned-only',
+                model_scope: '*',
+                reason: 'permanent_ban',
+                cooldown_until_ms: 8e15,
+                ladder_step: 0,
+              },
+            ]
+          : [],
+      }
+    },
+  }
+  const pgRuntime = new SchedulerRuntime({
+    cfg: {},
+    pgPool,
+    getDb: () => ({
+      engine: 'postgres',
+      prepare() {
+        throw new Error('sync db.prepare must not run in async PG penalty mode')
+      },
+    }),
+    client: { isStandby: false, stopped: false },
+    telemetryIntervalMs: 0,
+  })
+
+  // Never call activeNodePenalties(): liveNodeState() alone observes and refreshes the PG cache.
+  assert.equal(pgRuntime.liveNodeState('gemini_env:gemini-banned-only', now), null)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(selectQueries, 1)
+  const banned = pgRuntime.liveNodeState('gemini_env:gemini-banned-only', now)
+  assert.equal(banned?.permanent_unschedulable, true)
+  assert.equal(banned?.permanent_reason, 'permanent_ban')
+
+  // Remote unban + cache invalidation: stale cache keeps previous state until async refresh lands, then clears.
+  bannedInPg = false
+  pgRuntime.invalidateAuxiliaryCaches()
+  const duringRefresh = pgRuntime.liveNodeState('gemini_env:gemini-banned-only', now)
+  assert.equal(duringRefresh?.permanent_unschedulable, true)
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(selectQueries, 2)
+  assert.equal(pgRuntime.liveNodeState('gemini_env:gemini-banned-only', now), null)
 })

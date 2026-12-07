@@ -1,3 +1,14 @@
+import { beforeEach as beforeDatabaseTest, afterEach as afterDatabaseTest } from 'node:test'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+
+let testDatabase
+beforeDatabaseTest(async () => {
+  testDatabase = await openTestDatabase({ global: true, prefix: 'request_log' })
+})
+afterDatabaseTest(async () => {
+  await testDatabase?.close()
+})
+
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
@@ -15,6 +26,7 @@ import {
   logsToCsv,
   logsToJsonl,
 } from '../../src/lib/admin/request-log.mjs'
+import { closeDatabaseAsync, openDatabaseAsync } from '../../src/lib/db/database.mjs'
 import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
 import { mapUpstreamError } from '../../src/lib/core/errors.mjs'
 import { GroupsRepo } from '../../src/lib/db/repos/groups-repo.mjs'
@@ -855,15 +867,21 @@ function logOne(store, extra = {}) {
   return store.finish(ctx, { status: 200, ...extra })
 }
 
-test('summaries persist in sqlite across store re-open', () => {
+test('summaries persist in PostgreSQL across database reconnect', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-'))
   const s1 = new RequestLogStore({ dataDir: dir, mode: 'normal' })
   logOne(s1, { model: 'claude-haiku-4-5', api_key_id: 'key_p' })
 
+  await s1.close()
+  await closeDatabaseAsync()
+  await openDatabaseAsync({ driver: 'postgres', connectionString: testDatabase.schemaUrl, enableAggregator: false })
   const s2 = new RequestLogStore({ dataDir: dir, mode: 'normal' })
+  assert.notEqual(s2.db, s1.db)
   const listed = s2.listNormal({ limit: 10 })
   assert.equal(listed.length, 1)
   assert.equal(listed[0].api_key_id, 'key_p')
+  s2.snapshot() // Starts the asynchronous PostgreSQL count refresh.
+  await s2._totalRowsRefreshPromise
   assert.equal(s2.snapshot().total_rows, 1)
 })
 test('a jev block keeps the posted state beside the category', () => {
@@ -1012,6 +1030,46 @@ test('queryNormal filters + pagination + total', () => {
   assert.equal(page.items.length, 1)
 })
 
+for (const [reason, hit] of [
+  ['session_hit', true],
+  ['session_hit_after_wait', true],
+  ['session_stand_in_hit', true],
+  ['sticky', true],
+  ['tier_ranked', false],
+  ['machine_home_hit', false],
+  ['subagent_follow_parent', false],
+]) {
+  test(`windowStats sticky hits: ${reason} across SQLite and PG`, async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-sticky-'))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    const store = new RequestLogStore({
+      dataDir: dir,
+      mode: 'normal',
+      pgPool: {
+        async query(sql) {
+          return { rows: /FROM request_attempts/i.test(sql) ? [{ selection_reason: reason, n: '2' }] : [] }
+        },
+      },
+    })
+    t.after(() => store.db.close())
+    const attempts = new RequestAttemptsRepo(store.db)
+    for (let attemptNo = 1; attemptNo <= 2; attemptNo++) {
+      attempts.begin({ requestId: 'req-sticky-stats', attemptNo, selectionReason: reason })
+    }
+    const expected = { selections: 2, hits: hit ? 2 : 0, rate: hit ? 1 : 0 }
+    assert.deepEqual(store.windowStats().sticky, expected, 'SQLite sync stats')
+    assert.deepEqual((await store.windowStatsAsync({ bypass: true })).sticky, expected, 'SQLite async stats')
+    const originalEngine = store.db.engine
+    try {
+      store.db.engine = 'postgres'
+      store.repo.windowStats = () => assert.fail('PG stats must use the native async query path')
+      assert.deepEqual((await store.windowStatsAsync({ bypass: true })).sticky, expected, 'PG async stats')
+    } finally {
+      store.db.engine = originalEngine
+    }
+  })
+}
+
 test('windowStats computes ttft percentiles, sla and qps', () => {
   const store = tmpStore('normal')
   logOne(store, {
@@ -1128,7 +1186,7 @@ test('aggregate buckets by day with token sums', () => {
   assert.equal(totals.input_tokens, 30)
 })
 
-test('cleanup removes rows older than retainDays', () => {
+test('cleanup removes rows older than retainDays', async () => {
   const store = tmpStore('normal')
   // one fresh row
   logOne(store, {})
@@ -1140,7 +1198,7 @@ test('cleanup removes rows older than retainDays', () => {
   })
   store.repo.insertDebug('rid-old', new Date(Date.now() - 30 * 86400_000).toISOString(), { old: true })
   assert.equal(store.repo.count(), 2)
-  store.cleanup()
+  await store.cleanup()
   assert.equal(store.repo.count(), 1)
   assert.equal(store.getDebug('rid-old'), null)
 })
@@ -1263,7 +1321,7 @@ test('setConfig hot-updates mode', () => {
   assert.deepEqual(s.snapshot().muted_error_classes, [])
 })
 
-test('cleanup keeps 7-day summaries and drops 3-day-old debug', () => {
+test('cleanup keeps 7-day summaries and drops 3-day-old debug', async () => {
   const store = tmpStore('normal')
   store.setConfig({ retainDays: 7, debugRetainDays: 3, maxMb: 0 })
   const fiveDaysAgo = new Date(Date.now() - 5 * 86400_000).toISOString()
@@ -1273,12 +1331,12 @@ test('cleanup keeps 7-day summaries and drops 3-day-old debug', () => {
     ts: fiveDaysAgo,
   })
   store.repo.insertDebug('rid-mid', fiveDaysAgo, { old: true })
-  store.cleanup()
+  await store.cleanup()
   assert.equal(store.repo.count(), 1)
   assert.equal(store.repo.getDebug('rid-mid'), null)
 })
 
-test('cleanup trims oldest debug rows when over max_mb', () => {
+test('cleanup trims oldest debug rows when over max_mb', async () => {
   const store = tmpStore('debug')
   store.setConfig({ retainDays: 7, debugRetainDays: 7, maxMb: 1 })
   const blob = 'x'.repeat(400_000)
@@ -1286,7 +1344,7 @@ test('cleanup trims oldest debug rows when over max_mb', () => {
     store.repo.insertDebug(`rid-${i}`, new Date(Date.now() - (4 - i) * 1000).toISOString(), { blob })
   }
   assert.ok(store.repo.debugBytes() > 1024 * 1024)
-  store.cleanup()
+  await store.cleanup()
   assert.ok(store.repo.debugBytes() <= 1024 * 1024)
   assert.equal(store.getDebug('rid-0'), null)
   assert.ok(store.getDebug('rid-3'))
@@ -1926,7 +1984,7 @@ test('normal mode persists sanitized #1705 / 410 error_details, upstream_type, a
   assert.doesNotMatch(jsonl, /ABCDEFGH12345678/)
 })
 
-test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner_user_id, keys ops-window by muted classes, and SQLite cleanup prunes request_attempts', async (t) => {
+test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner_user_id, keys ops-window by muted classes, and PostgreSQL cleanup prunes request_attempts', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rlog-pg7-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
   const { DashboardCache, MultiTierCacheClient } = await import('../../src/lib/cache/index.mjs')
@@ -1980,9 +2038,6 @@ test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner
 
   const store = new RequestLogStore({ dataDir: dir, mode: 'normal', cache, pgPool: fakePool })
   t.after(() => store.db.close())
-  // Simulate PG engine for windowStatsAsync routing while keeping SQLite db for cleanup test below
-  const origEngine = store.db.engine
-  store.db.engine = 'postgres'
   let syncRepoCalled = false
   const origSyncWindow = store.repo.windowStats.bind(store.repo)
   store.repo.windowStats = (...args) => {
@@ -2019,8 +2074,8 @@ test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner
     'changing mutedErrorClasses must produce a distinct ops-window cache key',
   )
 
-  // PG2 SQLite parity: periodic store.cleanup() also prunes expired request_attempts
-  store.db.engine = origEngine
+  // Exercise retention against the real isolated PostgreSQL schema.
+  store._pgPool = testDatabase.pgPool
   const attempts = new RequestAttemptsRepo(store.db)
   attempts.record({
     requestId: 'req-old-att',
@@ -2032,7 +2087,7 @@ test('PG7/P2/PG2: windowStatsAsync uses 2 array PERCENTILE_CONT calls with owner
     attemptNo: 1,
     startedAt: new Date().toISOString(),
   })
-  const cleanRes = store.cleanup()
+  const cleanRes = await store.cleanup()
   assert.equal(cleanRes.request_attempts, 1)
   assert.equal(attempts.list('req-old-att').length, 0)
   assert.equal(attempts.list('req-fresh-att').length, 1)

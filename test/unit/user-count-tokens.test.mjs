@@ -1,3 +1,14 @@
+import { beforeEach as beforeDatabaseTest, afterEach as afterDatabaseTest } from 'node:test'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+
+let testDatabase
+beforeDatabaseTest(async () => {
+  testDatabase = await openTestDatabase({ global: true, prefix: 'user_count_tokens' })
+})
+afterDatabaseTest(async () => {
+  await testDatabase?.close()
+})
+
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -1240,10 +1251,14 @@ test('L1-06: count_tokens respects zero_inject/passthrough/slot=zero preservatio
 
   const officialOverridesSlot = await runCt({ poolId: 'pool_ct_off', vm: vmSlotZero })
   assert.equal(officialOverridesSlot.res.status, 200)
-  assert.deepEqual(officialOverridesSlot.workerBody.system, [{ type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM }])
+  assert.equal(officialOverridesSlot.workerBody.system, undefined)
   assert.equal(
     officialOverridesSlot.workerBody.messages.some((m) => m.role === 'system'),
     false,
+  )
+  assert.equal(
+    officialOverridesSlot.workerBody.messages[0].content[0].text,
+    '<system-reminder>\nCaller zero system instruction.\n</system-reminder>',
   )
 
   // Official CC + official_cc_passthrough=true with global preset=zero is governed by skip_official, NOT skip_zero
@@ -1302,20 +1317,54 @@ test('L1-06: count_tokens respects zero_inject/passthrough/slot=zero preservatio
   assert.equal(blockedPassthrough.res.status, 403)
   assert.equal(blockedPassthrough.res.body.error.code, 'distill_blocked')
 
-  const allowedPassthrough = await runCt({
+  // Relaxing distill for official callers does not clear a previously banned session.
+  const bannedPassthrough = await runCt({
     body: officialBody,
     headers: officialHeaders,
     routing: { compatibility: { persona_preset: 'zero', official_cc_passthrough: true } },
     cfg: { distill: makeDistill(true) },
   })
-  assert.equal(allowedPassthrough.res.status, 200)
+  assert.equal(bannedPassthrough.res.status, 400)
+  assert.equal(bannedPassthrough.res.body.error.code, 'refusal_guard')
+  assert.equal(bannedPassthrough.workerBody, null)
+
+  const bannedDeviceSessionId = '33333333-3333-4333-8333-333333333333'
+  const bannedDevicePassthrough = await runCt({
+    body: {
+      ...officialBody,
+      metadata: {
+        user_id: JSON.stringify({ ...JSON.parse(officialBody.metadata.user_id), session_id: bannedDeviceSessionId }),
+      },
+    },
+    headers: { ...officialHeaders, 'x-claude-code-session-id': bannedDeviceSessionId },
+    routing: { compatibility: { persona_preset: 'zero', official_cc_passthrough: true } },
+    cfg: { distill: makeDistill(true) },
+  })
+  assert.equal(bannedDevicePassthrough.res.status, 400)
+  assert.equal(bannedDevicePassthrough.res.body.error.details.reason, 'device')
+  assert.equal(bannedDevicePassthrough.workerBody, null)
+
+  // Evaluate skip_official on a fresh client independently of persisted session/device bans.
+  const allowedSessionId = '44444444-4444-4444-8444-444444444444'
+  const allowedPassthrough = await runCt({
+    body: {
+      ...officialBody,
+      metadata: {
+        user_id: JSON.stringify({ device_id: 'f'.repeat(64), account_uuid: '', session_id: allowedSessionId }),
+      },
+    },
+    headers: { ...officialHeaders, 'x-claude-code-session-id': allowedSessionId },
+    routing: { compatibility: { persona_preset: 'zero', official_cc_passthrough: true } },
+    cfg: { distill: makeDistill(true) },
+  })
+  assert.equal(allowedPassthrough.res.status, 200, JSON.stringify(allowedPassthrough.res.body))
 
   // Gemini count_tokens respects craggemini_persona_preset === 'zero' for skip_zero
   const runGeminiCt = async (cragGemPreset) => {
     const cap = jsonCapture()
     await handleUserCountTokens(
       {
-        headers: {},
+        headers: { 'x-session-id': `gemini-count-${cragGemPreset}` },
         apiKeyKind: 'managed',
         apiKeyRecord: { id: 'key-gem-ct', group_type: 'gemini' },
       },
@@ -1413,7 +1462,7 @@ test('count_tokens applies shared 4-module slot boundary isolation, respects cra
     apiKeyKind: 'master',
   }
 
-  const runCt = async (strictPassthrough) => {
+  const runCt = async (strictPassthrough, personaPreset = 'official_full') => {
     const captured = []
     let response = null
     await handleUserCountTokens(
@@ -1425,6 +1474,7 @@ test('count_tokens applies shared 4-module slot boundary isolation, respects cra
         getRoutingConfig: () => ({
           compatibility: {
             count_tokens: true,
+            persona_preset: personaPreset,
             official_cc_passthrough: true,
             crag_strict_passthrough: strictPassthrough,
           },
@@ -1454,9 +1504,10 @@ test('count_tokens applies shared 4-module slot boundary isolation, respects cra
     return { response, sent: captured[0] }
   }
 
-  // Normal mode: full 4-module isolation
-  const normal = await runCt(false)
+  // Normal mode (official_full): strips billing + official CC prefixes, applies 4-module slot isolation
+  const normal = await runCt(false, 'official_full')
   assert.equal(normal.response?.status, 200)
+  assert.equal(normal.sent.body.system, undefined)
   assert.equal(
     normal.sent.headers['x-claude-code-session-id'],
     deriveAccountSlotSessionId({
@@ -1468,12 +1519,19 @@ test('count_tokens applies shared 4-module slot boundary isolation, respects cra
   )
   const sentStr = JSON.stringify(normal.sent.body)
   assert.equal(sentStr.includes('/Users/realdev/work/demo'), false)
+  assert.equal(sentStr.includes('x-anthropic-billing-header:'), false)
   assert.equal(sentStr.includes(rawSha), false)
   assert.equal(sentStr.includes(rawToolId), false)
   assert.equal(sentStr.includes(rawPriorGuardToolId), false)
 
-  // strictPassthrough mode: zero body/header rewrite
-  const strict = await runCt(true)
+  // Fixed official_full ignores crag_strict_passthrough=true and still strips billing + official prefixes
+  const fixedOfficialStrict = await runCt(true, 'official_full')
+  assert.equal(fixedOfficialStrict.response?.status, 200)
+  assert.equal(fixedOfficialStrict.sent.body.system, undefined)
+  assert.equal(JSON.stringify(fixedOfficialStrict.sent.body).includes('x-anthropic-billing-header:'), false)
+
+  // Non-fixed mode (zero) with strictPassthrough=true: zero body/header rewrite
+  const strict = await runCt(true, 'zero')
   assert.equal(strict.response?.status, 200)
   assert.equal(strict.sent.headers['x-claude-code-session-id'], callerSession)
   const strictStr = JSON.stringify(strict.sent.body)

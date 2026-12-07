@@ -1,9 +1,15 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
 import test from 'node:test'
-import { mapCragWorkerError } from '../../src/lib/gemini/direct-client.mjs'
+import { createDirectCragClient, mapCragWorkerError } from '../../src/lib/gemini/direct-client.mjs'
+import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiScheduler } from '../../src/lib/gemini/scheduler.mjs'
 import { deriveAccountToolIdKey, mapToolUseIdForAccount } from '../../src/lib/identity/tool-id-mapping.mjs'
 import { NATIVE_TUI_CAPABILITIES } from '../../src/lib/protocol/gemini-convert.mjs'
@@ -1637,4 +1643,698 @@ test('an in-request failover with no memory, binding or tool IDs mints a fresh u
   assert.equal(callB.stripThoughtSignatures, true)
   assert.equal(callB.passthroughHeaders?.['x-codex-turn-metadata'], undefined)
   assert.equal(callB.bodyObj.contents[1].parts[0].thoughtSignature, undefined)
+})
+
+function makeMockRouteExchange({ url, body, headers = {} }) {
+  const req = new EventEmitter()
+  req.method = 'POST'
+  req.url = url
+  req.body = body
+  req.headers = headers
+  req.socket = { remoteAddress: '127.0.0.1' }
+  req.apiKeyKind = 'managed'
+  req.apiKeyRecord = { id: 'key-route-409', user_id: 1, group_id: 1, group_type: 'gemini' }
+
+  const res = new EventEmitter()
+  res.headers = {}
+  res.statusCode = 200
+  res.chunks = []
+  res.writableEnded = false
+  res.headersSent = false
+  res.setHeader = (k, v) => {
+    res.headers[String(k).toLowerCase()] = v
+  }
+  res.getHeaders = () => ({ ...res.headers })
+  res.writeHead = (status, hdrs = {}) => {
+    res.statusCode = status
+    res.headersSent = true
+    for (const [k, v] of Object.entries(hdrs)) res.headers[String(k).toLowerCase()] = v
+  }
+  res.write = (chunk) => {
+    res.headersSent = true
+    res.chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'))
+    return true
+  }
+  res.end = (chunk) => {
+    if (chunk) res.write(chunk)
+    res.headersSent = true
+    res.writableEnded = true
+    res.emit('finish')
+    res.emit('close')
+  }
+  res.bodyText = () => res.chunks.join('')
+  return { req, res }
+}
+
+function cragWire409Payload(wireProtocol, code, message) {
+  if (wireProtocol === 'gemini') {
+    return {
+      error: {
+        code: 409,
+        message,
+        status: 'ABORTED',
+        details: [
+          {
+            '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+            reason: code,
+            metadata: { retryable: false, failoverable: false },
+          },
+        ],
+      },
+    }
+  }
+  if (wireProtocol === 'anthropic') {
+    return {
+      type: 'error',
+      error: {
+        type: 'conflict_error',
+        code,
+        message,
+        retryable: false,
+        failoverable: false,
+      },
+    }
+  }
+  if (wireProtocol === 'openai-chat' || wireProtocol === 'openai-responses') {
+    return {
+      error: {
+        message,
+        type: 'conflict_error',
+        param: null,
+        code,
+        retryable: false,
+        failoverable: false,
+      },
+    }
+  }
+  return {
+    error: message,
+    code,
+    retryable: false,
+    failoverable: false,
+  }
+}
+
+function protocolSuccessSse(wireProtocol, text = 'recovered-after-409') {
+  if (wireProtocol === 'anthropic') {
+    return [
+      `event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'gemini-4-neon', content: [], stop_reason: null, usage: { input_tokens: 8, output_tokens: 0 } } })}\n\n`,
+      `event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`,
+      `event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } })}\n\n`,
+      `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+      `event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 4 } })}\n\n`,
+      `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+    ].join('')
+  }
+  if (wireProtocol === 'openai-chat') {
+    return [
+      `data: ${JSON.stringify({ id: 'chatcmpl_1', object: 'chat.completion.chunk', model: 'gemini-4-neon', choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }] })}\n\n`,
+      `data: ${JSON.stringify({ id: 'chatcmpl_1', object: 'chat.completion.chunk', model: 'gemini-4-neon', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 8, completion_tokens: 4, total_tokens: 12 } })}\n\n`,
+      'data: [DONE]\n\n',
+    ].join('')
+  }
+  if (wireProtocol === 'openai-responses') {
+    return [
+      `event: response.created\ndata: ${JSON.stringify({ type: 'response.created', response: { id: 'resp_ok_1', object: 'response', status: 'in_progress', model: 'gemini-4-neon', output: [] } })}\n\n`,
+      `event: response.output_text.delta\ndata: ${JSON.stringify({ type: 'response.output_text.delta', item_id: 'msg_1', output_index: 0, content_index: 0, delta: text })}\n\n`,
+      `event: response.completed\ndata: ${JSON.stringify({ type: 'response.completed', response: { id: 'resp_ok_1', object: 'response', status: 'completed', model: 'gemini-4-neon', output: [{ id: 'msg_1', type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text }] }], usage: { input_tokens: 8, output_tokens: 4, total_tokens: 12 } } })}\n\n`,
+    ].join('')
+  }
+  return `data: ${JSON.stringify({
+    candidates: [{ content: { role: 'model', parts: [{ text }] }, finishReason: 'STOP' }],
+    usageMetadata: { promptTokenCount: 8, candidatesTokenCount: 4, totalTokenCount: 12 },
+  })}\n\n`
+}
+
+test('direct UDS socket reset after CRAGGemini admits request_id cancels old turn and mints fresh *_fb request_id on /infer fallback (zero 409 duplicate_request)', async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gem-uds-409-'))
+  const sockPath = path.join(tmpDir, 'kernel.sock')
+  const token = 't'.repeat(32)
+  const seenRequestIds = new Set()
+  const cancelledRequestIds = []
+  let directDrops = 0
+
+  const server = http.createServer((req, res) => {
+    const chunks = []
+    req.on('data', (c) => chunks.push(c))
+    req.on('end', () => {
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+      if (req.url?.endsWith('/cancel')) {
+        cancelledRequestIds.push(payload.request_id)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ cancelled: true }))
+        return
+      }
+      if (seenRequestIds.has(payload.request_id)) {
+        res.writeHead(409, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify(
+            cragWire409Payload('gemini', 'duplicate_request', 'request_id already active or submitted on this account'),
+          ),
+        )
+        return
+      }
+      seenRequestIds.add(payload.request_id)
+      if (directDrops === 0) {
+        directDrops += 1
+        req.socket.destroy()
+        return
+      }
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.end(protocolSuccessSse('gemini', 'fallback-clean-200'))
+    })
+  })
+  await new Promise((resolve) => server.listen(sockPath, resolve))
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve))
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  })
+
+  const inferRequestIds = []
+  const stub = hostStub([OAUTH_ENV], async (_op, payload) => {
+    inferRequestIds.push(payload.request_id)
+    if (seenRequestIds.has(payload.request_id)) {
+      return jsonInferError(
+        409,
+        cragWire409Payload('gemini', 'duplicate_request', 'request_id already active or submitted on this account'),
+      )
+    }
+    seenRequestIds.add(payload.request_id)
+    return sseOk('fallback-clean-200')
+  })
+  const origCallHost = stub.callHost
+  stub.callHost = async (op, payload) => {
+    if (op === 'infer-target') {
+      return {
+        direct: true,
+        socket_path: sockPath,
+        token,
+        message_path: `/internal/v1/accounts/${OAUTH_ENV.id}/messages`,
+        cancel_path: `/internal/v1/accounts/${OAUTH_ENV.id}/cancel`,
+        account_id: OAUTH_ENV.id,
+        capabilities: [...NATIVE_TUI_CAPABILITIES],
+        protocol_capabilities: {
+          internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-chat', 'openai-responses'],
+          provider_result_event: true,
+          acp_admission_v1: true,
+        },
+        ttl_ms: 30_000,
+      }
+    }
+    return origCallHost(op, payload)
+  }
+  const directClient = createDirectCragClient({ callHost: stub.callHost })
+  t.after(() => directClient.close())
+
+  const scheduler = createGeminiScheduler({ ...stub, directClient })
+  const handler = createGeminiPublicHandler({
+    scheduler,
+    getRoutingConfig: stub.getRoutingConfig,
+    readBody: async (req) => req.body,
+    json: (res, status, obj) => {
+      res.writeHead(status, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(obj))
+    },
+  })
+
+  const { req, res } = makeMockRouteExchange({
+    url: '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse',
+    body: { contents: [{ role: 'user', parts: [{ text: 'run parallel tool drain' }] }] },
+  })
+  await handler(req, res)
+
+  assert.equal(res.statusCode, 200)
+  assert.match(res.bodyText(), /fallback-clean-200/)
+  assert.equal(cancelledRequestIds.length, 1, 'must cancel the dropped direct UDS request_id before fallback')
+  assert.equal(inferRequestIds.length, 1)
+  assert.equal(inferRequestIds[0], `${cancelledRequestIds[0]}_fb`)
+})
+
+test('all 5 CRAGGemini wire protocols recover from gateway duplicate_request 409 (with retryable:false metadata) via fresh attempt_no=2 request_id', async () => {
+  const cases = [
+    {
+      wire: 'gemini',
+      url: '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse',
+      body: { contents: [{ role: 'user', parts: [{ text: 'hello gemini' }] }] },
+    },
+    {
+      wire: 'anthropic',
+      url: '/v1/messages',
+      body: {
+        model: 'gemini-4-neon',
+        max_tokens: 64,
+        stream: true,
+        messages: [{ role: 'user', content: 'hello anth' }],
+      },
+    },
+    {
+      wire: 'openai-chat',
+      url: '/v1/chat/completions',
+      body: { model: 'gemini-4-neon', stream: true, messages: [{ role: 'user', content: 'hello chat' }] },
+    },
+    {
+      wire: 'openai-responses',
+      url: '/v1/responses',
+      body: { model: 'gemini-4-neon', stream: true, input: 'hello responses' },
+    },
+    {
+      wire: 'raw',
+      url: null,
+      body: { model: 'gemini-4-neon', contents: [{ role: 'user', parts: [{ text: 'hello raw' }] }] },
+    },
+  ]
+
+  for (const tc of cases) {
+    const seenReqIds = []
+    const seenConvs = []
+    const directClient = {
+      async resolveTarget() {
+        return {
+          socketPath: '/tmp/mock-dup.sock',
+          token: 't'.repeat(32),
+          messagePath: `/internal/v1/accounts/${OAUTH_ENV.id}/messages`,
+          cancelPath: `/internal/v1/accounts/${OAUTH_ENV.id}/cancel`,
+          accountId: OAUTH_ENV.id,
+          capabilities: [...NATIVE_TUI_CAPABILITIES],
+          protocolCapabilities: {
+            internal_wire_protocols:
+              tc.wire === 'raw' ? ['raw'] : ['raw', 'gemini', 'anthropic', 'openai-chat', 'openai-responses'],
+            provider_result_event: true,
+            acp_admission_v1: true,
+          },
+          ttlMs: 30_000,
+        }
+      },
+      async openDirectStream(_target, opts) {
+        seenReqIds.push(opts.requestId)
+        seenConvs.push(opts.conversationId)
+        if (seenReqIds.length === 1) {
+          return {
+            ok: false,
+            fallback: false,
+            error: mapCragWorkerError(
+              409,
+              cragWire409Payload(
+                tc.wire,
+                'duplicate_request',
+                'request_id already active or submitted on this account',
+              ),
+            ),
+          }
+        }
+        const stream = new Readable({ read() {} })
+        stream.statusCode = 200
+        stream.headers = { 'content-type': 'text/event-stream; charset=utf-8' }
+        process.nextTick(() => {
+          stream.push(protocolSuccessSse(tc.wire === 'raw' ? 'gemini' : tc.wire, `ok-${tc.wire}`))
+          stream.push(null)
+        })
+        return { ok: true, res: stream }
+      },
+      async cancelDirectTurn() {
+        return true
+      },
+      invalidate() {},
+      close() {},
+    }
+
+    const stub = hostStub([OAUTH_ENV], async () => sseOk('unused'))
+    const scheduler = createGeminiScheduler({ ...stub, directClient })
+
+    if (tc.url) {
+      const handler = createGeminiPublicHandler({
+        scheduler,
+        getRoutingConfig: stub.getRoutingConfig,
+        readBody: async (req) => req.body,
+        json: (res, status, obj) => {
+          res.writeHead(status, { 'content-type': 'application/json' })
+          res.end(JSON.stringify(obj))
+        },
+      })
+      const { req, res } = makeMockRouteExchange({
+        url: tc.url,
+        body: tc.body,
+        headers: { 'x-session-id': `sess-dup-${tc.wire}` },
+      })
+      await handler(req, res)
+      assert.equal(res.statusCode, 200, `protocol ${tc.wire} must recover 200`)
+      assert.match(res.bodyText(), new RegExp(`ok-${tc.wire}`))
+    } else {
+      const turn = await scheduler.stream({
+        model: 'gemini-4-neon',
+        inboundProtocol: 'gemini',
+        rawInboundBody: tc.body,
+        geminiBody: tc.body,
+        stickyKey: 'key:dup:raw',
+        apiKeyRecord: { id: 'key-route-409', group_type: 'gemini' },
+      })
+      assert.equal(turn.text, 'ok-raw')
+    }
+
+    assert.equal(seenReqIds.length, 2, `${tc.wire} must perform 1-shot retry`)
+    assert.equal(seenReqIds[1], `${seenReqIds[0]}_a2`, `${tc.wire} retry must mint _a2 request_id`)
+    assert.notEqual(seenConvs[1], seenConvs[0], `${tc.wire} retry must rotate recovery conversation_id`)
+  }
+})
+
+test('account-scoped conversation_id is deterministic per account and isolates across accounts even with cold memory (restart)', async () => {
+  const ENV_A = { ...OAUTH_ENV, id: 'env-scope-a', proxy_id: 'proxy-a' }
+  const ENV_B = { ...OAUTH_ENV, id: 'env-scope-b', proxy_id: 'proxy-b' }
+  const stickyKey = 'key:scope:restart-isolation'
+  const inboundIdentity = { sessionId: 'sess-restart-iso-1', sessionSource: 'explicit' }
+  const body = { model: 'gemini-4-neon', contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }
+
+  const runFreshScheduler = async (targetId) => {
+    const { scheduler, directCalls, state } = makeSwitchHarness([ENV_A, ENV_B])
+    state.active = targetId
+    await streamGemini(scheduler, body, stickyKey, { inboundIdentity })
+    return directCalls[0].conversationId
+  }
+
+  const convA1 = await runFreshScheduler(ENV_A.id)
+  const convA2 = await runFreshScheduler(ENV_A.id)
+  const convB1 = await runFreshScheduler(ENV_B.id)
+  const convB2 = await runFreshScheduler(ENV_B.id)
+
+  assert.match(convA1, /^cs_[a-f0-9]{24}$/)
+  assert.match(convB1, /^cs_[a-f0-9]{24}$/)
+  assert.equal(convA1, convA2, 'same account + same session must deterministically reproduce its conversation_id')
+  assert.equal(convB1, convB2, 'target account must deterministically reproduce its own conversation_id after restart')
+  assert.notEqual(convA1, convB1, 'distinct accounts must never derive the same canonical conversation_id')
+})
+
+test('non-429 cross-account failover purifies inbound identity/session fields across all 4 protocols, clears stickiness, and resets switchNode hints', async () => {
+  const ENV_A = { ...OAUTH_ENV, id: 'env-nf-a', proxy_id: 'proxy-a' }
+  const ENV_B = { ...OAUTH_ENV, id: 'env-nf-b', proxy_id: 'proxy-b' }
+  const cases = [
+    {
+      wire: 'gemini',
+      url: '/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse',
+      body: {
+        user: 'client-user-a',
+        prompt_cache_key: 'cache-key-a',
+        labels: { client: 'old-a' },
+        metadata: { user_id: 'u_old_a', session_id: 's_old_a', machine_id: 'm_old_a', device_id: 'd_old_a' },
+        contents: [
+          { role: 'user', parts: [{ text: 'hello gemini' }] },
+          { role: 'model', parts: [{ text: 'prev', thoughtSignature: 'sig-old-a' }] },
+          { role: 'user', parts: [{ text: 'follow up' }] },
+        ],
+      },
+    },
+    {
+      wire: 'anthropic',
+      url: '/v1/messages',
+      body: {
+        model: 'gemini-4-neon',
+        max_tokens: 64,
+        stream: true,
+        prompt_cache_key: 'cache-key-anth',
+        metadata: {
+          user_id: JSON.stringify({ device_id: 'dev_old_a', account_uuid: 'acct_old_a', session_id: 'sess_old_a' }),
+          machine_id: 'mach_old_a',
+        },
+        messages: [
+          { role: 'user', content: 'hello anth' },
+          {
+            role: 'assistant',
+            content: [
+              { type: 'thinking', thinking: 'old thought', signature: 'sig-old-anth' },
+              { type: 'text', text: 'prev' },
+            ],
+          },
+          { role: 'user', content: 'next turn' },
+        ],
+      },
+    },
+    {
+      wire: 'openai-chat',
+      url: '/v1/chat/completions',
+      body: {
+        model: 'gemini-4-neon',
+        stream: true,
+        user: 'chat-user-a',
+        safety_identifier: 'safe-chat-a',
+        prompt_cache_key: 'cache-key-chat',
+        metadata: { user_id: 'u_chat_a', session_id: 's_chat_a', device_id: 'd_chat_a' },
+        messages: [
+          { role: 'user', content: 'hello chat' },
+          { role: 'assistant', content: 'prev' },
+          { role: 'user', content: 'next turn' },
+        ],
+      },
+    },
+    {
+      wire: 'openai-responses',
+      url: '/v1/responses',
+      body: {
+        model: 'gemini-4-neon',
+        stream: true,
+        user: 'resp-user-a',
+        safety_identifier: 'safe-resp-a',
+        prompt_cache_key: 'cache-key-resp',
+        metadata: { user_id: 'u_resp_a', session_id: 's_resp_a', machine_id: 'm_resp_a' },
+        input: [
+          { role: 'user', content: [{ type: 'input_text', text: 'hello responses' }] },
+          { role: 'assistant', content: [{ type: 'output_text', text: 'prev' }] },
+          { role: 'user', content: [{ type: 'input_text', text: 'next turn' }] },
+        ],
+      },
+    },
+  ]
+
+  for (const tc of cases) {
+    const calls = []
+    const deletedStickies = []
+    const switchCalls = []
+    let seq = 0
+    const runtime = {
+      async acquireNode(params) {
+        const excluded = new Set(params.excludeNodes || [])
+        const allowed = Array.isArray(params.allowedNodeKeys) ? params.allowedNodeKeys : []
+        const key = allowed.find((k) => !excluded.has(k))
+        if (!key) throw new Error('no node')
+        return {
+          lease_id: `nf-lease-${++seq}`,
+          lease_ttl_ms: 30_000,
+          resolved_pool_id: params.originPoolId || '__default_gemini__',
+          selected_node: { node_type: 'gemini_env', node_id: key.split(':').slice(1).join(':'), node_key: key },
+          explain: { affinity: { why: 'balanced' } },
+        }
+      },
+      async switchNode(body) {
+        switchCalls.push(structuredClone(body))
+        return this.acquireNode(body.next_attempt || {})
+      },
+      async deleteSticky(filter) {
+        deletedStickies.push(structuredClone(filter))
+        return { deleted: 1 }
+      },
+      async commitLease() {},
+      async releaseLease() {},
+    }
+    const directClient = {
+      async resolveTarget({ id }) {
+        return {
+          socketPath: '/tmp/mock-nf.sock',
+          token: 't'.repeat(32),
+          messagePath: `/internal/v1/accounts/${id}/messages`,
+          cancelPath: `/internal/v1/accounts/${id}/cancel`,
+          accountId: id,
+          capabilities: [...NATIVE_TUI_CAPABILITIES],
+          protocolCapabilities: {
+            internal_wire_protocols: ['raw', 'gemini', 'anthropic', 'openai-chat', 'openai-responses'],
+            provider_result_event: true,
+            acp_admission_v1: true,
+          },
+          ttlMs: 30_000,
+        }
+      },
+      async openDirectStream(target, opts) {
+        calls.push({ accountId: target.accountId, ...structuredClone(opts) })
+        if (target.accountId === ENV_A.id) {
+          const err = new Error('upstream 503 overloaded')
+          err.status = 503
+          err.upstreamStatus = 503
+          err.code = 'gemini_upstream_unavailable'
+          err.retryable = true
+          err.failoverable = true
+          return { ok: false, fallback: false, error: err }
+        }
+        const stream = new Readable({ read() {} })
+        stream.statusCode = 200
+        stream.headers = { 'content-type': 'text/event-stream; charset=utf-8' }
+        process.nextTick(() => {
+          stream.push(protocolSuccessSse(tc.wire, `ok-b-${tc.wire}`))
+          stream.push(null)
+        })
+        return { ok: true, res: stream }
+      },
+      async cancelDirectTurn() {
+        return true
+      },
+      invalidate() {},
+      close() {},
+    }
+
+    const stub = hostStub([ENV_A, ENV_B], async () => sseOk('unused'))
+    const scheduler = createGeminiScheduler({ ...stub, schedulerRuntime: runtime, directClient })
+    const handler = createGeminiPublicHandler({
+      scheduler,
+      getRoutingConfig: stub.getRoutingConfig,
+      readBody: async (req) => req.body,
+      json: (res, status, obj) => {
+        res.writeHead(status, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(obj))
+      },
+    })
+
+    const { req, res } = makeMockRouteExchange({
+      url: tc.url,
+      body: structuredClone(tc.body),
+      headers: {
+        'x-session-id': `sess-nf-${tc.wire}`,
+        'x-machine-id': 'machine-nf-old',
+        'x-kin-parent-session': 'parent-nf-old',
+        'user-agent': 'claude-code/2.1.0',
+        'x-codex-turn-metadata': 'turn-meta-old',
+        'x-codex-exclude-stream-fields': 'keep-fields',
+      },
+    })
+    await handler(req, res)
+
+    assert.equal(res.statusCode, 200, `${tc.wire} must fail over cleanly to ENV_B`)
+    assert.match(res.bodyText(), new RegExp(`ok-b-${tc.wire}`))
+    assert.equal(calls.length, 2, `${tc.wire} must attempt ENV_A then ENV_B`)
+
+    const callA = calls[0]
+    const callB = calls[1]
+    assert.equal(callA.accountId, ENV_A.id)
+    assert.equal(callB.accountId, ENV_B.id)
+    assert.match(callA.conversationId, /^cs_[a-f0-9]{24}$/)
+    assert.match(callB.conversationId, /^cs_[a-f0-9]{24}$/)
+    assert.notEqual(
+      callB.conversationId,
+      callA.conversationId,
+      `${tc.wire} must isolate conversation_id across accounts`,
+    )
+    assert.equal(callB.sessionReset, true, `${tc.wire} must set sessionReset on switched account`)
+    assert.notEqual(
+      callB.requestId.replace(/_a\d+$/, ''),
+      callA.requestId.replace(/_a\d+$/, ''),
+      `${tc.wire} must mint a fresh worker request_id base on account switch`,
+    )
+    assert.equal(callB.passthroughHeaders?.['x-codex-turn-metadata'], undefined)
+    assert.equal(callB.passthroughHeaders?.['x-codex-exclude-stream-fields'], 'keep-fields')
+
+    for (const forbidden of ['user', 'safety_identifier', 'prompt_cache_key', 'labels', 'session_id', 'metadata']) {
+      assert.equal(
+        forbidden in callB.bodyObj,
+        false,
+        `${tc.wire} switched payload must strip inbound feature field '${forbidden}'`,
+      )
+    }
+
+    assert.equal(switchCalls.length, 1, `${tc.wire} must invoke switchNode once`)
+    assert.equal(switchCalls[0].next_attempt?.machineId, null, `${tc.wire} switchNode must clear machineId`)
+    assert.equal(switchCalls[0].next_attempt?.parentSessionId, null, `${tc.wire} switchNode must clear parentSessionId`)
+    assert.equal(switchCalls[0].next_attempt?.sessionIdSource, 'failover_account_switch')
+    const expectedSessionId = tc.wire === 'anthropic' ? 'sess_old_a' : `sess-nf-${tc.wire}`
+    assert.ok(
+      deletedStickies.some((d) => d.scope_kind === 'session' && d.pool_id && d.session_id === expectedSessionId),
+      `${tc.wire} non-429 account switch must clear old session stickiness`,
+    )
+    if (tc.wire === 'gemini') {
+      assert.equal(callB.bodyObj.contents[1].parts[0].thoughtSignature, undefined)
+    }
+    if (tc.wire === 'anthropic') {
+      assert.equal(
+        callB.bodyObj.messages[1].content.some((b) => b.type === 'thinking' || b.type === 'redacted_thinking'),
+        false,
+        'anthropic switched payload must strip cross-account thinking blocks',
+      )
+    }
+  }
+
+  // Also verify non-429 failover on a channel that bypasses Antigravity canonicalizer (e.g. api_key / targetBodyFor):
+  // callA receives the caller metadata/cache fields, while callB must strip them via resetInboundRequestFeaturesForFailover.
+  const API_A = { ...OAUTH_ENV, id: 'env-api-nf-a', proxy_id: 'proxy-a', auth_method: 'api_key' }
+  const API_B = { ...OAUTH_ENV, id: 'env-api-nf-b', proxy_id: 'proxy-b', auth_method: 'api_key' }
+  const apiDispatches = []
+  const apiStub = hostStub([API_A, API_B], async (_op, payload) => {
+    apiDispatches.push(structuredClone(payload))
+    if (payload.id === API_A.id) {
+      return jsonInferError(503, { code: 'gemini_upstream_unavailable', message: 'api 503' })
+    }
+    return sseOk('ok-api-b')
+  })
+  apiStub.callHost = async (op, payload) => {
+    if (op === 'list') return { payload_state: 'installed', environments: [API_A, API_B] }
+    if (op === 'get') {
+      return { id: payload.id, proxy_id: payload.id === API_A.id ? 'proxy-a' : 'proxy-b', auth_method: 'api_key' }
+    }
+    if (op === 'infer-cancel') return { cancelled: true }
+    throw new Error(`unexpected op: ${op}`)
+  }
+  const apiScheduler = createGeminiScheduler(apiStub)
+  const apiTurn = await apiScheduler.stream({
+    model: 'gemini-4-neon',
+    stickyKey: 'key:api:non-429-failover',
+    inboundIdentity: { sessionId: 'sess-api-nf-1', sessionSource: 'explicit' },
+    apiKeyRecord: { id: 'key-api-nf', group_type: 'gemini' },
+    targetBodyFor: () => ({
+      user: 'api-user-a',
+      safety_identifier: 'api-safe-a',
+      prompt_cache_key: 'api-cache-a',
+      cachedContent: 'cachedContents/old-a',
+      labels: { origin: 'old-a' },
+      metadata: { user_id: 'u_api_a', session_id: 's_api_a', device_id: 'd_api_a', machine_id: 'm_api_a' },
+      contents: [{ role: 'user', parts: [{ text: 'hello api' }] }],
+    }),
+  })
+  assert.equal(apiTurn.text, 'ok-api-b')
+  assert.equal(apiDispatches.length, 2)
+  assert.equal(apiDispatches[0].body.metadata?.user_id, 'u_api_a', 'first attempt keeps initial payload before switch')
+  for (const forbidden of ['user', 'safety_identifier', 'prompt_cache_key', 'cachedContent', 'labels', 'metadata']) {
+    assert.equal(
+      forbidden in apiDispatches[1].body,
+      false,
+      `non-429 failover on api_key channel must strip '${forbidden}'`,
+    )
+  }
+})
+
+test('same-account transient 503 retry without failover does not clear session stickiness', async () => {
+  const deletedStickies = []
+  let calls = 0
+  const baseRuntime = makeMockGeminiRuntime()
+  const runtime = {
+    ...baseRuntime,
+    async deleteSticky(filter) {
+      deletedStickies.push(structuredClone(filter))
+      return { deleted: 1 }
+    },
+  }
+  const scheduler = createGeminiScheduler({
+    ...hostStub([OAUTH_ENV], async () => {
+      calls += 1
+      if (calls === 1) {
+        return jsonInferError(503, { code: 'gemini_upstream_unavailable', message: 'transient 503' })
+      }
+      return sseOk('same-account-ok')
+    }),
+    schedulerRuntime: runtime,
+    sameAccountRetryDelayMs: 0,
+  })
+
+  const turn = await scheduler.stream({
+    model: 'gemini-4-neon',
+    geminiBody: { contents: [{ role: 'user', parts: [{ text: 'retry same account' }] }] },
+    stickyKey: 'key:same-account:503',
+    inboundIdentity: { sessionId: 'sess-same-acct-503', sessionSource: 'explicit' },
+    apiKeyRecord: { id: 'key-same', group_type: 'gemini' },
+  })
+  assert.equal(turn.text, 'same-account-ok')
+  assert.equal(calls, 2)
+  assert.equal(deletedStickies.length, 0, 'same-account transient retry must not delete session stickiness')
 })

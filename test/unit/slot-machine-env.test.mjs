@@ -1,3 +1,4 @@
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -1395,43 +1396,52 @@ describe('PR #2472 review regressions & approved architectural invariants (M2/M4
   })
 
   it('M5: auto-generated pepper persists across DB reopen, differs across fresh installs, and env overrides', async () => {
-    const { closeDatabase, openDatabase } = await import('../../src/lib/db/database.mjs')
+    const { closeDatabaseAsync, openDatabaseAsync } = await import('../../src/lib/db/database.mjs')
     const { resolveMachineProfilePepper, resetCachedMachineProfilePepperForTest } = await import(
       '../../src/lib/identity/slot-machine-profile.mjs'
     )
     const prevEnv = process.env.KIN_MACHINE_PROFILE_PEPPER
     delete process.env.KIN_MACHINE_PROFILE_PEPPER
-    const dirA = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pepper-a-'))
-    const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pepper-b-'))
+    let fixtureA
+    let fixtureB
     try {
-      const dbA1 = openDatabase({ dbPath: path.join(dirA, 'a.sqlite') })
+      fixtureA = await openTestDatabase({ global: true })
+      const dbA1 = fixtureA.db
       const pA1 = resolveMachineProfilePepper({ db: dbA1 })
       assert.match(pA1, /^[0-9a-f]{64}$/)
-      closeDatabase()
+      await closeDatabaseAsync()
 
       // Reopen same DB -> identical persisted pepper
-      const dbA2 = openDatabase({ dbPath: path.join(dirA, 'a.sqlite') })
+      resetCachedMachineProfilePepperForTest()
+      const dbA2 = await openDatabaseAsync({
+        driver: 'postgres',
+        connectionString: fixtureA.schemaUrl,
+        enableAggregator: false,
+      })
+      assert.notEqual(dbA2, dbA1, 'reopen must create a new connection handle')
       const pA2 = resolveMachineProfilePepper({ db: dbA2 })
       assert.equal(pA2, pA1, 'auto-generated pepper must survive DB reopen')
-      closeDatabase()
+      await closeDatabaseAsync()
 
       // Fresh install DB -> distinct pepper
-      const dbB = openDatabase({ dbPath: path.join(dirB, 'b.sqlite') })
+      fixtureB = await openTestDatabase({ global: true })
+      const dbB = fixtureB.db
       const pB = resolveMachineProfilePepper({ db: dbB })
       assert.match(pB, /^[0-9a-f]{64}$/)
       assert.notEqual(pB, pA1, 'fresh install must generate a distinct pepper')
-      closeDatabase()
+      await closeDatabaseAsync()
 
       // Env var wins over DB
       process.env.KIN_MACHINE_PROFILE_PEPPER = 'operator-pinned-cluster-pepper'
       assert.equal(resolveMachineProfilePepper(), 'operator-pinned-cluster-pepper')
       resetCachedMachineProfilePepperForTest()
     } finally {
-      closeDatabase()
+      await closeDatabaseAsync()
       if (prevEnv === undefined) delete process.env.KIN_MACHINE_PROFILE_PEPPER
       else process.env.KIN_MACHINE_PROFILE_PEPPER = prevEnv
-      fs.rmSync(dirA, { recursive: true, force: true })
-      fs.rmSync(dirB, { recursive: true, force: true })
+      await fixtureB?.close()
+      await fixtureA?.close()
+      resetCachedMachineProfilePepperForTest()
     }
   })
 
@@ -1537,15 +1547,15 @@ describe('PR #2472 review regressions & approved architectural invariants (M2/M4
   })
 
   it('P2-1: SettingsRepo.setIfAbsent is first-writer-wins and resolveMachineProfilePepper caches per DB handle', async () => {
-    const { closeDatabase, openDatabase } = await import('../../src/lib/db/database.mjs')
     const { SettingsRepo } = await import('../../src/lib/db/repos/settings-repo.mjs')
     const { MACHINE_PROFILE_PEPPER_SETTINGS_KEY, resolveMachineProfilePepper, resetCachedMachineProfilePepperForTest } =
       await import('../../src/lib/identity/slot-machine-profile.mjs')
     const prevEnv = process.env.KIN_MACHINE_PROFILE_PEPPER
     delete process.env.KIN_MACHINE_PROFILE_PEPPER
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-pepper-race-'))
+    let fixture
     try {
-      const db = openDatabase({ dbPath: path.join(dir, 'race.sqlite') })
+      fixture = await openTestDatabase()
+      const { db } = fixture
       const repo1 = new SettingsRepo(db)
       const repo2 = new SettingsRepo(db)
       const firstVal = '11'.repeat(32)
@@ -1573,11 +1583,63 @@ describe('PR #2472 review regressions & approved architectural invariants (M2/M4
       assert.equal(resolveMachineProfilePepper({ db }), firstVal)
       assert.equal(prepareCalls, callsAfterFirst, 'cached DB pepper must not re-prepare SettingsRepo statements')
     } finally {
-      closeDatabase()
+      await fixture?.close()
       resetCachedMachineProfilePepperForTest()
       if (prevEnv === undefined) delete process.env.KIN_MACHINE_PROFILE_PEPPER
       else process.env.KIN_MACHINE_PROFILE_PEPPER = prevEnv
-      fs.rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  it('P1-1: createOutboundSlotSseRewriter flushes buffered tail BEFORE midstream event:error and emits zero trailing deltas in flush()', async () => {
+    const { createOutboundSlotSseRewriter } = await import('../../src/lib/protocol/slot-boundary.mjs')
+    const rewriter = createOutboundSlotSseRewriter({
+      profile: { tool_id_seed: 'seed-p1-1' },
+      cwdMapper: {
+        rewriteResponseObject() {},
+        createSseStreamRewriter() {
+          let buf = ''
+          return {
+            pushTextDelta(chunk) {
+              buf += chunk
+              return ''
+            },
+            flushTextDelta() {
+              const out = buf
+              buf = ''
+              return out
+            },
+            pushInputJsonDelta: (s) => s,
+            flushInputJsonDelta: () => '',
+          }
+        },
+      },
+      gitRewriter: null,
+    })
+    const emitted = []
+    for (const raw of [
+      'event: content_block_start',
+      `data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}`,
+      '',
+      'event: content_block_delta',
+      `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'held-cwd-tail' } })}`,
+      '',
+      'event: error',
+      `data: ${JSON.stringify({ type: 'error', error: { type: 'api_error', message: 'midstream drop' } })}`,
+      '',
+    ]) {
+      for (const out of rewriter.transformLine(raw)) emitted.push(out)
+    }
+    assert.deepEqual(rewriter.flush(), [], 'flush() after event:error must return []')
+
+    const payloads = emitted.filter((l) => l.startsWith('data: ')).map((l) => JSON.parse(l.slice(6)))
+    const errIdx = payloads.findIndex((p) => p.type === 'error')
+    assert.ok(errIdx > 0)
+    const beforeText = payloads
+      .slice(0, errIdx)
+      .filter((p) => p.type === 'content_block_delta')
+      .map((p) => p.delta?.text || '')
+      .join('')
+    assert.equal(beforeText, 'held-cwd-tail')
+    assert.equal(payloads.slice(errIdx + 1).filter((p) => p.type === 'content_block_delta').length, 0)
   })
 })

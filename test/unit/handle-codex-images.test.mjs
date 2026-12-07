@@ -1,3 +1,4 @@
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { test, before, after, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -7,7 +8,6 @@ import { fileURLToPath } from 'node:url'
 import { Readable } from 'node:stream'
 import { handleCodexImages } from '../../src/lib/protocol/handle-codex.mjs'
 import { CODEX_IMAGE_EDITS_URL, CODEX_IMAGE_GENERATIONS_URL } from '../../src/lib/protocol/codex-models.mjs'
-import { openDatabase, closeDatabase } from '../../src/lib/db/database.mjs'
 import { loadGptModelPolicy, saveGptModelPolicy } from '../../src/lib/protocol/gpt-model-policy.mjs'
 import { readBody } from '../../src/lib/http/respond.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
@@ -128,14 +128,15 @@ async function images({ kind = 'generations', body, headers = {}, ops = {} } = {
   return { res, logBag, stats }
 }
 
-beforeEach(() => {
-  openDatabase({ dbPath: ':memory:' })
+let testDb
+beforeEach(async () => {
+  testDb = await openTestDatabase({ prefix: 'codex_images', global: true })
   loadGptModelPolicy({ force: true })
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-images-'))
 })
 
-afterEach(() => {
-  closeDatabase()
+afterEach(async () => {
+  await testDb.close()
   loadGptModelPolicy({ force: true })
   fs.rmSync(root, { recursive: true, force: true })
 })
@@ -468,12 +469,18 @@ test('images parks explicit 401/403 revocation, handles org disable, and rewrite
     seen.push(id)
     return responses[idx] || upstream(200, { created: 1, data: [] })
   }
-  const { res } = await images({ ops: { fetchImpl } })
-  assert.equal(res.statusCode, 200)
-  assert.equal(seen.length, 4)
+  const first = await images({ ops: { fetchImpl } })
+  assert.equal(first.res.statusCode, 403)
+  assert.equal(seen.length, 3, 'one request respects the three-account cap')
   assert.equal(getVm(root, seen[0]).unschedulable?.reason, 'oauth_revoked')
   assert.equal(getVm(root, seen[1]).unschedulable?.reason, 'oauth_revoked')
   assert.equal(getVm(root, seen[2]).unschedulable?.reason, 'organization_disabled')
+
+  // A later request can recover on the remaining account; revoked accounts stay parked.
+  const recovered = await images({ ops: { fetchImpl } })
+  assert.equal(recovered.res.statusCode, 200)
+  assert.equal(seen.length, 4)
+  assert.equal(new Set(seen).size, 4)
 
   // Reset to a single 503 slot to test client 503->429 rewrite vs master panelDiagnostics=true
   for (const id of ['vm-1', 'vm-2', 'vm-3', 'vm-4']) {
@@ -521,4 +528,91 @@ test('images parks explicit 401/403 revocation, handles org disable, and rewrite
     schedulerRuntime: sharedSchedulerRuntime,
   })
   assert.equal(diagRes.statusCode, 503)
+})
+
+test('images routes generations and edits via ABI 2 shared ops, preserves Free-plan exclusion and parks 401 reauth_required', async (t) => {
+  const http = await import('node:http')
+  const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'k-ci-'))
+  const socketPath = path.join(sockDir, 'shared.sock')
+  const token = 'tok-shared-images'
+  t.after(() => fs.rmSync(sockDir, { recursive: true, force: true }))
+
+  writeGptVm('vm-free', { plan: 'free' })
+  writeGptVm('vm-plus-1', { account: { chatgpt_plan_type: 'plus' } })
+  writeGptVm('vm-plus-2', { account: { chatgpt_plan_type: 'plus' } })
+
+  const calls = []
+  let failFirstReauth = false
+  const server = http.createServer((req, res) => {
+    let raw = ''
+    req.on('data', (c) => {
+      raw += c
+    })
+    req.on('end', () => {
+      assert.equal(req.headers['x-kin-internal-token'], token)
+      const body = raw ? JSON.parse(raw) : {}
+      const parts = req.url.split('/')
+      const ref = parts[4]
+      const op = parts[6]
+      calls.push({ ref, op, body })
+      if (failFirstReauth && calls.length === 1) {
+        res.writeHead(401, { 'content-type': 'application/json', 'x-kin-upstream-sent': '1' })
+        res.end(JSON.stringify({ error: { code: 'reauth_required', message: 'revoked' } }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json', 'x-kin-upstream-sent': '1' })
+      res.end(JSON.stringify({ created: 1, data: [{ b64_json: 'aGk=' }], usage: USAGE }))
+    })
+  })
+  await new Promise((resolve) => server.listen(socketPath, resolve))
+  t.after(() => {
+    server.closeAllConnections?.()
+    return new Promise((resolve) => server.close(resolve))
+  })
+
+  const sharedOps = {
+    ensureCodexKernel: async (exec) => ({
+      ok: true,
+      mode: 'shared',
+      socketPath,
+      token,
+      accountRef: exec.vmId,
+      envGeneration: 3,
+    }),
+    refresh: async () => assert.fail('ABI 2 shared images must never call Node refresh'),
+  }
+
+  // 1. Generations -> ops/images_generate, never picks vm-free
+  const gen = await images({
+    headers: { 'x-codex-image-turn-id': 'img-sh-1', 'x-codex-turn-metadata': '{"turn_id":"t-img"}' },
+    ops: sharedOps,
+  })
+  assert.equal(gen.res.statusCode, 200)
+  assert.equal(calls.length, 1)
+  assert.notEqual(calls[0].ref, 'vm-free')
+  assert.equal(calls[0].op, 'images_generate')
+  assert.equal(calls[0].body.env_generation, 3)
+  assert.equal(calls[0].body.headers['x-codex-image-turn-id'], 'img-sh-1')
+  assert.deepEqual(gen.logBag.image_usage, USAGE)
+
+  // 2. Edits -> ops/images_edit
+  calls.length = 0
+  const edit = await images({
+    kind: 'edits',
+    body: { model: 'gpt-image-2.5-sunburst', prompt: 'night', images: [{ image_url: 'data:image/png;base64,AA==' }] },
+    ops: sharedOps,
+  })
+  assert.equal(edit.res.statusCode, 200)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].op, 'images_edit')
+
+  // 3. 401 reauth_required parks first slot and fails over to second paid slot
+  calls.length = 0
+  failFirstReauth = true
+  const recovered = await images({ ops: sharedOps })
+  assert.equal(recovered.res.statusCode, 200)
+  assert.equal(calls.length, 2)
+  assert.notEqual(calls[0].ref, calls[1].ref)
+  assert.notEqual(calls[1].ref, 'vm-free')
+  assert.equal(getVm(root, calls[0].ref).unschedulable?.reason, 'oauth_revoked')
 })

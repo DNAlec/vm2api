@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Link } from '@tanstack/react-router'
+import type { PoolStrategy } from '@/types/panel-routing'
 import {
   ArrowRightLeft,
   Armchair,
@@ -28,6 +29,10 @@ import {
   FAILOVER_DEFAULTS,
   POOL_DEFAULTS,
   effectiveSeatCap,
+  normalizeModeBBuilderProfile,
+  normalizeModeBMaxBuilders,
+  normalizePoolStrategy,
+  type ModeBBuilderProfile,
 } from './routing-draft'
 import {
   ChipGroup,
@@ -51,13 +56,29 @@ type PoolPaneProps = {
   pendingCards?: Partial<Record<'strategy' | 'seats' | 'queue', boolean>>
 }
 
+const MODE_B_BUILDER_PROFILE_OPTIONS: readonly {
+  value: ModeBBuilderProfile
+  label: string
+}[] = [
+  { value: 'auto', label: '自动（按宿主 CPU/内存压力动态调整）' },
+  { value: 'eco', label: '节能单路（固定 1 路，最低内存）' },
+  { value: 'balanced', label: '均衡（最高 3 路，承压回退单路）' },
+  { value: 'performance', label: '高性能多路（积极多路，临界回退）' },
+]
+
 function numOf(source: Obj, key: string, fallback: number): number {
   const n = Number(source[key] ?? fallback)
   return Number.isFinite(n) ? n : fallback
 }
 
+const STRATEGY_LABEL: Record<PoolStrategy, string> = {
+  balanced: '平衡',
+  fill: '填充',
+  cache_first: '缓存优先',
+}
+
 const STRATEGIES: {
-  id: 'balanced' | 'fill'
+  id: PoolStrategy
   title: string
   desc: string
   demo: number[]
@@ -66,16 +87,23 @@ const STRATEGIES: {
   {
     id: 'balanced',
     title: '平衡',
-    desc: '新设备先去占用比例最低的 VM，负载摊平，单台额度消耗慢。',
+    desc: '同优先级内按权重加权平滑分摊负载，单台额度消耗更均匀。',
     demo: [2, 1, 3],
     next: 1,
   },
   {
     id: 'fill',
     title: '填充',
-    desc: '新设备先去占用比例最高、还没满的 VM，集中用满少数几台，其它保持空闲。',
+    desc: '同优先级内优先按高权重填满热槽位，再启用下一台，减少空闲唤醒。',
     demo: [4, 3, 1],
     next: 1,
+  },
+  {
+    id: 'cache_first',
+    title: '缓存优先',
+    desc: '同优先级内优先复用本机/会话热缓存槽位，未命中再按权重平滑分配。',
+    demo: [3, 2, 1],
+    next: 0,
   },
 ]
 
@@ -83,14 +111,14 @@ function StrategyCards({
   value,
   onChange,
 }: {
-  value: 'balanced' | 'fill'
-  onChange: (next: 'balanced' | 'fill') => void
+  value: PoolStrategy
+  onChange: (next: PoolStrategy) => void
 }) {
   return (
     <div
       role='radiogroup'
       aria-label='开席策略'
-      className='grid gap-3 sm:grid-cols-2'
+      className='grid gap-3 sm:grid-cols-3'
     >
       {STRATEGIES.map((strategy) => {
         const selected = strategy.id === value
@@ -298,7 +326,7 @@ export function PoolPane({
   pending = false,
   pendingCards,
 }: PoolPaneProps) {
-  const strategy = pool.strategy === 'fill' ? 'fill' : 'balanced'
+  const strategy = normalizePoolStrategy(pool.strategy)
   const resetPriority = pool.reset_priority !== false
   const physicalSlots = Math.min(
     SEAT_CAP_MAX,
@@ -335,21 +363,34 @@ export function PoolPane({
   }, [open])
 
   const begin = (kind: PoolDialog) => {
+    const accountCap = Math.min(
+      3,
+      Math.max(
+        1,
+        numOf(
+          failover,
+          'max_accounts_per_request',
+          FAILOVER_DEFAULTS.max_accounts_per_request
+        ) || FAILOVER_DEFAULTS.max_accounts_per_request
+      )
+    )
+    const maxSwitchesAllowed = Math.max(0, accountCap - 1)
+    const rawSwitches = Math.max(
+      0,
+      Math.floor(
+        numOf(
+          failover,
+          'max_account_switches',
+          FAILOVER_DEFAULTS.max_account_switches
+        )
+      )
+    )
     setDrafts({
       pool: { ...pool },
       failover: {
         ...failover,
-        max_accounts_per_request: Math.min(
-          3,
-          Math.max(
-            1,
-            numOf(
-              failover,
-              'max_accounts_per_request',
-              FAILOVER_DEFAULTS.max_accounts_per_request
-            ) || FAILOVER_DEFAULTS.max_accounts_per_request
-          )
-        ),
+        max_accounts_per_request: accountCap,
+        max_account_switches: Math.min(rawSwitches, maxSwitchesAllowed),
       },
       inference: { ...inference },
     })
@@ -378,6 +419,12 @@ export function PoolPane({
       onInferenceChange({
         session_slots: inferenceDraft.session_slots,
         prewarm_enabled: inferenceDraft.prewarm_enabled === true,
+        mode_b_builder_profile: normalizeModeBBuilderProfile(
+          inferenceDraft.mode_b_builder_profile
+        ),
+        mode_b_max_builders: normalizeModeBMaxBuilders(
+          inferenceDraft.mode_b_max_builders
+        ),
       })
       onPoolChange({
         max_primary_sessions: poolDraft.max_primary_sessions ?? null,
@@ -411,6 +458,18 @@ export function PoolPane({
   const poolDraft = drafts.pool
   const failoverDraft = drafts.failover
   const inferenceDraft = drafts.inference
+  const draftAccountCap = Math.min(
+    3,
+    Math.max(
+      1,
+      numOf(
+        failoverDraft,
+        'max_accounts_per_request',
+        FAILOVER_DEFAULTS.max_accounts_per_request
+      )
+    )
+  )
+  const draftMaxSwitchesCap = Math.max(0, draftAccountCap - 1)
   const dialogTitle =
     open === 'strategy'
       ? '开席策略'
@@ -427,8 +486,8 @@ export function PoolPane({
         <SummaryButton
           icon={Layers}
           title='分配策略'
-          value={`${strategy === 'fill' ? '填充' : '平衡'}${resetPriority ? ' · 临近重置优先' : ''}`}
-          desc='Claude 新 session 开席的优先顺序'
+          value={`${STRATEGY_LABEL[strategy]}${resetPriority ? ' · 临近重置优先' : ''}`}
+          desc='Anthropic 主池调度策略（同时作为 OpenAI 未单独覆盖时的回退）'
           pending={pendingCards ? !!pendingCards.strategy : pending}
           disabled={saving}
           buttonRef={(node) => {
@@ -511,7 +570,7 @@ export function PoolPane({
             {open === 'strategy' ? (
               <>
                 <StrategyCards
-                  value={poolDraft.strategy === 'fill' ? 'fill' : 'balanced'}
+                  value={normalizePoolStrategy(poolDraft.strategy)}
                   onChange={(next) => updateDraft('pool', { strategy: next })}
                 />
                 <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
@@ -614,6 +673,61 @@ export function PoolPane({
                     }
                   />
                 </div>
+                <div className='flex flex-wrap items-center justify-between gap-3 rounded-md border px-3 py-2.5'>
+                  <div className='min-w-44 flex-1'>
+                    <Label htmlFor='crag-mode-b-builder-profile'>
+                      CRAG Mode B Builder 并发策略
+                    </Label>
+                    <p className='text-xs leading-5 text-muted-foreground'>
+                      默认自动按宿主机 CPU/内存压力动态调整匿名 Builder
+                      并发并在承压时回退单路；保存后写入各 Claude 槽 kernel.json
+                      并在内核空闲时生效。
+                    </p>
+                  </div>
+                  <select
+                    id='crag-mode-b-builder-profile'
+                    aria-label='CRAG Mode B Builder 并发策略'
+                    className='max-w-full rounded-md border bg-background px-2 py-1.5 text-sm'
+                    value={normalizeModeBBuilderProfile(
+                      inferenceDraft.mode_b_builder_profile
+                    )}
+                    onChange={(event) =>
+                      updateDraft('inference', {
+                        mode_b_builder_profile: normalizeModeBBuilderProfile(
+                          event.target.value
+                        ),
+                      })
+                    }
+                  >
+                    {MODE_B_BUILDER_PROFILE_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className='flex flex-wrap items-center justify-between gap-3 rounded-md border px-3 py-2.5'>
+                  <div className='min-w-44 flex-1'>
+                    <Label>CRAG Mode B 最大 Builder 并发上限</Label>
+                    <p className='text-xs leading-5 text-muted-foreground'>
+                      可选 1–20
+                      硬上限；留空则由上方策略结合宿主机核数与压力自动决定。
+                    </p>
+                  </div>
+                  <FamilyLimitSelect
+                    label='CRAG Mode B 最大 Builder 并发上限'
+                    min={1}
+                    emptyText='跟随策略自动调整'
+                    value={normalizeModeBMaxBuilders(
+                      inferenceDraft.mode_b_max_builders
+                    )}
+                    onChange={(value) =>
+                      updateDraft('inference', {
+                        mode_b_max_builders: normalizeModeBMaxBuilders(value),
+                      })
+                    }
+                  />
+                </div>
               </>
             ) : null}
             {open === 'queue' ? (
@@ -640,11 +754,11 @@ export function PoolPane({
                     POOL_DEFAULTS.fallback_wait_timeout_ms
                   )}
                   min={1000}
-                  max={120000}
+                  max={300000}
                   step={1000}
                   format={fmtDuration}
                   fallback={POOL_DEFAULTS.fallback_wait_timeout_ms}
-                  presets={[10000, 30000, 60000, 120000]}
+                  presets={[10000, 30000, 60000, 120000, 300000]}
                   onChange={(value) =>
                     updateDraft('pool', {
                       fallback_wait_timeout_ms: value,
@@ -806,36 +920,59 @@ export function PoolPane({
                 <StepperSetting
                   id='failover-accounts'
                   label='单请求账号总数'
-                  desc='包含首号，最多 3 个；达到上限后直接返回最后一次错误，不再尝试新账号。'
-                  value={numOf(
-                    failoverDraft,
-                    'max_accounts_per_request',
-                    FAILOVER_DEFAULTS.max_accounts_per_request
-                  )}
+                  desc='包含首号，最多 3 个（Web 权威总上限，统一约束 Claude VM / API / Codex 池）；达到上限直接返回最后一次错误，不再尝试新账号。'
+                  value={draftAccountCap}
                   min={1}
                   max={3}
                   unit='个'
                   fallback={FAILOVER_DEFAULTS.max_accounts_per_request}
-                  onChange={(value) =>
-                    updateDraft('failover', { max_accounts_per_request: value })
-                  }
+                  onChange={(value) => {
+                    const nextCap = Math.min(3, Math.max(1, value))
+                    const nextSwitchCap = Math.max(0, nextCap - 1)
+                    const currentSwitches = Math.max(
+                      0,
+                      Math.floor(
+                        numOf(
+                          failoverDraft,
+                          'max_account_switches',
+                          FAILOVER_DEFAULTS.max_account_switches
+                        )
+                      )
+                    )
+                    updateDraft('failover', {
+                      max_accounts_per_request: nextCap,
+                      max_account_switches: Math.min(
+                        currentSwitches,
+                        nextSwitchCap
+                      ),
+                    })
+                  }}
                 />
                 <StepperSetting
                   id='failover-switches'
                   label='切号上限'
-                  desc='严格限制切号次数，同时受上方账号总数限制。上游拒答拦截直接返回，不切号。'
-                  value={numOf(
-                    failoverDraft,
-                    'max_account_switches',
-                    FAILOVER_DEFAULTS.max_account_switches
+                  desc='最多切号次数（不含首号，受上方「单请求账号总数 − 1」封顶）；上游 400 与拒答拦截直接返回，不切号。'
+                  value={Math.min(
+                    Math.max(
+                      0,
+                      numOf(
+                        failoverDraft,
+                        'max_account_switches',
+                        draftMaxSwitchesCap
+                      )
+                    ),
+                    draftMaxSwitchesCap
                   )}
                   min={0}
-                  max={50}
+                  max={draftMaxSwitchesCap}
                   unit='次'
-                  fallback={FAILOVER_DEFAULTS.max_account_switches}
+                  fallback={draftMaxSwitchesCap}
                   onChange={(value) =>
                     updateDraft('failover', {
-                      max_account_switches: value,
+                      max_account_switches: Math.min(
+                        Math.max(0, value),
+                        draftMaxSwitchesCap
+                      ),
                     })
                   }
                 />

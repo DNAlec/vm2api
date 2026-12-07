@@ -43,7 +43,7 @@ test('CLI hop normalizes markers added after a caller 5m marker', () => {
     ['5m', '5m', '5m'],
   )
 })
-test('saved entrypoint overrides stale slot and caller UAs on both outbound boundaries', () => {
+test('saved entrypoint preserves the slot CLI version and uses the current default when absent on both boundaries', () => {
   const body = { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hello' }] }
   const routing = { compatibility: { cc_entrypoint: 'cli' } }
   const identity = { userAgent: 'claude-cli/2.1.321 (external, sdk-cli)' }
@@ -54,7 +54,8 @@ test('saved entrypoint overrides stale slot and caller UAs on both outbound boun
       const envelope = prepareOutboundEnvelope({ canonicalBody: body, identity: slotIdentity, reqHeaders, routing })
       const worker = finalizeWorkerPayload({ body, identity: slotIdentity, reqHeaders, routing })
       for (const outbound of [envelope, worker]) {
-        assert.equal(outbound.headers['user-agent'], `claude-cli/2.1.321 (external, ${entrypoint})`)
+        const version = slotIdentity.userAgent ? '2.1.321' : '2.1.337'
+        assert.equal(outbound.headers['user-agent'], `claude-cli/${version} (external, ${entrypoint})`)
         assert.equal(outbound.headers['x-stainless-lang'], 'js')
       }
     }
@@ -121,6 +122,12 @@ function completeOfficialHeaders(headers, sessionId) {
   }
 }
 
+const OFFICIAL_CORE_TOOLS = [
+  { name: 'Bash', input_schema: { type: 'object' } },
+  { name: 'Read', input_schema: { type: 'object' } },
+  { name: 'Edit', input_schema: { type: 'object' } },
+]
+
 test('vm connectivity inbound matches probe Claude Code shape', () => {
   const sessionId = '11111111-1111-4111-8111-111111111111'
   const { inbound, headers } = buildVmTestInbound({
@@ -134,7 +141,13 @@ test('vm connectivity inbound matches probe Claude Code shape', () => {
   assert.equal(inbound.system, CRS_OFFICIAL_SYSTEM)
   // Probe headers intentionally omit anthropic-beta/browser-access so strict verifier fails closed unless complete.
   assert.equal(isOfficialClaudeCodeTraffic(headers, inbound), false)
-  assert.equal(isOfficialClaudeCodeTraffic(completeOfficialHeaders(headers, sessionId), inbound), true)
+  assert.equal(
+    isOfficialClaudeCodeTraffic(completeOfficialHeaders(headers, sessionId), {
+      ...inbound,
+      tools: OFFICIAL_CORE_TOOLS,
+    }),
+    true,
+  )
 })
 
 test('spoofed CLI UA + user_id on test14 messages is third-party, not official CC', () => {
@@ -268,8 +281,9 @@ test('rewritten vm-test inbound stays official Claude Code, not third-party', ()
     rewrite: true,
   })
   const fullHeaders = completeOfficialHeaders(headers, sessionId)
-  assert.equal(isOfficialClaudeCodeTraffic(fullHeaders, inbound), true)
-  assert.equal(classifyClient(fullHeaders, inbound), 'claude_code_official')
+  const fullInbound = { ...inbound, tools: OFFICIAL_CORE_TOOLS }
+  assert.equal(isOfficialClaudeCodeTraffic(fullHeaders, fullInbound), true)
+  assert.equal(classifyClient(fullHeaders, fullInbound), 'claude_code_official')
   assert.equal(inbound.system.length, 4)
   assert.equal(inbound.system[0].text, CRS_OFFICIAL_SYSTEM)
   const out = prepareOutboundAttempt({

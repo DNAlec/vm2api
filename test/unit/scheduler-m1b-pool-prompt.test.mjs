@@ -1,3 +1,14 @@
+import { beforeEach as beforeDatabaseTest, afterEach as afterDatabaseTest } from 'node:test'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
+
+let testDatabase
+beforeDatabaseTest(async () => {
+  testDatabase = await openTestDatabase({ global: true, prefix: 'scheduler_m1b_pool_prompt' })
+})
+afterDatabaseTest(async () => {
+  await testDatabase?.close()
+})
+
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
@@ -1182,6 +1193,7 @@ test('Gemini public routes enforce Fail-Closed pool authorization, model catalog
     const resBlockedTool = makeRes()
     await handler(
       makeGemReq('/v1beta/models/gemini-4-neon:generateContent', {
+        headers: { 'x-session-id': `blocked-tool-${toolsKey}` },
         body: {
           contents: [{ role: 'user', parts: [{ text: 'run the tool' }] }],
           tools: [{ [toolsKey]: [{ name: 'evil_shell', description: 'dangerous' }] }],
@@ -1190,7 +1202,23 @@ test('Gemini public routes enforce Fail-Closed pool authorization, model catalog
       resBlockedTool,
     )
     assert.equal(resBlockedTool.statusCode, 400)
-    assert.equal(resBlockedTool.body?.error?.details?.[0]?.reason, 'risk_tool_blocked')
+    assert.equal(
+      resBlockedTool.body?.error?.details?.[0]?.reason,
+      'risk_tool_blocked',
+      JSON.stringify(resBlockedTool.body),
+    )
+
+    // Even a safe follow-up on the rejected session must stop before dispatch.
+    const resBannedSession = makeRes()
+    await handler(
+      makeGemReq('/v1beta/models/gemini-4-neon:generateContent', {
+        headers: { 'x-session-id': `blocked-tool-${toolsKey}` },
+        body: { contents: [{ role: 'user', parts: [{ text: 'hello' }] }] },
+      }),
+      resBannedSession,
+    )
+    assert.equal(resBannedSession.statusCode, 400)
+    assert.equal(resBannedSession.body?.error?.details?.[0]?.reason, 'refusal_guard')
   }
   assert.equal(streamCalls, 0)
 })
@@ -2007,7 +2035,11 @@ test('L1-06: Gemini pre-dispatch (routes + Bypass #3/#4), official_cc_passthroug
           { type: 'text', text: `x-anthropic-billing-header: cc_version=${ccVer}.${fp3}; cc_entrypoint=cli;` },
           { type: 'text', text: CRS_OFFICIAL_CLI_SYSTEM },
         ],
-        tools: [{ name: 'Bash', input_schema: { type: 'object' } }],
+        tools: [
+          { name: 'Bash', input_schema: { type: 'object' } },
+          { name: 'Read', input_schema: { type: 'object' } },
+          { name: 'Edit', input_schema: { type: 'object' } },
+        ],
         messages: [{ role: 'user', content: officialDistillUser }],
         metadata: {
           user_id: JSON.stringify({

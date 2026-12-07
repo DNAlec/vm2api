@@ -1,22 +1,18 @@
 /**
- * Off-main-thread read pool for panel scans (supports both SQLite and PostgreSQL).
+ * Off-main-thread PostgreSQL read pool for panel scans.
  *
- * - SQLite mode: spawns read-only `sqlite-worker.mjs` threads so heavy scans
- *   never stall SSE or HTTP handling on the main thread.
- * - PostgreSQL mode: `readAll()` executes directly on the native async `pg.Pool`;
- *   `usageRead()` runs in `pg-read-worker.mjs` threads sharing `pg-sync-worker`'s
- *   async connection pool, keeping the event loop completely non-blocking.
+ * `readAll()` executes directly on the native async `pg.Pool`;
+ * `usageRead()` runs in `pg-read-worker.mjs` threads sharing `pg-sync-worker`'s
+ * async connection pool, keeping the event loop completely non-blocking.
  */
 import { availableParallelism } from 'node:os'
 import { Worker } from 'node:worker_threads'
 import { sanitizePgParams, translateSqliteToPg } from './pg/sql-compat.mjs'
 
-const sqliteWorkerUrl = new URL('./sqlite-worker.mjs', import.meta.url)
 const pgReadWorkerUrl = new URL('./pg/pg-read-worker.mjs', import.meta.url)
 const READERS = Math.max(1, Math.min(4, availableParallelism() - 1))
 
-let mode = null // 'sqlite' | 'postgres' | null
-let file = null
+let mode = null // 'postgres' | null
 let pgPoolRef = null
 let readers = []
 let ready = null
@@ -27,18 +23,6 @@ const pending = new Map()
 
 export function usagePoolEnabled() {
   return readers.length > 0
-}
-
-export function startSqlitePool(dbPath) {
-  if (!dbPath) return Promise.resolve()
-  if (mode === 'sqlite' && file === dbPath && ready) return ready
-  stopSqlitePool()
-  mode = 'sqlite'
-  file = dbPath
-  readers = Array.from({ length: READERS }, () => spawnSqliteWorker(dbPath))
-  ready = Promise.all(readers.map((worker) => worker.opened))
-  ready.catch((err) => console.warn('[sqlite-pool]', err?.message || err))
-  return ready
 }
 
 export function startPgReadPool(pgSyncDb, pgPool) {
@@ -57,7 +41,6 @@ export function stopSqlitePool() {
   const dying = readers
   readers = []
   mode = null
-  file = null
   pgPoolRef = null
   ready = null
   rr = 0
@@ -75,7 +58,7 @@ export async function usageRead({ kind, method, args = [], mutedErrorClasses = [
   return call(worker, { kind, method, args, mutedErrorClasses })
 }
 
-/** Read-only SQL. Runs natively async on pg.Pool in PG mode, or on a query_only SQLite worker. */
+/** Read-only SQL. Runs natively async on pg.Pool when available, or on a pg-read-worker thread. */
 export async function readAll(sql, params = []) {
   if (mode === 'postgres' && pgPoolRef) {
     const translated = translateSqliteToPg(sql)
@@ -111,17 +94,6 @@ function attachWorkerHandlers(worker, settle) {
   worker.on('exit', (code) => {
     if (code !== 0) failWorker(worker, new Error(`db reader worker exited ${code}`))
   })
-}
-
-function spawnSqliteWorker(dbPath) {
-  const worker = new Worker(sqliteWorkerUrl, { workerData: { path: dbPath } })
-  worker.unref()
-  let settle
-  const opened = new Promise((resolve, reject) => {
-    settle = { resolve, reject }
-  })
-  attachWorkerHandlers(worker, settle)
-  return { worker, opened }
 }
 
 function spawnPgReadWorker(port) {

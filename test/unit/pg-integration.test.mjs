@@ -32,29 +32,13 @@ import { readAll, usagePoolEnabled, usageRead } from '../../src/lib/db/sqlite-po
 import { enqueueWrite, flushWrites } from '../../src/lib/db/write-behind.mjs'
 import { buildPgToolInvocation } from '../../src/lib/admin/backup-core.mjs'
 import { MultiTierCacheClient, getCacheRuntime } from '../../src/lib/cache/index.mjs'
+import { readPoolRows } from '../../scripts/verify-oauth-egress.mjs'
+import { getTestPgUrl, withPgTestSchema } from '../lib/pg-test-db.mjs'
 
-const PG_URL = process.env.VM2API_TEST_PG_URL || ''
+const PG_URL = getTestPgUrl()
 
 async function withTestSchema(baseUrl, fn) {
-  const schema = `vm2api_it_${Date.now()}_${Math.floor(Math.random() * 1e6)}`
-  const admin = new pg.Client({ connectionString: baseUrl })
-  await admin.connect()
-  await admin.query(`CREATE SCHEMA "${schema}"`)
-  await admin.end()
-
-  const u = new URL(baseUrl)
-  u.searchParams.set('options', `-c search_path=${schema}`)
-  const schemaUrl = u.toString()
-
-  try {
-    await fn(schemaUrl, schema)
-  } finally {
-    await closeDatabaseAsync()
-    const cleanup = new pg.Client({ connectionString: baseUrl })
-    await cleanup.connect()
-    await cleanup.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
-    await cleanup.end()
-  }
+  return withPgTestSchema(fn, { baseUrl, prefix: 'vm2api_it' })
 }
 
 test('PostgreSQL end-to-end engine, repos, read pool, metrics, aggregation, and cache', { skip: !PG_URL }, async () => {
@@ -522,4 +506,277 @@ test('applyPgMigrations detects and rebuilds an INVALID concurrent index left by
       fs.rmSync(tmpMigDir, { recursive: true, force: true })
     }
   })
+})
+
+test('PostgreSQL active sessions: scheduler history follows outbound changes and respects tenant scope', {
+  skip: !PG_URL,
+}, async () => {
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    const pool = new pg.Pool({ connectionString: schemaUrl, max: 3 })
+    try {
+      await applyPgMigrations(pool)
+      const now = Date.now()
+      const iso = (ago) => new Date(now - ago).toISOString()
+      const rows = [
+        // [ago, scheduler_session_id, outbound_session_id, has_tools, user_id, api_key_id]
+        [20 * 60_000, 'sched-history', 'out-a', 1, 'u1', 'k1'],
+        [10 * 60_000, 'sched-history', 'out-a', 1, 'u1', 'k1'],
+        [60_000, 'sched-history', 'out-b', 0, 'u1', 'k1'],
+        [50_000, 'new-sched', 'new-out', 0, 'u1', 'k1'],
+        [20 * 60_000, 'shared-sched', 'other-out', 1, 'u2', 'k2'],
+        [40_000, 'shared-sched', 'my-out', 0, 'u1', 'k1'],
+      ]
+      for (const [i, [ago, schedulerId, outbound, hasTools, userId, keyId]] of rows.entries()) {
+        await pool.query(
+          `INSERT INTO usage_logs (id, request_id, created_at, scheduler_session_id, outbound_session_id, has_tools, user_id, api_key_id, status)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 200)`,
+          [`log_sched_${i}`, `req_sched_${i}`, iso(ago), schedulerId, outbound, hasTools, userId, keyId],
+        )
+      }
+      const view = new UsageLogsView(null)
+      const all = await view._activeSessionsPgAsync(pool, { now })
+      assert.equal(all.total, 3)
+      assert.equal(all.oneOffTotal, 1)
+      assert.deepEqual(
+        all.rows.map((r) => [r.sid, r.one_off]),
+        [
+          ['my-out', 0],
+          ['new-out', 1],
+          ['out-b', 0],
+        ],
+      )
+      for (const ownerKeyIds of [[], ['k1']]) {
+        const { sql, params } = view._buildActiveSessionsSql({
+          sinceIso: iso(5 * 60_000),
+          ownerId: 'u1',
+          ownerKeyIds,
+          pg: true,
+        })
+        const owned = (await pool.query(sql, [...params, 50])).rows
+        assert.equal(Number(owned[0]._one_off_total), 2)
+        assert.deepEqual(
+          owned.map((r) => [r.sid, r.one_off]),
+          [
+            ['my-out', 1],
+            ['new-out', 1],
+            ['out-b', 0],
+          ],
+        )
+      }
+    } finally {
+      await pool.end()
+    }
+  })
+})
+
+test('PostgreSQL active sessions: one-off needs no history before the window, rows stay newest first', {
+  skip: !PG_URL,
+}, async () => {
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    const pool = new pg.Pool({ connectionString: schemaUrl, max: 3 })
+    try {
+      await applyPgMigrations(pool)
+      const now = Date.now()
+      const iso = (ago) => new Date(now - ago).toISOString()
+      const min = 60_000
+      const rows = [
+        // [ago, session_id, outbound_session_id, has_tools, api_key_id]
+        [20 * min, 'conv-cs', 'out-a', 1, 'k1'],
+        [10 * min, 'conv-cs', 'out-b', 1, 'k1'],
+        [1 * min, 'conv-cs', 'out-c', 0, 'k1'],
+        [12 * min, null, 'conv-out', 1, 'k1'],
+        [50_000, null, 'conv-out', 0, 'k1'],
+        [15 * min, '第三方', 'conv-3p', 0, 'k1'],
+        [40_000, '第三方', 'conv-3p', 0, 'k1'],
+        [30_000, null, 'side-1', 0, 'k1'],
+        [9 * min, 'other-conv', 'side-2', 1, 'k1'],
+        [20_000, null, 'side-2', 0, 'k1'],
+      ]
+      for (const [i, [ago, sessionId, outbound, hasTools, keyId]] of rows.entries()) {
+        await pool.query(
+          `INSERT INTO usage_logs (id, request_id, created_at, session_id, outbound_session_id, has_tools, api_key_id, status)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, 200)`,
+          [`log_os_${i}`, `req_os_${i}`, iso(ago), sessionId, outbound, hasTools, keyId],
+        )
+      }
+      const expected = [
+        ['side-2', 1],
+        ['side-1', 1],
+        ['conv-3p', 0],
+        ['conv-out', 0],
+        ['conv-cs', 0],
+      ]
+      const view = new UsageLogsView(null)
+      const all = await view._activeSessionsPgAsync(pool, { now })
+      assert.equal(all.total, 5)
+      assert.equal(all.oneOffTotal, 2)
+      assert.deepEqual(
+        all.rows.map((r) => [r.sid, r.one_off]),
+        expected,
+      )
+      const top2 = await view._activeSessionsPgAsync(pool, { now, limit: 2 })
+      assert.deepEqual(
+        top2.rows.map((r) => r.sid),
+        ['side-2', 'side-1'],
+      )
+
+      // Tenant UNION branch numbers its placeholders differently; the window start is still $1.
+      const { sql, params } = view._buildActiveSessionsSql({
+        sinceIso: iso(5 * min),
+        ownerId: 'u-none',
+        ownerKeyIds: ['k1'],
+        pg: true,
+      })
+      const owned = (await pool.query(sql, [...params, 50])).rows
+      assert.equal(Number(owned[0]._total), 5)
+      assert.equal(Number(owned[0]._one_off_total), 2)
+      assert.deepEqual(
+        owned.map((r) => [r.sid, r.one_off]),
+        expected,
+      )
+
+      // Another tenant's older rows under the same keys are not this tenant's history.
+      await pool.query(
+        `INSERT INTO usage_logs (id, request_id, created_at, session_id, outbound_session_id, has_tools, api_key_id, user_id, status)
+         VALUES ('log_os_x', 'req_os_x', $1, NULL, 'side-1', 1, 'k2', 'u-other', 200)`,
+        [iso(20 * min)],
+      )
+      assert.equal(Number((await pool.query(sql, [...params, 50])).rows[0]._one_off_total), 2)
+      for (const ownerKeyIds of [[], ['k2']]) {
+        const other = view._buildActiveSessionsSql({
+          sinceIso: iso(5 * min),
+          ownerId: 'u-other',
+          ownerKeyIds,
+          pg: true,
+        })
+        assert.equal((await pool.query(other.sql, [...other.params, 50])).rows.length, 0)
+      }
+      assert.equal((await view._activeSessionsPgAsync(pool, { now })).oneOffTotal, 1)
+    } finally {
+      await pool.end()
+    }
+  })
+})
+
+test('applyPgMigrations enforces lock_timeout and retries on 55P03 without blocking indefinitely', {
+  skip: !PG_URL,
+}, async (t) => {
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-pg-lock-'))
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+    fs.writeFileSync(path.join(tmpDir, '001_base.sql'), 'CREATE TABLE lock_test_tbl (id TEXT PRIMARY KEY);\n')
+
+    const pool = new pg.Pool({ connectionString: schemaUrl, max: 4 })
+    try {
+      await applyPgMigrations(pool, { migrationsDir: tmpDir })
+      fs.writeFileSync(
+        path.join(tmpDir, '002_add_col.sql'),
+        "ALTER TABLE lock_test_tbl ADD COLUMN note TEXT NOT NULL DEFAULT 'ok';\n",
+      )
+
+      // Hold an ACCESS SHARE lock in another transaction long enough to force 55P03 on ALTER TABLE.
+      const blocker = await pool.connect()
+      await blocker.query('BEGIN')
+      await blocker.query('SELECT * FROM lock_test_tbl')
+      try {
+        await assert.rejects(
+          () =>
+            applyPgMigrations(pool, {
+              migrationsDir: tmpDir,
+              lockTimeoutMs: 120,
+              maxLockRetries: 1,
+              lockRetryDelayMs: 50,
+            }),
+          /lock timeout/i,
+        )
+      } finally {
+        await blocker.query('ROLLBACK')
+        blocker.release()
+      }
+
+      // Now hold the lock briefly and release mid-retry so applyPgMigrations recovers cleanly on retry.
+      const briefBlocker = await pool.connect()
+      await briefBlocker.query('BEGIN')
+      await briefBlocker.query('SELECT * FROM lock_test_tbl')
+      let briefReleased = false
+      const releaseBrief = () => {
+        if (briefReleased) return Promise.resolve()
+        briefReleased = true
+        return briefBlocker
+          .query('ROLLBACK')
+          .catch(() => {})
+          .finally(() => briefBlocker.release())
+      }
+      const releaseTimer = setTimeout(() => {
+        void releaseBrief()
+      }, 220)
+      try {
+        const applied = await applyPgMigrations(pool, {
+          migrationsDir: tmpDir,
+          lockTimeoutMs: 120,
+          maxLockRetries: 5,
+          lockRetryDelayMs: 80,
+        })
+        assert.deepEqual(applied, ['002_add_col.sql'])
+      } finally {
+        clearTimeout(releaseTimer)
+        await releaseBrief()
+      }
+    } finally {
+      await pool.end()
+    }
+  })
+})
+
+test('verify-oauth-egress readPoolRows queries PostgreSQL proxies table instead of returning null', {
+  skip: !PG_URL,
+}, async (t) => {
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-oauth-egress-pg-'))
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
+    const pool = new pg.Pool({ connectionString: schemaUrl, max: 2 })
+    try {
+      await applyPgMigrations(pool)
+      await pool.query(
+        `INSERT INTO proxies (id, name, protocol, host, port, username, password, status, enabled, bound_vm_id)
+         VALUES ('px-pg-1', 'pg-exit', 'socks5', '10.0.0.5', 1080, 'u', 'p', 'ok', 1, 'vm-10')`,
+      )
+      const rows = await readPoolRows({
+        root: tmpDir,
+        env: { VM2API_DB_DRIVER: 'postgres', DATABASE_URL: schemaUrl },
+      })
+      assert.ok(Array.isArray(rows))
+      assert.equal(rows.length, 1)
+      assert.equal(rows[0].id, 'px-pg-1')
+      assert.equal(rows[0].bound_vm_id, 'vm-10')
+    } finally {
+      await pool.end()
+    }
+  })
+})
+
+test('Phase 3 fail-closed: resolveDbDriver and openDatabase/openDatabaseAsync reject SQLite runtime', async () => {
+  const { resolveDbDriver } = await import('../../src/lib/db/pg/config.mjs')
+  const { openDatabase } = await import('../../src/lib/db/database.mjs')
+  await closeDatabaseAsync().catch(() => {})
+
+  assert.equal(resolveDbDriver({ env: {} }), 'postgres')
+  assert.equal(resolveDbDriver({ driver: 'auto', env: {} }), 'postgres')
+  assert.equal(resolveDbDriver({ driver: 'postgres', env: {} }), 'postgres')
+  assert.throws(
+    () => resolveDbDriver({ driver: 'sqlite', env: {} }),
+    (err) => err?.code === 'sqlite_removed' && /SQLite runtime was removed/i.test(err.message),
+  )
+  assert.throws(
+    () => resolveDbDriver({ env: { VM2API_DB_DRIVER: 'sqlite3' } }),
+    (err) => err?.code === 'sqlite_removed',
+  )
+  await assert.rejects(
+    () => openDatabaseAsync({ driver: 'sqlite' }),
+    (err) => err?.code === 'sqlite_removed',
+  )
+  assert.throws(
+    () => openDatabase(),
+    (err) => err?.code === 'sqlite_removed',
+  )
 })

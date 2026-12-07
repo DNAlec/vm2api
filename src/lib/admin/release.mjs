@@ -9,6 +9,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { getDbEngine } from '../db/database.mjs'
 import { toHostPath } from '../vm/host-path.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -19,6 +20,8 @@ const UPGRADE_SCRIPT = fs.readFileSync(path.join(MODULE_PROJECT, 'scripts', 'pan
 export const GITHUB_REPO = 'dofastted/vm2api'
 export const INSTALL_SCRIPT_URL = `https://raw.githubusercontent.com/${GITHUB_REPO}/main/deploy/install.sh`
 export const DOCKER_SOCK = '/var/run/docker.sock'
+export const PG_ONLY_MIN_VERSION = '2.0.0'
+export const SQLITE_LAST_TAG = 'v1.5.160'
 
 const DEFAULT_CACHE_MS = 5 * 60 * 1000
 const GITHUB_TIMEOUT_MS = 8000
@@ -41,7 +44,7 @@ export function readLocalVersion(root = projectRoot()) {
       const raw = fs.readFileSync(file, 'utf8')
       if (file.endsWith('package.json')) {
         const ver = JSON.parse(raw).version
-        if (ver) return normalizeVersion(ver) || '0.0.0'
+        if (ver) return normalizeLocalVersion(ver) || '0.0.0'
         continue
       }
       const ver = raw.trim()
@@ -110,8 +113,17 @@ export function compareSemver(a, b) {
   return 0
 }
 
+// Local fork builds retain the upstream base for display and upgrade comparisons.
+// External release targets still use the strict parseReleaseTag/normalizeTag path.
+function normalizeLocalVersion(value) {
+  const localVersion = String(value || '')
+    .trim()
+    .replace(/^(v?\d+\.\d+\.\d+)-nekocloud\.\d+$/, '$1')
+  return normalizeVersion(localVersion)
+}
+
 function parseSemver(value) {
-  const n = normalizeVersion(value)
+  const n = normalizeLocalVersion(value)
   const parts = n.split('.').map((x) => Number.parseInt(x, 10))
   return [parts[0] || 0, parts[1] || 0, parts[2] || 0]
 }
@@ -188,7 +200,7 @@ export function loadChangelog(root = projectRoot()) {
 }
 
 export function changelogSince(entries, currentVersion) {
-  const current = normalizeVersion(currentVersion)
+  const current = normalizeLocalVersion(currentVersion)
   return (entries || []).filter((entry) => {
     if (!entry?.version || entry.version === 'unreleased') return false
     return compareSemver(entry.version, current) > 0
@@ -199,6 +211,33 @@ export function upgradeCommand(target) {
   const tag = normalizeTag(target)
   const flag = tag ? ` --version ${tag}` : ''
   return `curl -sSL ${INSTALL_SCRIPT_URL} | sudo bash -s -- upgrade${flag}`
+}
+
+export function migratePgUpgradeCommand(target) {
+  const tag = normalizeTag(target)
+  const flag = tag ? ` --version ${tag}` : ''
+  return `curl -sSL ${INSTALL_SCRIPT_URL} | sudo bash -s -- upgrade --migrate-pg${flag}`
+}
+
+export function keepSqliteUpgradeCommand() {
+  return `curl -sSL ${INSTALL_SCRIPT_URL} | sudo bash -s -- upgrade --keep-sqlite`
+}
+
+export function resolvePgOnlyMinVersion(env = process.env) {
+  const raw = normalizeVersion(env?.VM2API_PG_ONLY_MIN_VERSION || '')
+  return raw || PG_ONLY_MIN_VERSION
+}
+
+export function resolveSqliteLastTag(env = process.env) {
+  const raw = normalizeTag(env?.VM2API_SQLITE_LAST_TAG || '')
+  return raw || SQLITE_LAST_TAG
+}
+
+export function requiresPgMigrationForTarget(target, dbEngine = getDbEngine(), env = process.env) {
+  const normalizedTarget = normalizeVersion(target)
+  if (!normalizedTarget) return false
+  if (String(dbEngine || '').toLowerCase() !== 'sqlite') return false
+  return compareSemver(normalizedTarget, resolvePgOnlyMinVersion(env)) >= 0
 }
 
 export function githubApiHeaders(accept = 'application/vnd.github+json') {
@@ -281,7 +320,16 @@ export function clearReleaseCache() {
   releaseCache.error = null
 }
 
-export async function buildUpdateStatus({ projectRoot: root, currentVersion, upgrade, fetchImpl, now, cacheMs } = {}) {
+export async function buildUpdateStatus({
+  projectRoot: root,
+  currentVersion,
+  upgrade,
+  dbEngine = getDbEngine(),
+  env = process.env,
+  fetchImpl,
+  now,
+  cacheMs,
+} = {}) {
   const project = projectRoot(root)
   const current = currentVersion || readLocalVersion(project)
   const entries = loadChangelog(project)
@@ -290,9 +338,13 @@ export async function buildUpdateStatus({ projectRoot: root, currentVersion, upg
   const newer = changelogSince(entries, current)
   const updateAvailable = latest ? compareSemver(latest, current) > 0 : null
   const needsWrap = newer.some((entry) => entry.needs_wrap_cli_sync)
+  const normalizedEngine = String(dbEngine || 'sqlite').toLowerCase()
+  const pgOnlyMin = resolvePgOnlyMinVersion(env)
+  const sqliteLastTag = resolveSqliteLastTag(env)
+  const pgMigrationRequired = Boolean(latest && requiresPgMigrationForTarget(latest, normalizedEngine, env))
   return {
     current,
-    current_tag: normalizeTag(current),
+    current_tag: normalizeTag(normalizeLocalVersion(current)),
     latest,
     latest_tag: latest ? normalizeTag(latest) : null,
     update_available: updateAvailable,
@@ -303,7 +355,15 @@ export async function buildUpdateStatus({ projectRoot: root, currentVersion, upg
     notes: remote.release?.notes || newer[0]?.title || '',
     changelog: newer,
     needs_wrap_cli_sync: needsWrap,
-    upgrade_command: upgradeCommand(updateAvailable ? latest : ''),
+    db_engine: normalizedEngine,
+    pg_migration_required: pgMigrationRequired,
+    pg_only_min_version: pgOnlyMin,
+    sqlite_last_tag: sqliteLastTag,
+    upgrade_command: pgMigrationRequired
+      ? migratePgUpgradeCommand(updateAvailable ? latest : '')
+      : upgradeCommand(updateAvailable ? latest : ''),
+    migrate_pg_command: migratePgUpgradeCommand(updateAvailable ? latest : ''),
+    keep_sqlite_command: keepSqliteUpgradeCommand(),
     check_command: `sudo bash ${hostRoot(root)}/deploy/install.sh check`,
     repo: GITHUB_REPO,
     source_error: remote.error,
@@ -430,6 +490,7 @@ export async function startHostUpgrade({
   confirm = false,
   version,
   arch = process.arch,
+  dbEngine = getDbEngine(),
   dockerBin = which('docker'),
   sock = DOCKER_SOCK,
   containerized,
@@ -459,7 +520,15 @@ export async function startHostUpgrade({
       error: { message: `版本后缀 -${requested.arch} 与控制面架构 ${hostArch} 不符`, code: 'arch_mismatch' },
     }
   }
-  const status = await buildUpdateStatus({ projectRoot: root, currentVersion, fetchImpl, now })
+  const effectiveEnv = env || process.env
+  const status = await buildUpdateStatus({
+    projectRoot: root,
+    currentVersion,
+    dbEngine,
+    env: effectiveEnv,
+    fetchImpl,
+    now,
+  })
   if (!requested && status.source_error) {
     return {
       status: 502,
@@ -473,10 +542,27 @@ export async function startHostUpgrade({
       error: { message: '无效版本', code: 'invalid_version' },
     }
   }
-  const command = upgradeCommand(target)
+  const needsPgMigration = requiresPgMigrationForTarget(target, dbEngine, effectiveEnv)
+  const command = needsPgMigration ? migratePgUpgradeCommand(target) : upgradeCommand(target)
   if (!confirm) {
     return {
       status: 200,
+      data: { ...status, started: false, target, command },
+    }
+  }
+  if (needsPgMigration) {
+    const sqliteLastTag = resolveSqliteLastTag(effectiveEnv)
+    const keepCommand = keepSqliteUpgradeCommand()
+    return {
+      status: 409,
+      error: {
+        message: `目标版本 ${target} 仅支持 PostgreSQL 18 + Redis 8，当前控制面仍运行在 SQLite。请在宿主机执行一键迁移升级，或锁定在 ${sqliteLastTag} 保持 SQLite。`,
+        code: 'pg_migration_required',
+        target,
+        sqlite_last_tag: sqliteLastTag,
+        command,
+        keep_sqlite_command: keepCommand,
+      },
       data: { ...status, started: false, target, command },
     }
   }
