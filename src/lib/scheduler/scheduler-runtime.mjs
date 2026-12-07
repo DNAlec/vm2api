@@ -385,7 +385,7 @@ export function classifyErrorClass({
   if (
     st === 401 ||
     st === 403 ||
-    /auth_error|authentication|unauthorized|permission_denied|oauth_required|verification_required|location_unsupported/.test(
+    /auth_error|authentication|unauthorized|permission_denied|oauth_required|verification_required|location_unsupported|credential_refresh_failed|oauth_refresh_failed|refresh_failed|invalid_refresh_token|credential_required/.test(
       sig,
     )
   ) {

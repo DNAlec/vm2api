@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- 移除只作用于旧有状态 StickyRouter 的 fork 竞态补丁，恢复上游实现；生产仍使用无状态路由，保留 PostgreSQL 测试适配。
+- 采用上游修复：清除未被运行时使用的 Gemini 账号故障冷却配置、纠正 usage 隐藏与每日新会话限制说明，并补齐 CRAGGemini 预览的一次性使用权及月度扩展展示。
+- 修正商品预览将固定套餐误按自定义扩展计价的问题，按实际 SKU 展示应付金额、可购买状态和续费说明。
+- 将凭证刷新失败归为认证错误，使账号切换正确上报冷却，同时保留本地可恢复账号资格错误的分类。
+- 明确协商 `x-vm2api-usage-link: 1` 的 HTTP 请求经 Node 通道处理，避免启用 Rust 数据面后丢失用量关联。审查范围与验证记录见 [定制清理记录](docs/reviews/cleanup-obsolete-customizations.md)。
+
 ## 2.0.2-nekocloud.1 — 2026-12-07
 
 - 合并上游 `v2.0.2`（`bf567ca0473c98db8859f52efe999176872d9f1f`）。运行数据库改为 PostgreSQL 18，SQLite 仅用于离线迁移；重复的提示词、工具转换和 Rust 调度实现采用上游。

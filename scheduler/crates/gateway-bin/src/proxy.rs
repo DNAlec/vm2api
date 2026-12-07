@@ -201,6 +201,15 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         return proxy_websocket_upgrade(&state, req, inflight).await;
     }
 
+    // Usage-link metadata is implemented by Node; Rust must not consume these requests.
+    // Node joins duplicate header values, so only a single exact `1` negotiates it.
+    let mut usage_link_values = req.headers().get_all("x-vm2api-usage-link").iter();
+    if usage_link_values.next().is_some_and(|value| value == "1")
+        && usage_link_values.next().is_none()
+    {
+        return proxy_http_streaming(&state, req, inflight).await;
+    }
+
     // 5. `/v1/messages` & `/messages` dataplane dispatch according to `KIN_RUST_DATAPLANE_MODE`
     if method == Method::POST && (path == "/v1/messages" || path == "/messages") {
         match state.dataplane_mode {

@@ -434,10 +434,6 @@ export class StickyRouter {
     this._resetKeys = new Map() // key -> expiresAtMs (explicit reset tombstones forcing generation >= 2)
     this._resetAllBeforeMs = 0
     this._pendingPgWrites = new Set()
-    this._pgWritesByKey = new Map()
-    this._pgWriteBarrier = null
-    this._readTokens = new Map()
-    this._readEpoch = 0
     this._statsCache = null
     this._statsRefreshPromises = null
     this._stmtLatestByDevice = null
@@ -451,7 +447,7 @@ export class StickyRouter {
     this._prepareAuxStatements()
     const resolvedPg = this._resolvePgPool()
     if (resolvedPg && typeof resolvedPg.query === 'function') {
-      this._queuePgWrite(null, () => this._dropAliasKeysPgAsync(resolvedPg))
+      this._trackPgWrite(this._dropAliasKeysPgAsync(resolvedPg))
     } else {
       this.repo.dropAliasKeys()
     }
@@ -489,55 +485,6 @@ export class StickyRouter {
         this._pendingPgWrites.delete(p)
       })
     this._pendingPgWrites.add(p)
-    return p
-  }
-
-  _queuePgWrite(key, write) {
-    // A pool can execute older snapshots after newer ones. Serialize each key;
-    // predicates with unknown keys fence earlier and later writes across keys.
-    const before = [this._pgWriteBarrier]
-    if (key === null) before.push(...this._pgWritesByKey.values())
-    else before.push(this._pgWritesByKey.get(key))
-    const result = Promise.all(before).then(write)
-    const settled = this._trackPgWrite(result)
-    if (key === null) this._pgWriteBarrier = settled
-    else this._pgWritesByKey.set(key, settled)
-    void settled.then(() => {
-      if (key === null) {
-        if (this._pgWriteBarrier === settled) this._pgWriteBarrier = null
-      } else if (this._pgWritesByKey.get(key) === settled) {
-        this._pgWritesByKey.delete(key)
-      }
-    })
-    return result
-  }
-
-  _invalidateReads(key = null) {
-    this._readEpoch += 1
-    if (key === null) this._readTokens.clear()
-    else this._readTokens.delete(key)
-  }
-
-  _beginRead(key) {
-    let token = this._readTokens.get(key)
-    if (!token) {
-      token = { readers: 0 }
-      this._readTokens.set(key, token)
-    }
-    token.readers += 1
-    return token
-  }
-
-  _endRead(key, token) {
-    token.readers -= 1
-    if (!token.readers && this._readTokens.get(key) === token) this._readTokens.delete(key)
-  }
-
-  _currentBinding(key) {
-    const entry = this._l1.get(key)?.ent
-    return this.config.enabled && entry && (!entry.expires_at || Date.now() <= Number(entry.expires_at))
-      ? this._formatBinding(key, entry)
-      : null
   }
 
   /** Wait for all in-flight async PG sticky write-backs to finish (graceful shutdown & tests). */
@@ -700,7 +647,6 @@ export class StickyRouter {
 
   /** Kept for API compat + post-restore hook (state lives in DB). */
   reload() {
-    this._invalidateReads()
     this._l1.clear()
     this._l1Neg.clear()
     this._latestByDevice.clear()
@@ -711,7 +657,6 @@ export class StickyRouter {
    * Re-bind to a fresh DB connection (after backup restore).
    */
   rebind(db) {
-    this._invalidateReads()
     if (this.stateless) return
     this.db = db
     this.repo = new StickyRepo(db)
@@ -840,25 +785,18 @@ export class StickyRouter {
     const pgPool = this._resolvePgPool()
     if (pgPool && typeof pgPool.query === 'function') {
       // Non-blocking PG backfill of _latestByDevice; never block main thread with PgSyncDb
-      const readEpoch = this._readEpoch
-      void Promise.all([...this._pendingPgWrites])
-        .then(
-          () =>
-            readEpoch === this._readEpoch &&
-            pgPool.query(
-              `SELECT key, device_id, bound_at, expires_at
+      void pgPool
+        .query(
+          `SELECT key, device_id, bound_at, expires_at
            FROM sticky_sessions
            WHERE device_id = $1 AND expires_at > $2 AND bound_at >= $3
            ORDER BY bound_at DESC
            LIMIT 50`,
-              [device, now, now - withinMs],
-            ),
+          [device, now, now - withinMs],
         )
         .then((res) => {
-          if (readEpoch !== this._readEpoch) return
           for (const row of res?.rows || []) {
             const key = String(row.key || '')
-            if (this._isL1Neg(key)) continue
             if (!key.startsWith(prefix)) continue
             const rest = key.slice(prefix.length)
             if (!rest || /^(fam:|ch:|dev:|envelope$|login$)/.test(rest)) continue
@@ -1063,48 +1001,37 @@ export class StickyRouter {
       }
     }
 
-    if (this._isL1Neg(key, now)) return null
-    const token = this._beginRead(key)
-    const current = () => this._readTokens.get(key) === token
-    try {
-      await Promise.all([this._pgWritesByKey.get(key), this._pgWriteBarrier])
-      if (!current() || this._isL1Neg(key, Date.now())) return this._currentBinding(key)
-      if (hasRedis) {
-        const fromRedis = await cache.concurrency.getSticky(this._redisStickyKey(key), {
-          renewTtlMs: STICKY_REDIS_TTL_MS,
-        })
-        if (!current()) return this._currentBinding(key)
-        if (fromRedis && typeof fromRedis === 'object' && fromRedis.account_id && fromRedis.vm_id) {
-          if (!fromRedis.expires_at || now <= Number(fromRedis.expires_at)) {
-            this._putL1(key, fromRedis, now)
-            return this._formatBinding(key, fromRedis)
-          }
+    if (hasRedis) {
+      const fromRedis = await cache.concurrency.getSticky(this._redisStickyKey(key), {
+        renewTtlMs: STICKY_REDIS_TTL_MS,
+      })
+      if (fromRedis && typeof fromRedis === 'object' && fromRedis.account_id && fromRedis.vm_id) {
+        if (!fromRedis.expires_at || now <= Number(fromRedis.expires_at)) {
+          this._putL1(key, fromRedis, now)
+          return this._formatBinding(key, fromRedis)
         }
       }
-
-      const pgPool = this._resolvePgPool()
-      if (pgPool && typeof pgPool.query === 'function') {
-        const fromPg = await this._getFromPgAsync(pgPool, key)
-        if (!current()) return this._currentBinding(key)
-        if (fromPg && (!fromPg.expires_at || now <= Number(fromPg.expires_at))) {
-          this._putL1(key, fromPg, now)
-          if (hasRedis) {
-            const ttlMs = Math.min(
-              STICKY_REDIS_TTL_MS,
-              Math.max(1_000, Number(fromPg.expires_at || now + STICKY_REDIS_TTL_MS) - now),
-            )
-            cache.concurrency.setSticky(this._redisStickyKey(key), fromPg, { ttlMs }).catch(() => {})
-          }
-          return this._formatBinding(key, fromPg)
-        }
-        this._putL1Neg(key, now)
-        return null
-      }
-
-      return this.resolve(key)
-    } finally {
-      this._endRead(key, token)
     }
+
+    const pgPool = this._resolvePgPool()
+    if (pgPool && typeof pgPool.query === 'function') {
+      const fromPg = await this._getFromPgAsync(pgPool, key)
+      if (fromPg && (!fromPg.expires_at || now <= Number(fromPg.expires_at))) {
+        this._putL1(key, fromPg, now)
+        if (hasRedis) {
+          const ttlMs = Math.min(
+            STICKY_REDIS_TTL_MS,
+            Math.max(1_000, Number(fromPg.expires_at || now + STICKY_REDIS_TTL_MS) - now),
+          )
+          cache.concurrency.setSticky(this._redisStickyKey(key), fromPg, { ttlMs }).catch(() => {})
+        }
+        return this._formatBinding(key, fromPg)
+      }
+      this._putL1Neg(key, now)
+      return null
+    }
+
+    return this.resolve(key)
   }
 
   /**
@@ -1121,73 +1048,62 @@ export class StickyRouter {
     const unique = [...new Set(keys.filter((k) => k && !this._l1.has(k) && !this._isL1Neg(k, now)))]
     if (!unique.length) return
 
-    const tokens = new Map(unique.map((key) => [key, this._beginRead(key)]))
-    const current = (key) => this._readTokens.get(key) === tokens.get(key)
-    try {
-      await Promise.all([this._pgWriteBarrier, ...unique.map((key) => this._pgWritesByKey.get(key))])
-      let misses = unique.filter((key) => current(key) && !this._isL1Neg(key, Date.now()))
-      if (hasRedis) {
-        const redisResults = await Promise.all(
-          misses.map(async (k) => {
-            try {
-              const ent = await cache.concurrency.getSticky(this._redisStickyKey(k), {
-                renewTtlMs: STICKY_REDIS_TTL_MS,
-              })
-              return { k, ent }
-            } catch {
-              return { k, ent: null }
-            }
-          }),
-        )
-        misses = []
-        for (const { k, ent } of redisResults) {
-          if (!current(k)) continue
-          if (
-            ent &&
-            typeof ent === 'object' &&
-            ent.account_id &&
-            ent.vm_id &&
-            (!ent.expires_at || now <= Number(ent.expires_at))
-          ) {
-            this._putL1(k, ent, now)
-          } else {
-            misses.push(k)
+    let misses = unique
+    if (hasRedis) {
+      const redisResults = await Promise.all(
+        unique.map(async (k) => {
+          try {
+            const ent = await cache.concurrency.getSticky(this._redisStickyKey(k), {
+              renewTtlMs: STICKY_REDIS_TTL_MS,
+            })
+            return { k, ent }
+          } catch {
+            return { k, ent: null }
           }
+        }),
+      )
+      misses = []
+      for (const { k, ent } of redisResults) {
+        if (
+          ent &&
+          typeof ent === 'object' &&
+          ent.account_id &&
+          ent.vm_id &&
+          (!ent.expires_at || now <= Number(ent.expires_at))
+        ) {
+          this._putL1(k, ent, now)
+        } else {
+          misses.push(k)
         }
       }
+    }
 
-      if (!misses.length) return
-      if (pgPool && typeof pgPool.query === 'function') {
-        const fromPg = await this._getManyFromPgAsync(pgPool, misses)
-        for (const k of misses) {
-          if (!current(k)) continue
-          const ent = fromPg.get(k)
-          if (ent && (!ent.expires_at || now <= Number(ent.expires_at))) {
-            this._putL1(k, ent, now)
-            if (hasRedis) {
-              const ttlMs = Math.min(
-                STICKY_REDIS_TTL_MS,
-                Math.max(1_000, Number(ent.expires_at || now + STICKY_REDIS_TTL_MS) - now),
-              )
-              cache.concurrency.setSticky(this._redisStickyKey(k), ent, { ttlMs }).catch(() => {})
-            }
-          } else {
-            this._putL1Neg(k, now)
-          }
-        }
-        return
-      }
+    if (!misses.length) return
+    if (pgPool && typeof pgPool.query === 'function') {
+      const fromPg = await this._getManyFromPgAsync(pgPool, misses)
       for (const k of misses) {
-        if (!current(k)) continue
-        this.resolve(k)
+        const ent = fromPg.get(k)
+        if (ent && (!ent.expires_at || now <= Number(ent.expires_at))) {
+          this._putL1(k, ent, now)
+          if (hasRedis) {
+            const ttlMs = Math.min(
+              STICKY_REDIS_TTL_MS,
+              Math.max(1_000, Number(ent.expires_at || now + STICKY_REDIS_TTL_MS) - now),
+            )
+            cache.concurrency.setSticky(this._redisStickyKey(k), ent, { ttlMs }).catch(() => {})
+          }
+        } else {
+          this._putL1Neg(k, now)
+        }
       }
-    } finally {
-      for (const [key, token] of tokens) this._endRead(key, token)
+      return
+    }
+    for (const k of misses) {
+      this.resolve(k)
     }
   }
 
   _persistUpsert(key, entry) {
-    this._invalidateReads(key)
     const cache = getCacheRuntime()
     if (cache?.client?.hasRedis) {
       const ttlMs = Math.min(STICKY_REDIS_TTL_MS, Math.max(1_000, (Number(entry.expires_at) || 0) - Date.now()))
@@ -1197,7 +1113,7 @@ export class StickyRouter {
     const pgPool = this._resolvePgPool()
     if (pgPool && typeof pgPool.query === 'function') {
       const snapshot = { ...entry }
-      this._queuePgWrite(key, () => this._upsertPgAsync(pgPool, key, snapshot))
+      this._trackPgWrite(this._upsertPgAsync(pgPool, key, snapshot))
       return
     }
     if (this._shouldWriteBehind()) {
@@ -1382,7 +1298,6 @@ export class StickyRouter {
   /** @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode. */
   unbind(key) {
     if (this.stateless || !key) return
-    this._invalidateReads(key)
     this._l1.delete(key)
     this._putL1Neg(key)
     for (const [mk, rec] of this._latestByDevice) {
@@ -1394,7 +1309,7 @@ export class StickyRouter {
     }
     const pgPool = this._resolvePgPool()
     if (pgPool && typeof pgPool.query === 'function') {
-      this._queuePgWrite(key, () => pgPool.query('DELETE FROM sticky_sessions WHERE key = $1', [key]))
+      this._trackPgWrite(pgPool.query('DELETE FROM sticky_sessions WHERE key = $1', [key]))
       return
     }
     if (this._shouldWriteBehind()) {
@@ -1407,7 +1322,6 @@ export class StickyRouter {
   /** @deprecated (legacy; planned removal after v1.5.150) Short-circuited in stateless mode. */
   unbindByAccount({ accountId = null, vmId = null } = {}) {
     if (this.stateless || (!accountId && !vmId)) return 0
-    this._invalidateReads()
     const keysToDelete = new Set()
     for (const [k, { ent }] of this._l1) {
       if ((accountId && ent?.account_id === accountId) || (vmId && ent?.vm_id === vmId)) {
@@ -1428,7 +1342,7 @@ export class StickyRouter {
           cache.concurrency.delSticky(this._redisStickyKey(k)).catch(() => {})
         }
       }
-      this._queuePgWrite(null, () =>
+      this._trackPgWrite(
         pgPool
           .query('DELETE FROM sticky_sessions WHERE account_id = $1 OR vm_id = $2 RETURNING key', [
             accountId || '',
@@ -1437,7 +1351,7 @@ export class StickyRouter {
           .then((res) => {
             if (!hasRedis) return
             for (const row of res?.rows || []) {
-              if (row?.key && !keysToDelete.has(row.key) && !this._l1.has(row.key)) {
+              if (row?.key && !keysToDelete.has(row.key)) {
                 this._putL1Neg(row.key)
                 cache.concurrency.delSticky(this._redisStickyKey(row.key)).catch(() => {})
               }
@@ -1499,7 +1413,6 @@ export class StickyRouter {
    */
   async deleteByFilter(filter = {}) {
     if (this.stateless) return { deleted: 0 }
-    this._invalidateReads()
     const allowAll = Boolean(filter.allowAll || filter.all)
     const scopeKind = filter.scope_kind || filter.scopeKind || null
     const identityId = filter.identity_id || filter.identityId || null
@@ -1531,9 +1444,9 @@ export class StickyRouter {
       }
       const pgPool = this._resolvePgPool()
       if (pgPool && typeof pgPool.query === 'function') {
-        const res = await this._queuePgWrite(null, () => pgPool.query('DELETE FROM sticky_sessions RETURNING key'))
+        const res = await pgPool.query('DELETE FROM sticky_sessions RETURNING key')
         for (const row of res?.rows || []) {
-          if (row?.key && !this._l1.has(row.key)) {
+          if (row?.key) {
             this._putL1Neg(row.key)
             this._markKeyReset(row.key, now)
             if (hasRedis) cache.concurrency.delSticky(this._redisStickyKey(row.key)).catch(() => {})
@@ -1636,19 +1549,16 @@ export class StickyRouter {
         )
       }
       const sql = `DELETE FROM sticky_sessions WHERE ${clauses.join(' AND ')} RETURNING key`
-      const res = await this._queuePgWrite(null, () => pgPool.query(sql, params))
+      const res = await pgPool.query(sql, params)
       for (const row of res?.rows || []) {
-        // A bind issued while this DELETE was pending already consumed its reset.
-        if (row?.key && !this._l1.has(row.key)) {
+        if (row?.key) {
           keysToDelete.add(row.key)
           this._putL1Neg(row.key)
           this._markKeyReset(row.key, now)
         }
       }
       if (hasRedis) {
-        for (const k of keysToDelete) {
-          if (!this._l1.has(k)) cache.concurrency.delSticky(this._redisStickyKey(k)).catch(() => {})
-        }
+        for (const k of keysToDelete) cache.concurrency.delSticky(this._redisStickyKey(k)).catch(() => {})
       }
       return Number(res?.rowCount) || keysToDelete.size
     }
@@ -1708,7 +1618,6 @@ export class StickyRouter {
   }
 
   _pruneLocalExpired(now = Date.now()) {
-    this._invalidateReads()
     for (const [k, { ent }] of this._l1) {
       if (ent?.expires_at && now > ent.expires_at) this._l1.delete(k)
     }
@@ -1726,9 +1635,7 @@ export class StickyRouter {
     this._pruneLocalExpired(now)
     const pgPool = this._resolvePgPool()
     if (pgPool && typeof pgPool.query === 'function') {
-      const res = await this._queuePgWrite(null, () =>
-        pgPool.query('DELETE FROM sticky_sessions WHERE expires_at < $1', [now]),
-      )
+      const res = await pgPool.query('DELETE FROM sticky_sessions WHERE expires_at < $1', [now])
       return Number(res?.rowCount) || 0
     }
     return this.repo.purgeExpired(now)
@@ -1740,7 +1647,7 @@ export class StickyRouter {
     this._pruneLocalExpired(now)
     const pgPool = this._resolvePgPool()
     if (pgPool && typeof pgPool.query === 'function') {
-      void this.purgeExpiredAsync(now).catch(() => {})
+      this._trackPgWrite(this.purgeExpiredAsync(now))
       return 0
     }
     return this.repo.purgeExpired(now)
@@ -1954,7 +1861,6 @@ export class StickyRouter {
   }
 
   reloadConfig(config) {
-    this._invalidateReads()
     this.config = mergeStickyConfig(config)
   }
 }
