@@ -147,7 +147,7 @@ async fn usage_link_streams_requests_and_preserves_node_metadata_in_rust_modes()
 }
 
 #[tokio::test]
-async fn absent_invalid_or_duplicate_usage_link_headers_keep_native_dispatch() {
+async fn absent_invalid_or_duplicate_usage_link_headers_keep_default_dispatch() {
     for (mode, platforms) in [
         (
             DataplaneMode::Anthropic,
@@ -156,9 +156,16 @@ async fn absent_invalid_or_duplicate_usage_link_headers_keep_native_dispatch() {
         (DataplaneMode::All, DataplanePlatforms::all()),
         (DataplaneMode::Off, DataplanePlatforms::all()),
     ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node_addr = listener.local_addr().unwrap();
+        let node_task = tokio::spawn(async move {
+            let node =
+                Router::new().fallback(|| async { (StatusCode::ACCEPTED, "node-delegated") });
+            axum::serve(listener, node).await.unwrap();
+        });
         let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
         let app = build_gateway_router(
-            GatewayHttpState::new(handover, mode, "127.0.0.1:1", None)
+            GatewayHttpState::new(handover, mode, node_addr.to_string(), None)
                 .with_dataplane_platforms(platforms),
         );
 
@@ -182,6 +189,15 @@ async fn absent_invalid_or_duplicate_usage_link_headers_keep_native_dispatch() {
                     .oneshot(request.body(Body::from("{}")).unwrap())
                     .await
                     .unwrap();
+                // Upstream delegates legacy Completions to Node even without usage-link.
+                if path.starts_with("/v1/completions?") || path.starts_with("/completions?") {
+                    assert_eq!(response.status(), StatusCode::ACCEPTED);
+                    assert_eq!(
+                        response.into_body().collect().await.unwrap().to_bytes(),
+                        "node-delegated"
+                    );
+                    continue;
+                }
                 assert_eq!(
                     response.status(),
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -197,5 +213,6 @@ async fn absent_invalid_or_duplicate_usage_link_headers_keep_native_dispatch() {
                 );
             }
         }
+        node_task.abort();
     }
 }
