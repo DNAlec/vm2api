@@ -1841,10 +1841,25 @@ test('account discovery remains complete when every model is disabled, but downs
   assert.deepEqual(response.body.data.call_models, response.body.data.models)
   assert.deepEqual(response.body.data.model_enabled, { 'gemini-4-neon': false, 'ag-claude-sonnet-4-6': false })
   assert.deepEqual(response.body.data.model_efforts['gemini-4-neon'].supported_efforts, ['low', 'high'])
+  assert.deepEqual(response.body.data.model_efforts['gemini-4-neon'].enabled_efforts, [])
   assert.equal(response.body.data.models_discovered, true)
   assert.deepEqual(listGeminiPolicyModels(), [])
   assert.equal(isGeminiModelEnabled('gemini-4-neon-high'), false)
   assert.equal(isGeminiModelEnabled('ag-claude-sonnet-4-6'), false)
+  // A bare model can remain callable through an explicitly enabled effort.
+  policy.models['gemini-4-neon'].effort_overrides = { high: { enabled: true }, low: { enabled: false } }
+  saveGeminiModelPolicy({ ...policy, allow_third_party_models: false })
+  models = ['gemini-4-neon']
+  const partial = await run('POST', root + '/environments/' + baseEnv.id + '/models')
+  assert.equal(partial.status, 200)
+  assert.equal(partial.body.data.model_enabled['gemini-4-neon'], true)
+  assert.ok(partial.body.data.model_efforts['gemini-4-neon'].supported_efforts.includes('low'))
+  assert.deepEqual(partial.body.data.model_efforts['gemini-4-neon'].enabled_efforts, ['high'])
+  assert.equal(isGeminiModelEnabled(getGeminiModelPolicy(), 'gemini-4-neon', { effort: 'low' }), false)
+  models = ['gemini-4-neon-low']
+  const disabledTier = await run('POST', root + '/environments/' + baseEnv.id + '/models')
+  assert.equal(disabledTier.body.data.model_enabled['gemini-4-neon'], false)
+  assert.deepEqual(disabledTier.body.data.model_efforts['gemini-4-neon'].enabled_efforts, [])
   models = []
   const empty = await run('POST', root + '/environments/' + baseEnv.id + '/models')
   assert.notEqual(empty.status, 200)

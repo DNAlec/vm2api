@@ -1207,6 +1207,15 @@ function environmentView(
           modelEfforts[entry.publicId] = { supported_efforts: discovered, default_effort: defaultEffort }
         }
       }
+      const effortInfo = modelEfforts[entry.publicId]
+      if (effortInfo) {
+        effortInfo.enabled_efforts = effortInfo.supported_efforts.filter((effort) =>
+          isGeminiModelEnabled(activeModelPolicy, entry.publicId, { effort }),
+        )
+        if (effortInfo.supported_efforts.length) {
+          modelEnabled[displayId] = effortInfo.enabled_efforts.length > 0
+        }
+      }
     }
     return { visible, modelEfforts, modelEnabled }
   }
