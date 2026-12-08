@@ -33,6 +33,7 @@ import { resolveEffectiveAgyAcpPolicy } from './agy-acp-spec.mjs'
 import {
   canonicalizeInboundForAntigravity,
   clientDeclaredAgyBridgeParam,
+  normalizeGeminiOutboundPrompt,
   responsesToolIdentity,
 } from './prompt-normalizer.mjs'
 import { confirmSanitizerPrefix } from '../protocol/sanitizer-prefix-cache.mjs'
@@ -5880,7 +5881,7 @@ export function createGeminiScheduler({
             ) {
               const extraKeySig = effectiveTargetAcpPolicy.extraAllowedBodyKeys.join(',')
               const attemptPrefixKey = outboundConversationId || accountCanonicalConvId
-              const canonKey = `${supportsAcpAdmission ? 1 : 0}:${supportsCleanAcpText ? 1 : 0}:${resolved.upstreamModel || ''}:${extraKeySig}:${switchedAccount ? 1 : 0}:${forceInboundFeatureReset ? featureResetNonce || '1' : ''}`
+              const canonKey = `${supportsAcpAdmission ? 1 : 0}:${supportsCleanAcpText ? 1 : 0}:${isCompact || isResponsesCompact ? 1 : 0}:${resolved.upstreamModel || ''}:${extraKeySig}:${switchedAccount ? 1 : 0}:${forceInboundFeatureReset ? featureResetNonce || '1' : ''}`
               canonicalized = canonicalCache.get(canonKey) || null
               if (!canonicalized) {
                 canonicalized = canonicalizeInboundForAntigravity(inboundProtocol, effectiveRawInboundBody, {
@@ -5888,6 +5889,7 @@ export function createGeminiScheduler({
                   headers: attemptInboundHeaders,
                   targetSupportsAcpAdmission: supportsAcpAdmission,
                   escapeSlashes: !supportsCleanAcpText,
+                  isCompact: isCompact || isResponsesCompact,
                   acpOverrides,
                   targetProtocolCapabilities: targetAcpCaps,
                   model: resolved.upstreamModel,
@@ -6057,40 +6059,58 @@ export function createGeminiScheduler({
               // Google / Gemini nodes strictly enforce passthrough (never inject Anthropic prompts).
               const fallbackConvId = !supportsAcpAdmission && !effectiveSessionEphemeral ? outboundConversationId : null
               const fallbackPrefixKey = outboundConversationId || accountCanonicalConvId
-              const rawOutboundBody =
-                remoteImagesChanged && target === 'antigravity' && effectiveParsedIr
-                  ? {
-                      ...buildGeminiRequest(effectiveParsedIr, {
-                        target: 'antigravity',
-                        model: resolved.upstreamModel,
-                        escapeSlashes: !supportsCleanAcpText,
-                      }),
-                      ...(fallbackConvId ? { conversation_id: fallbackConvId } : {}),
-                    }
-                  : targetBodyFor
-                    ? targetBodyFor(target, {
-                        upstreamModel: resolved.upstreamModel,
-                        publicModel: resolved.publicId,
-                        resolvedEffort: resolved.resolvedEffort || null,
-                        upstreamIsTiered: resolved.upstreamIsTiered === true,
-                        ...(fallbackConvId ? { conversationId: fallbackConvId } : {}),
-                        ...(target === 'antigravity' && !effectiveSessionEphemeral && fallbackPrefixKey
-                          ? {
-                              prefixCacheKey: fallbackPrefixKey,
-                              onPrefixCommit: (commit) => {
-                                attemptIrPrefixCommit = commit
-                              },
-                            }
-                          : {}),
-                        switchedAccount,
-                        resetFeatures: forceInboundFeatureReset || switchedAccount,
-                        resetNonce: featureResetNonce,
-                        escapeSlashes: !supportsCleanAcpText,
-                        omitSystemPromptMode: supportsAcpAdmission,
-                      })
-                    : fallbackConvId && geminiBody && typeof geminiBody === 'object'
-                      ? { ...geminiBody, conversation_id: fallbackConvId }
-                      : geminiBody
+              let rawOutboundBody
+              if (remoteImagesChanged && target === 'antigravity' && effectiveParsedIr) {
+                const builtRemoteIr = buildGeminiRequest(effectiveParsedIr, {
+                  target: 'antigravity',
+                  model: resolved.upstreamModel,
+                  escapeSlashes: !supportsCleanAcpText,
+                })
+                const normalizedRemoteIr = normalizeGeminiOutboundPrompt(builtRemoteIr, {
+                  target: 'antigravity',
+                  policy: promptPolicy,
+                  headers: attemptInboundHeaders,
+                  escapeSlashes: !supportsCleanAcpText,
+                  omitSystemPromptMode: supportsAcpAdmission,
+                  isCompact: isCompact || isResponsesCompact,
+                  acpOverrides,
+                  targetProtocolCapabilities: targetAcpCaps,
+                })
+                rawOutboundBody = fallbackConvId
+                  ? { ...normalizedRemoteIr.body, conversation_id: fallbackConvId }
+                  : normalizedRemoteIr.body
+                outboundBodyMeta = {
+                  target,
+                  wireProtocol: wireProtocol || 'gemini',
+                  source: 'craggemini',
+                  report: normalizedRemoteIr.report || null,
+                }
+              } else {
+                rawOutboundBody = targetBodyFor
+                  ? targetBodyFor(target, {
+                      upstreamModel: resolved.upstreamModel,
+                      publicModel: resolved.publicId,
+                      resolvedEffort: resolved.resolvedEffort || null,
+                      upstreamIsTiered: resolved.upstreamIsTiered === true,
+                      ...(fallbackConvId ? { conversationId: fallbackConvId } : {}),
+                      ...(target === 'antigravity' && !effectiveSessionEphemeral && fallbackPrefixKey
+                        ? {
+                            prefixCacheKey: fallbackPrefixKey,
+                            onPrefixCommit: (commit) => {
+                              attemptIrPrefixCommit = commit
+                            },
+                          }
+                        : {}),
+                      switchedAccount,
+                      resetFeatures: forceInboundFeatureReset || switchedAccount,
+                      resetNonce: featureResetNonce,
+                      escapeSlashes: !supportsCleanAcpText,
+                      omitSystemPromptMode: supportsAcpAdmission,
+                    })
+                  : fallbackConvId && geminiBody && typeof geminiBody === 'object'
+                    ? { ...geminiBody, conversation_id: fallbackConvId }
+                    : geminiBody
+              }
               outboundBody = injectUntieredDefaultEffort(
                 rawOutboundBody && typeof rawOutboundBody === 'object' && 'model' in rawOutboundBody
                   ? { ...rawOutboundBody, model: resolved.upstreamModel }

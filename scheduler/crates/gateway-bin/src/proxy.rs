@@ -33,9 +33,10 @@ use gateway_upstream::{
     AgentSessionDispatchResult, AgentSessionStreamEvent, AgentSessionTerminalUsage,
     ClusterDirectDialer, EnabledTargetPlatforms, FailoverRunner, GatewayError, InboundEndpointKind,
     LeaseGuard, PriceCatalog, PricingChannelContext, UnifiedExecutionOutcome, UnifiedPricingInput,
-    UnifiedRequestContext, derive_scoped_kernel_session_id, emit_sideband_observability,
+    UnifiedRequestContext, api_key_kind_for_log, compute_model_mismatch,
+    derive_scoped_kernel_session_id, emit_sideband_observability, extract_upstream_error_type,
     format_utc_rfc3339_ms, has_valid_agent_prompt, resolve_agent_tenant_principal,
-    should_force_sync_flush, summarize_schedule_error,
+    resolve_anthropic_logged_reasoning_effort, should_force_sync_flush, summarize_schedule_error,
 };
 use http_body_util::BodyExt;
 use hyper_util::client::legacy::Client;
@@ -1367,6 +1368,31 @@ pub(crate) async fn authenticate_and_check_quota(
     uri: &Uri,
     proto: WireProtocol,
 ) -> Result<ApiKeyAuthRecord, Response> {
+    authenticate_and_gate_quota(dp, rate_limiter, headers, uri, proto, true)
+        .await
+        .map(|(rec, _)| rec)
+}
+
+pub(crate) async fn authenticate_and_peek_quota(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+) -> Result<ApiKeyAuthRecord, Response> {
+    authenticate_and_gate_quota(dp, rate_limiter, headers, uri, proto, false)
+        .await
+        .map(|(rec, _)| rec)
+}
+
+async fn authenticate_and_gate_quota(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+    consume_rpm: bool,
+) -> Result<(ApiKeyAuthRecord, Option<u64>), Response> {
     let Some(raw_key) = extract_api_key_token_with_uri(headers, Some(uri)) else {
         return Err(localized_error_response(
             proto,
@@ -1467,13 +1493,23 @@ pub(crate) async fn authenticate_and_check_quota(
     }
 
     let rpm_limit = api_key.effective_rpm();
+    let mut rpm_reset_at_ms = None;
     if rpm_limit > 0 {
-        match dp
-            .auth_store
-            .check_and_incr_rpm(api_key.id.as_str(), rpm_limit, now_ms)
-            .await
-        {
-            Ok(res) if res.allowed => {}
+        let rpm_check = if consume_rpm {
+            dp.auth_store
+                .check_and_incr_rpm(api_key.id.as_str(), rpm_limit, now_ms)
+                .await
+        } else {
+            dp.auth_store
+                .check_rpm_peek(api_key.id.as_str(), rpm_limit, now_ms)
+                .await
+        };
+        match rpm_check {
+            Ok(res) if res.allowed => {
+                if consume_rpm {
+                    rpm_reset_at_ms = Some(res.reset_at_ms);
+                }
+            }
             Ok(res) => {
                 let retry_after = res.retry_after_sec.max(1);
                 let mut resp = localized_error_response(
@@ -1499,7 +1535,7 @@ pub(crate) async fn authenticate_and_check_quota(
         }
     }
 
-    Ok(api_key)
+    Ok((api_key, rpm_reset_at_ms))
 }
 
 pub(crate) async fn acquire_key_and_user_conc_or_429(
@@ -1682,16 +1718,18 @@ async fn handle_unified_http(
         }
     }
 
-    let api_key = match authenticate_and_check_quota(
+    let consume_rpm = !endpoint_kind.is_count_tokens();
+    let (api_key, rpm_reset_at_ms) = match authenticate_and_gate_quota(
         dp,
         state.rate_limiter.as_ref(),
         &parts.headers,
         &parts.uri,
         proto,
+        consume_rpm,
     )
     .await
     {
-        Ok(rec) => rec,
+        Ok(res) => res,
         Err(resp) => return resp,
     };
 
@@ -1717,9 +1755,17 @@ async fn handle_unified_http(
     // Enforce API key & user concurrency limit; hold RAII permit until streaming response completes.
     let conc_permit = match acquire_key_and_user_conc_or_429(dp, &api_key, proto).await {
         Ok(permit) => permit,
-        Err(resp) => return resp,
+        Err(resp) => {
+            if let Some(reset_ms) = rpm_reset_at_ms {
+                dp.auth_store
+                    .rollback_rpm(api_key.id.as_str(), reset_ms)
+                    .await;
+            }
+            return resp;
+        }
     };
 
+    let api_key_id = api_key.id.clone();
     let client_ip = extract_client_ip(&parts.headers);
     let u_ctx = UnifiedRequestContext {
         request_id: req_id,
@@ -1737,6 +1783,11 @@ async fn handle_unified_http(
     match dp.failover.execute_unified(u_ctx).await {
         Ok(UnifiedExecutionOutcome::FallbackToNode) => {
             drop(conc_permit);
+            if let Some(reset_ms) = rpm_reset_at_ms {
+                dp.auth_store
+                    .rollback_rpm(api_key_id.as_str(), reset_ms)
+                    .await;
+            }
             let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
             proxy_http_streaming(state, rebuilt, inflight).await
         }
@@ -1908,13 +1959,28 @@ impl AgentSessionBillingCtx {
         let final_state = if is_err || status >= 400 {
             "error"
         } else {
-            "completed"
+            "verified"
         };
+        let upstream_type = if is_err || status >= 400 {
+            error_message.and_then(extract_upstream_error_type)
+        } else {
+            None
+        };
+        let routing_snap = self.dp.fleet_store.routing();
+        let reasoning_effort = resolve_anthropic_logged_reasoning_effort(
+            None,
+            None,
+            None,
+            Some(&self.inbound_body),
+            resolved_model,
+            Some(&routing_snap.raw),
+        );
+        drop(routing_snap);
         let row = UsageLogRow {
             id: self.request_id.to_string(),
             request_id: self.request_id.to_string(),
             created_at: format_utc_rfc3339_ms(now_ms),
-            log_mode: Some("rust_dataplane".to_owned()),
+            log_mode: Some("normal".to_owned()),
             method: Some("POST".to_owned()),
             path: Some("/v1/agent/sessions".to_owned()),
             protocol: Some("anthropic.agent_sessions".to_owned()),
@@ -1922,7 +1988,7 @@ impl AgentSessionBillingCtx {
             stream: Some(i32::from(self.stream)),
             status: Some(status as i32),
             duration_ms: Some(duration_ms),
-            api_key_kind: Some("managed".to_owned()),
+            api_key_kind: Some(api_key_kind_for_log(&self.api_key).to_owned()),
             api_key_id: Some(self.api_key.id.to_string()),
             vm_id: Some(self.vm_id.clone()),
             account_id: self.account_id.clone(),
@@ -1938,6 +2004,9 @@ impl AgentSessionBillingCtx {
             requested_model: (!self.requested_model.is_empty())
                 .then(|| self.requested_model.clone()),
             upstream_model: Some(resolved_model.to_owned()),
+            model_mismatch: (!self.requested_model.is_empty())
+                .then(|| compute_model_mismatch(self.requested_model.as_str(), resolved_model))
+                .flatten(),
             stop_reason,
             attempt_count: Some(1),
             final_state: Some(final_state.to_owned()),
@@ -1962,8 +2031,10 @@ impl AgentSessionBillingCtx {
             session_id: Some(self.public_session_id.clone()),
             outbound_session_id: Some(self.kernel_session_id.clone()),
             scheduler_session_id: Some(self.kernel_session_id.clone()),
+            reasoning_effort,
+            group_id: Some(1),
             upstream_status: Some(status as i32),
-            upstream_type: Some("crag-uds".to_owned()),
+            upstream_type,
             ..UsageLogRow::default()
         };
 
@@ -2312,7 +2383,7 @@ async fn handle_agent_sessions_http(
                 id: req_id.to_string(),
                 request_id: req_id.to_string(),
                 created_at: format_utc_rfc3339_ms(now_ms),
-                log_mode: Some("rust_dataplane".to_owned()),
+                log_mode: Some("normal".to_owned()),
                 method: Some("POST".to_owned()),
                 path: Some("/v1/agent/sessions".to_owned()),
                 protocol: Some("anthropic.agent_sessions".to_owned()),
@@ -2321,12 +2392,13 @@ async fn handle_agent_sessions_http(
                 stream: Some(i32::from(stream_flag)),
                 status: Some(status as i32),
                 duration_ms: Some(started_at.elapsed().as_millis() as i64),
-                api_key_kind: Some("managed".to_owned()),
+                api_key_kind: Some(api_key_kind_for_log(&api_key).to_owned()),
                 api_key_id: Some(api_key.id.to_string()),
                 user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
                 rate_multiplier: Some(api_key.rate_multiplier),
+                group_id: Some(1),
                 via: Some("rust-scheduler".to_owned()),
-                upstream_type: Some("rust-scheduler".to_owned()),
+                upstream_type: None,
                 attempt_count: Some(0),
                 final_state: Some("rejected".to_owned()),
                 error_code: Some(code_str.to_owned()),
