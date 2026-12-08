@@ -112,7 +112,7 @@ test('PG18 crag_shop_orders schema applies idempotently and preserves order acti
 })
 
 test('frozen SQLite orders retain owners and activation progress after PostgreSQL migration', async (t) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-migrations-'))
+  const root = createCragTestRoot('crag-shop-migrations-')
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const sqlitePath = path.join(root, 'kin.db')
   const sqlite = createFrozenSqliteDatabase(sqlitePath)
@@ -2597,7 +2597,7 @@ test('Gemini access pass catalog, status proxy, combined quote/order forwarding 
 
 test('crag-shop hot GET routes (list, batched device reconcile, status) run on async pgPool with zero sync db.prepare', async (t) => {
   const { db, pgPool } = await openShopTestDb(t, 'crag_shop_pg_async')
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-pg-async-'))
+  const root = createCragTestRoot('crag-shop-pg-async-')
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
 
   const hostId = 'b'.repeat(64)
@@ -2749,7 +2749,7 @@ test('crag-shop hot GET routes (list, batched device reconcile, status) run on a
 
 test('crag-shop GET /access-pass coalesces singleflight, applies 30s SWR, bypasses on refresh=1, and invalidates on fulfillment', async (t) => {
   const { db, pgPool } = await openShopTestDb(t, 'crag_shop_ap_swr')
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'crag-shop-ap-swr-'))
+  const root = createCragTestRoot('crag-shop-ap-swr-')
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
 
   const hostId = 'c'.repeat(64)

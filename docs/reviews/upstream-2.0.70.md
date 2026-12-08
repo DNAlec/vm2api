@@ -14,11 +14,12 @@
 
 - 更新 ws 和 ip-address 的锁定版本，修复自动 pong 内存耗尽及地址判定/解析安全问题。
 - 更新前端 Zod、Vite、seroval、decode-uri-component 的兼容依赖，消除审计中的高危和中危项。
+- 合并新增的商店测试统一使用持久测试目录工具，避免引用已删除的临时目录导入；完整商店文件 21 项复验通过。
 - Rust 缓存失效集成测试在验证前显式填充缓存，避免前序数据库操作耗时超过 L1 TTL 时误报。
 
 ## 验证进度
 
-本地 Rust 全工作区 646 项测试、严格 Clippy、Go worker 全量 race 测试、205 项部署 Python 测试、8 文件定向回归，以及真实 PostgreSQL/Redis 集成和迁移检查通过。前端更新前 216 文件 / 1740 测试通过；更新后的全量前端和最终候选 CI 继续执行，完成后补录。
+本地 Rust 全工作区 646 项测试、严格 Clippy、Go worker 全量 race 测试、205 项部署 Python 测试、8 文件定向回归，以及真实 PostgreSQL/Redis 集成和迁移检查通过。更新依赖后前端 216 文件 / 1740 测试、TypeScript 与生产构建通过。最终候选 CI 继续执行，完成后补录。
 
 后端 npm audit 为 0。前端生产依赖仍有 KaTeX 0.16 的低危 advisory，要求已有 prototype pollution 才能绕过 trust 设置；未为此强制跨兼容范围替换间接依赖。没有真实供应商请求或生产部署。
 
