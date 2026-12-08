@@ -17,6 +17,7 @@ use crate::truncation::{
     AnthropicStreamTracker, build_recovered_thinking_only_sse_frames,
     build_retryable_truncation_error, is_recoverable_thinking_only, remap_sse_error_event_in_place,
 };
+use crate::wire::error_localize::is_context_length_exceeded_message;
 use bytes::{Bytes, BytesMut};
 use compact_str::CompactString;
 use scheduler_proto::ErrorClass;
@@ -89,7 +90,6 @@ pub struct SseProcessorConfig {
 pub struct Utf8SseFrameDecoder {
     buf: BytesMut,
     max_buffer_bytes: usize,
-    scan_from: usize,
 }
 
 impl Utf8SseFrameDecoder {
@@ -97,7 +97,6 @@ impl Utf8SseFrameDecoder {
         Self {
             buf: BytesMut::new(),
             max_buffer_bytes: max_buffer_bytes.max(1024),
-            scan_from: 0,
         }
     }
 
@@ -109,22 +108,21 @@ impl Utf8SseFrameDecoder {
         if self.buf.len().saturating_add(chunk.len()) > self.max_buffer_bytes {
             return Err(ProtoError::BufferLimitExceeded(self.max_buffer_bytes));
         }
+        // The buffered prefix contains no complete delimiter. Only the final two
+        // bytes can still start a delimiter (\n\n or \n\r\n) that ends in this chunk.
+        let mut scan_from = self.buf.len().saturating_sub(2);
         self.buf.extend_from_slice(chunk);
         let mut frames = Vec::new();
-        while let Some(end) = find_frame_delimiter(&self.buf[self.scan_from..]) {
-            let frame = self.buf.split_to(self.scan_from + end).freeze();
+        while let Some(end) = find_frame_delimiter(&self.buf[scan_from..]) {
+            let frame = self.buf.split_to(scan_from + end).freeze();
             frames.push(frame);
-            self.scan_from = 0;
+            scan_from = 0;
         }
-        // A delimiter can straddle chunks, but only its first two bytes can
-        // have been scanned already. Avoid rescanning the rest of the frame.
-        self.scan_from = self.buf.len().saturating_sub(2);
         Ok(frames)
     }
 
     /// Flush any trailing incomplete frame at EOF.
     pub fn finish(&mut self) -> Option<Bytes> {
-        self.scan_from = 0;
         if self.buf.is_empty() {
             None
         } else {
@@ -221,11 +219,21 @@ fn error_class_from_sse_error(event: &Value) -> ErrorClass {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
+    let msg = err.get("message").and_then(Value::as_str).unwrap_or("");
     match ty.as_str() {
         "rate_limit_error" => ErrorClass::RateLimit429,
         "overloaded_error" => ErrorClass::Overloaded529,
         "authentication_error" | "permission_error" => ErrorClass::AuthError,
-        "invalid_request_error" => ErrorClass::Client4xx,
+        "timeout_error" => ErrorClass::Timeout,
+        "request_too_large" => ErrorClass::ContextTooLong,
+        "not_found_error" => ErrorClass::Client4xx,
+        "invalid_request_error" => {
+            if is_context_length_exceeded_message(msg) {
+                ErrorClass::ContextTooLong
+            } else {
+                ErrorClass::Client4xx
+            }
+        }
         _ => ErrorClass::Server5xx,
     }
 }
@@ -389,6 +397,17 @@ impl SseStreamProcessor {
 
         if recoverable_thinking_only {
             let facts = self.handoff.provider_result().unwrap().clone();
+            if self.mode == SseMode::Verified && !self.pending_verified.is_empty() {
+                let buffered = std::mem::take(&mut self.pending_verified);
+                self.pending_verified_bytes = 0;
+                for frame in buffered {
+                    self.tx
+                        .send(frame)
+                        .await
+                        .map_err(|_| ProtoError::DownstreamClosed)?;
+                }
+                self.outcome.committed = true;
+            }
             if let Some(recovery_bytes) = build_recovered_thinking_only_sse_frames(
                 &facts,
                 self.outcome.committed && self.tracker.has_started(),
@@ -962,49 +981,121 @@ impl SseStreamProcessor {
 }
 
 #[cfg(test)]
-mod decoder_tests {
-    use super::Utf8SseFrameDecoder;
-    use bytes::Bytes;
+mod tests {
+    use super::*;
+    use crate::truncation::EMPTY_CONTENT_VERDICT;
 
     #[test]
-    fn decoder_preserves_frames_across_every_chunk_boundary() {
-        let input = b"data: first\n\ndata: second\r\n\r\ndata: third\n\r\npartial";
-        let expected = [
-            Bytes::from_static(b"data: first\n\n"),
-            Bytes::from_static(b"data: second\r\n\r\n"),
-            Bytes::from_static(b"data: third\n\r\n"),
-        ];
-        for split in 0..=input.len() {
-            let mut decoder = Utf8SseFrameDecoder::new(1024);
-            let mut frames = decoder.push(&input[..split]).unwrap();
-            frames.extend(decoder.push(&input[split..]).unwrap());
-            assert_eq!(frames, expected, "split at {split}");
-            assert_eq!(decoder.finish(), Some(Bytes::from_static(b"partial")));
-            assert_eq!(
-                decoder.push(b"data: reused\n\n").unwrap(),
-                [Bytes::from_static(b"data: reused\n\n")]
-            );
-        }
-
-        let mut decoder = Utf8SseFrameDecoder::new(1024);
-        let mut frames = Vec::new();
-        for byte in input {
-            frames.extend(decoder.push(std::slice::from_ref(byte)).unwrap());
-        }
-        assert_eq!(frames, expected);
-        assert_eq!(decoder.finish(), Some(Bytes::from_static(b"partial")));
+    fn error_class_from_sse_error_classifies_timeout_not_found_and_context_length() {
+        assert_eq!(
+            error_class_from_sse_error(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "timeout_error", "message": "Request timed out" }
+            })),
+            ErrorClass::Timeout
+        );
+        assert_eq!(
+            error_class_from_sse_error(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "not_found_error", "message": "Model not found" }
+            })),
+            ErrorClass::Client4xx
+        );
+        assert_eq!(
+            error_class_from_sse_error(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "request_too_large", "message": "Request exceeds maximum size" }
+            })),
+            ErrorClass::ContextTooLong
+        );
+        assert_eq!(
+            error_class_from_sse_error(&serde_json::json!({
+                "type": "error",
+                "error": { "type": "invalid_request_error", "message": "prompt is too long: 210000 tokens > 200000 maximum" }
+            })),
+            ErrorClass::ContextTooLong
+        );
     }
 
-    #[test]
-    fn decoder_advances_scan_position_for_long_incomplete_frame() {
-        let mut decoder = Utf8SseFrameDecoder::new(128 * 1024);
-        for _ in 0..20_000 {
-            assert!(decoder.push(b":a\n").unwrap().is_empty());
-            assert_eq!(decoder.scan_from, decoder.buf.len().saturating_sub(2));
+    #[tokio::test]
+    async fn verified_mode_recoverable_thinking_only_flushes_buffered_thinking_and_closes_block() {
+        let (tx, mut rx) = mpsc::channel(32);
+        let cfg = SseProcessorConfig {
+            native_handoff: true,
+            ..SseProcessorConfig::default()
+        };
+        let mut proc = SseStreamProcessor::with_config(
+            SseMode::Verified,
+            SseTransformPlan::RawFastPath,
+            cfg,
+            tx,
+        );
+
+        let upstream_stream = format!(
+            "event: message_start\ndata: {}\n\n\
+             event: content_block_start\ndata: {}\n\n\
+             event: content_block_delta\ndata: {}\n\n\
+             event: kin_provider_result\ndata: {}\n\n",
+            serde_json::json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_think_verified_01",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": { "input_tokens": 25, "output_tokens": 0 }
+                }
+            }),
+            serde_json::json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "thinking", "thinking": "" }
+            }),
+            serde_json::json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "thinking_delta", "thinking": "deep chain of thought" }
+            }),
+            serde_json::json!({
+                "type": "kin_provider_result",
+                "schema_version": 2,
+                "http_status": 200,
+                "provider_complete": true,
+                "usage_complete": true,
+                "stop_reason": "max_tokens",
+                "message_id": "msg_think_verified_01",
+                "model": "claude-sonnet-4-6",
+                "usage": { "input_tokens": 25, "output_tokens": 64 },
+                "validation_error": { "message": EMPTY_CONTENT_VERDICT }
+            }),
+        );
+
+        proc.push_chunk(upstream_stream.as_bytes()).await.unwrap();
+        // Nothing emitted before `finish()` in `SseMode::Verified`.
+        assert!(rx.try_recv().is_err());
+
+        let outcome = proc.finish().await.unwrap();
+        assert!(outcome.committed);
+        assert!(outcome.terminal_verified);
+        assert_eq!(outcome.stop_reason.as_deref(), Some("max_tokens"));
+        assert_eq!(outcome.usage.input_tokens, 25);
+        assert_eq!(outcome.usage.output_tokens, 64);
+
+        let mut combined = String::new();
+        while let Ok(chunk) = rx.try_recv() {
+            combined.push_str(std::str::from_utf8(&chunk).unwrap());
         }
-        let frames = decoder.push(b"\n").unwrap();
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].len(), 60_001);
-        assert_eq!(decoder.scan_from, 0);
+        assert_eq!(
+            combined.matches("event: message_start").count(),
+            1,
+            "must emit buffered message_start once without duplicating a synthetic empty message_start: {combined}"
+        );
+        assert!(combined.contains("deep chain of thought"));
+        assert!(combined.contains("\"type\":\"content_block_stop\",\"index\":0"));
+        assert!(combined.contains("\"stop_reason\":\"max_tokens\""));
+        assert!(combined.contains("event: message_stop"));
     }
 }

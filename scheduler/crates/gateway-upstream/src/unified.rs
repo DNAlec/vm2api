@@ -27,7 +27,7 @@ use crate::crag_uds::{
 };
 use crate::error::{GatewayError, UpstreamStreamError};
 use crate::failover::{
-    FailoverRunner, GatewayStreamResponse, emit_sideband_observability,
+    FailoverConfig, FailoverRunner, GatewayStreamResponse, emit_sideband_observability,
     extract_rejected_betas_from_error_body,
 };
 use crate::lease_guard::LeaseGuard;
@@ -86,8 +86,8 @@ use gateway_proto::{
     PreparePrefixRequest, PreparedSanitizerPrefix, RawSseGateInput, SanitizerChannel,
     SanitizerPrefixCommit, SseMode, SseProcessorConfig, SseStreamProcessor, SseTransformPlan,
     blocked_client_for, claude_code_only_from_routing, compute_policy_digest,
-    compute_segment_digest, evaluate_inbound_gates, evaluate_raw_sse_fast_path_parity,
-    materialize_cached_segment, parse_anthropic_inbound,
+    compute_segment_digest, eager_tool_streaming_enabled, evaluate_inbound_gates,
+    evaluate_raw_sse_fast_path_parity, materialize_cached_segment, parse_anthropic_inbound,
 };
 use gateway_risk::{
     GEMINI_429_BLOCK_MESSAGE, PreDispatchDecision, PreDispatchInput,
@@ -2469,8 +2469,33 @@ impl FailoverRunner {
             .or_else(|| effective_pre_session_id.clone())
             .unwrap_or_else(|| CompactString::from(format!("ephem_{}", ctx.request_id)));
 
-        let account_cap = self.config().effective_account_cap();
-        let max_attempts = self.config().max_total_attempts.max(1);
+        let eff_cfg = self.config().resolve_with_routing(&routing_snap.raw);
+        let account_cap = eff_cfg.effective_account_cap();
+        let max_switches = if model_family == ModelFamily::Gemini {
+            eff_cfg.resolve_gemini_max_switches(&routing_snap.raw)
+        } else {
+            eff_cfg.max_account_switches
+        };
+        let effective_node_cap = account_cap.min(max_switches.saturating_add(1));
+        let max_attempts = eff_cfg.max_total_attempts.max(1);
+        let deadline = started_at + Duration::from_millis(eff_cfg.total_retry_deadline_ms.max(1));
+        let can_switch_next = |distinct_count: usize| -> bool {
+            distinct_count < effective_node_cap && Instant::now() < deadline
+        };
+        let codex_skip_session_gate = model_family == ModelFamily::Openai
+            && routing_snap
+                .raw
+                .get("codex")
+                .and_then(|c| c.get("skip_session_gate"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            && serde_json::from_slice::<Value>(&ctx.raw_body)
+                .ok()
+                .is_some_and(|v| {
+                    v.get("previous_response_id").is_none_or(|p| {
+                        p.is_null() || p.as_str().is_some_and(|s| s.trim().is_empty())
+                    })
+                });
         let mut distinct_nodes: HashSet<NodeKey> = HashSet::new();
         let mut exclude_nodes: Vec<NodeKey> = Vec::new();
         let mut active_lease: Option<(LeaseGuard, scheduler_proto::AcquireResponse)> = None;
@@ -2549,7 +2574,8 @@ impl FailoverRunner {
                 model_gated_node_keys: Vec::new(),
                 skip_session_gate: is_anthropic_count_tokens
                     || panel_diagnostics
-                    || facts.session_key.is_none(),
+                    || facts.session_key.is_none()
+                    || codex_skip_session_gate,
                 session_affinity_first: true,
                 continuing_node_keys: Vec::new(),
                 quota_group: None,
@@ -2565,7 +2591,7 @@ impl FailoverRunner {
 
         for attempt_idx in 1..=max_attempts {
             // Acquire on attempt 1, or switch on subsequent failover attempts.
-            let acquired = if let Some((prev_guard, _)) = active_lease.take() {
+            let acquired = if let Some((prev_guard, prev_acq)) = active_lease.take() {
                 let status_code = last_canonical_err.as_ref().map_or(502, |e| e.status);
                 let err_msg_opt = last_canonical_err.as_ref().map(|e| e.message.clone());
                 let is_individual_quota = err_msg_opt
@@ -2593,6 +2619,7 @@ impl FailoverRunner {
                     } else {
                         None
                     },
+                    exit_id: self.resolve_exit_id(&prev_acq.selected_node),
                 };
                 let next_acq = build_acq_req(attempt_idx as u32, exclude_nodes.clone());
                 match prev_guard.switch_to(fail_report, next_acq).await {
@@ -2655,6 +2682,13 @@ impl FailoverRunner {
             } else {
                 None
             };
+            let attempt_exit_id = ep_rec
+                .as_deref()
+                .and_then(|ep| ep.exit_id())
+                .or_else(|| vm_rec.as_deref().and_then(|vm| vm.exit_id()));
+            if let Some((ref mut active_guard, _)) = active_lease {
+                active_guard.set_exit_id(attempt_exit_id.clone());
+            }
 
             let target_channel = resolve_target_channel(
                 node.node_type,
@@ -2977,6 +3011,8 @@ impl FailoverRunner {
                         &slot_ctx,
                         vm_rec.as_deref(),
                         ep_rec.as_deref(),
+                        &eff_cfg,
+                        &routing_snap.raw,
                     )
                     .await;
 
@@ -3167,6 +3203,7 @@ impl FailoverRunner {
                                     retry_after_sec: class.retry_after_sec,
                                     quota_headers: to_scheduler_quota_headers(&up_headers),
                                     cooldown_scope: None,
+                                    exit_id: attempt_exit_id.clone(),
                                 },
                                 None,
                             );
@@ -3225,7 +3262,7 @@ impl FailoverRunner {
                             .await;
                     }
 
-                    if canonical.retryable && distinct_nodes.len() < account_cap {
+                    if canonical.retryable && can_switch_next(distinct_nodes.len()) {
                         last_http_error_class = Some(class.error_class);
                         last_canonical_err = Some(canonical);
                         break;
@@ -3462,6 +3499,7 @@ impl FailoverRunner {
                                         error_signature: Some("gemini_429_stop_loss".to_owned()),
                                         error_message: Some(GEMINI_429_BLOCK_MESSAGE.to_owned()),
                                         quota_headers: quota_hdrs,
+                                        exit_id: attempt_exit_id.clone(),
                                         ..FailureReport::default()
                                     },
                                     None,
@@ -3482,7 +3520,7 @@ impl FailoverRunner {
                                 .await,
                             ));
                         }
-                        Err(err) if err.retryable && distinct_nodes.len() < account_cap => {
+                        Err(err) if err.retryable && can_switch_next(distinct_nodes.len()) => {
                             last_canonical_err = Some(err);
                             break;
                         }
@@ -3529,7 +3567,7 @@ impl FailoverRunner {
                         .eligible;
 
                     if raw_sse_eligible {
-                        let delivery_mode = self.config().delivery_mode;
+                        let delivery_mode = eff_cfg.delivery_mode;
                         let channel_cap = self.config().stream_channel_capacity.max(8);
                         let (body_tx, body_rx) = mpsc::channel::<Bytes>(channel_cap);
                         let tx_watch = body_tx.clone();
@@ -3578,6 +3616,7 @@ impl FailoverRunner {
                                                         error_class: ErrorClass::Server5xx,
                                                         error_message: Some(message.clone()),
                                                         quota_headers: quota_hdrs,
+                                                        exit_id: attempt_exit_id.clone(),
                                                         ..FailureReport::default()
                                                     },
                                                     None,
@@ -3613,7 +3652,7 @@ impl FailoverRunner {
                                 retryable: true,
                                 is_context_length_exceeded: false,
                             };
-                            if distinct_nodes.len() < account_cap {
+                            if can_switch_next(distinct_nodes.len()) {
                                 last_canonical_err = Some(canonical);
                                 break;
                             }
@@ -3739,6 +3778,7 @@ impl FailoverRunner {
                                             ));
                                             return;
                                         }
+                                        let exit_id = lease_guard.exit_id().map(str::to_owned);
                                         let _ = lease_guard.release_failure(
                                             ReleaseOutcome::Error,
                                             FailureReport {
@@ -3750,6 +3790,7 @@ impl FailoverRunner {
                                                         .to_owned(),
                                                 ),
                                                 quota_headers: quota_hdrs,
+                                                exit_id,
                                                 ..FailureReport::default()
                                             },
                                             None,
@@ -3763,6 +3804,7 @@ impl FailoverRunner {
                                         return;
                                     }
                                     Err(error) => {
+                                        let exit_id = lease_guard.exit_id().map(str::to_owned);
                                         let _ = lease_guard.release_failure(
                                             ReleaseOutcome::Error,
                                             FailureReport {
@@ -3770,6 +3812,7 @@ impl FailoverRunner {
                                                 error_class: ErrorClass::Server5xx,
                                                 error_message: Some(error.to_string()),
                                                 quota_headers: quota_hdrs,
+                                                exit_id,
                                                 ..FailureReport::default()
                                             },
                                             None,
@@ -3810,6 +3853,7 @@ impl FailoverRunner {
                             }
 
                             if truncated || stream_err_class.is_some() {
+                                let exit_id = lease_guard.exit_id().map(str::to_owned);
                                 let _ = lease_guard.release_failure(
                                     ReleaseOutcome::Error,
                                     FailureReport {
@@ -3817,6 +3861,7 @@ impl FailoverRunner {
                                         error_class: stream_err_class
                                             .unwrap_or(ErrorClass::Server5xx),
                                         quota_headers: quota_hdrs,
+                                        exit_id,
                                         ..FailureReport::default()
                                     },
                                     None,
@@ -3892,6 +3937,7 @@ impl FailoverRunner {
                                                 GEMINI_429_BLOCK_MESSAGE.to_owned(),
                                             ),
                                             quota_headers: quota_hdrs,
+                                            exit_id: attempt_exit_id.clone(),
                                             ..FailureReport::default()
                                         },
                                         None,
@@ -3912,7 +3958,7 @@ impl FailoverRunner {
                                     .await,
                                 ));
                             }
-                            Err(err) if err.retryable && distinct_nodes.len() < account_cap => {
+                            Err(err) if err.retryable && can_switch_next(distinct_nodes.len()) => {
                                 last_canonical_err = Some(err);
                                 break;
                             }
@@ -4154,12 +4200,14 @@ impl FailoverRunner {
                         }
 
                         if truncated || saw_error_event {
+                            let exit_id = lease_guard.exit_id().map(str::to_owned);
                             let _ = lease_guard.release_failure(
                                 ReleaseOutcome::Error,
                                 FailureReport {
                                     http_status: 502,
                                     error_class: ErrorClass::Server5xx,
                                     quota_headers: quota_hdrs,
+                                    exit_id,
                                     ..FailureReport::default()
                                 },
                                 None,
@@ -4205,7 +4253,7 @@ impl FailoverRunner {
                 }
             }
 
-            if distinct_nodes.len() >= account_cap {
+            if !can_switch_next(distinct_nodes.len()) {
                 break;
             }
         }
@@ -4223,6 +4271,7 @@ impl FailoverRunner {
         )))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_built_attempt(
         &self,
         ctx: &UnifiedRequestContext,
@@ -4230,6 +4279,8 @@ impl FailoverRunner {
         slot_ctx: &SlotContext,
         vm_rec: Option<&gateway_store::VmRuntimeRecord>,
         ep_rec: Option<&ApiEndpointRecord>,
+        eff_cfg: &FailoverConfig,
+        routing_raw: &Value,
     ) -> Result<
         (
             StatusCode,
@@ -4240,8 +4291,16 @@ impl FailoverRunner {
         ),
         GatewayError,
     > {
-        let fb_timeout = Duration::from_millis(self.config().first_byte_timeout_ms);
-        let idle_timeout = Duration::from_millis(self.config().stream_idle_timeout_ms);
+        let (fb_timeout_ms, idle_timeout_ms) = if slot_ctx.channel == TargetChannel::GeminiCrag {
+            eff_cfg.resolve_gemini_timeouts_ms(routing_raw)
+        } else {
+            (
+                eff_cfg.first_byte_timeout_ms,
+                eff_cfg.stream_idle_timeout_ms,
+            )
+        };
+        let fb_timeout = Duration::from_millis(fb_timeout_ms);
+        let idle_timeout = Duration::from_millis(idle_timeout_ms);
 
         match slot_ctx.channel {
             TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm => {
@@ -4259,6 +4318,7 @@ impl FailoverRunner {
 
                 let build_opts = CcNativeBuildOptions {
                     emit_fixed_system_on_crag: http_mock.is_some(),
+                    eager_tool_streaming: Some(eager_tool_streaming_enabled(Some(routing_raw))),
                     ..CcNativeBuildOptions::default()
                 };
                 let outbound = CcNativeBuilder::new()
@@ -4338,13 +4398,13 @@ impl FailoverRunner {
                         DEFAULT_CRAG_MESSAGES_PATH.to_owned()
                     },
                     stream: outbound.payload.stream,
-                    delivery_mode: SseMode::Realtime,
+                    delivery_mode: eff_cfg.delivery_mode,
                     headers: hdr_map,
                     raw_body_bytes: body_bytes,
                     fallback_body_json: None,
                     queue_wait_ms: 0,
-                    first_byte_timeout_ms: self.config().first_byte_timeout_ms,
-                    stream_idle_timeout_ms: self.config().stream_idle_timeout_ms,
+                    first_byte_timeout_ms: fb_timeout_ms,
+                    stream_idle_timeout_ms: idle_timeout_ms,
                     native_handoff_v1: !draft.semantics().is_count_tokens
                         && self.config().native_handoff_v1,
                     provider_result_v2: self.config().provider_result_v2,

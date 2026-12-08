@@ -1,11 +1,14 @@
 //! Error attribution, dual-granularity (node + node/model) cooldowns, 429 Sink,
 //! poison-request multi-node rollback (`poison_tracker`, 120s TTL), and manual `/admin/unrest`.
 
-use crate::admission::{applicable_cooldown_scopes, format_quota_group_scope};
+use crate::admission::{
+    applicable_cooldown_scopes, format_quota_group_scope, is_quota_near_limit_for_cooldown,
+};
 use crate::delta::DirtyDeltaRing;
 use crate::events::EventRingBuffer;
 use crate::lease::ActiveLease;
 use crate::node_state::{ModelCooldownEntry, NodeRuntimeState};
+use crate::snapshot::IndexedSnapshot;
 use compact_str::CompactString;
 use dashmap::DashMap;
 use scheduler_proto::{
@@ -64,6 +67,7 @@ pub enum FailureVerdict {
 #[derive(Clone, Debug)]
 pub struct PoisonNodeSnapshot {
     pub node_key: NodeKey,
+    pub exit_id: Option<String>,
     pub model: CompactString,
     pub prev_node_cooldown_until_ms: u64,
     pub prev_node_cooldown_reason: Option<CompactString>,
@@ -81,6 +85,33 @@ pub struct PoisonWindow {
     pub signature: String,
     pub hits: Vec<PoisonNodeSnapshot>,
     pub expires_at_ms: u64,
+}
+
+fn normalize_exit_id(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Require >=2 distinct `node_key` hits with independent exits when `exit_id` is supplied.
+/// When `exit_id` is `None` on both hits, preserve the original `>=2` distinct nodes rule.
+fn has_independent_poison_hits(hits: &[PoisonNodeSnapshot]) -> bool {
+    for (i, a) in hits.iter().enumerate() {
+        for b in &hits[i + 1..] {
+            if a.node_key == b.node_key {
+                continue;
+            }
+            let independent = match (a.exit_id.as_deref(), b.exit_id.as_deref()) {
+                (Some(ea), Some(eb)) => ea != eb,
+                (None, None) => true,
+                (Some(_), None) | (None, Some(_)) => false,
+            };
+            if independent {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Apply upstream quota response headers to a node's runtime state.
@@ -207,6 +238,7 @@ fn is_iso_timestamp_like(s: &str) -> bool {
 pub fn apply_failure(
     lease: &ActiveLease,
     failure: &FailureReport,
+    snap: Option<&IndexedSnapshot>,
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
     poison_tracker: &DashMap<RequestId, PoisonWindow>,
     provider_last_healthy: &DashMap<Provider, AtomicU64>,
@@ -291,6 +323,7 @@ pub fn apply_failure(
         (
             PoisonNodeSnapshot {
                 node_key: lease.node_key.clone(),
+                exit_id: normalize_exit_id(failure.exit_id.as_deref()),
                 model: model_snap_key.clone(),
                 prev_node_cooldown_until_ms: st.node_cooldown_until_ms,
                 prev_node_cooldown_reason: st.node_cooldown_reason.clone(),
@@ -325,10 +358,14 @@ pub fn apply_failure(
 
                 let scope = resolve_cooldown_scope(lease, failure, true);
                 let retry_ms = failure.retry_after_sec.map(|s| s.saturating_mul(1000));
+                let quota_near_limit = snap
+                    .and_then(|s| s.get_node(&lease.node_key).map(|node| (s, node)))
+                    .map(|(s, node)| is_quota_near_limit_for_cooldown(s, node, &st, now_ms))
+                    .unwrap_or_else(|| st.effective_max_quota_pct(now_ms) >= 90.0);
                 let apply_cooldown = lease.node_type == NodeType::GeminiEnv
                     || failure.cooldown_scope.is_some()
                     || retry_ms.is_some_and(|ms| ms > 5_000)
-                    || st.max_quota_pct() >= 90.0;
+                    || quota_near_limit;
 
                 if apply_cooldown {
                     if scope.as_str() == "*" {
@@ -669,39 +706,67 @@ pub fn apply_failure(
                 if st.consecutive_failures < PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD
                     || st.has_committed_in_flight()
                 {
+                    let scope = resolve_cooldown_scope(lease, failure, true);
                     let dur_ms = failure
                         .retry_after_sec
                         .map(|s| s.saturating_mul(1000))
                         .unwrap_or(PRE_COMMIT_TIMEOUT_MODEL_COOLDOWN_MS);
-                    let entry = st.model_cooldowns.entry(lease.model.clone()).or_insert(
-                        ModelCooldownEntry {
-                            until_ms: 0,
-                            reason: CompactString::const_new("timeout"),
-                            ladder_step: 0,
-                        },
-                    );
-                    let target_until = now_ms.saturating_add(dur_ms);
-                    if target_until >= entry.until_ms {
-                        entry.until_ms = target_until;
-                        entry.reason = CompactString::const_new("timeout");
-                    }
-                    emit_cooldown_detail = Some(format!(
-                        "model={} dur_ms={dur_ms} reason=timeout",
-                        lease.model
-                    ));
-                    if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
-                        pre_snap.persisted_model_penalty = true;
-                        penalty_to_persist = Some(NodePenaltyDto {
-                            node_key: lease.node_key.clone(),
-                            node_type: lease.node_type,
-                            node_id: lease.node_id.clone(),
-                            model_scope: lease.model.clone(),
-                            reason: CompactString::const_new("timeout"),
-                            cooldown_until_ms: entry.until_ms,
-                            ladder_step: entry.ladder_step,
-                            permanent: false,
-                            updated_at_ms: now_ms,
-                        });
+                    if scope.as_str() == "*" {
+                        let target_until = now_ms.saturating_add(dur_ms);
+                        if st.node_cooldown_until_ms <= now_ms
+                            || target_until >= st.node_cooldown_until_ms
+                        {
+                            st.node_cooldown_until_ms = target_until;
+                            st.node_cooldown_reason = Some(CompactString::const_new("timeout"));
+                        }
+                        emit_cooldown_detail = Some(format!("node dur_ms={dur_ms} reason=timeout"));
+                        if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                            pre_snap.persisted_node_penalty = true;
+                            penalty_to_persist = Some(NodePenaltyDto {
+                                node_key: lease.node_key.clone(),
+                                node_type: lease.node_type,
+                                node_id: lease.node_id.clone(),
+                                model_scope: CompactString::const_new("*"),
+                                reason: st
+                                    .node_cooldown_reason
+                                    .clone()
+                                    .unwrap_or_else(|| CompactString::const_new("timeout")),
+                                cooldown_until_ms: st.node_cooldown_until_ms,
+                                ladder_step: st.node_cooldown_step,
+                                permanent: false,
+                                updated_at_ms: now_ms,
+                            });
+                        }
+                    } else {
+                        let entry =
+                            st.model_cooldowns
+                                .entry(scope.clone())
+                                .or_insert(ModelCooldownEntry {
+                                    until_ms: 0,
+                                    reason: CompactString::const_new("timeout"),
+                                    ladder_step: 0,
+                                });
+                        let target_until = now_ms.saturating_add(dur_ms);
+                        if entry.until_ms <= now_ms || target_until >= entry.until_ms {
+                            entry.until_ms = target_until;
+                            entry.reason = CompactString::const_new("timeout");
+                        }
+                        emit_cooldown_detail =
+                            Some(format!("model={scope} dur_ms={dur_ms} reason=timeout"));
+                        if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
+                            pre_snap.persisted_model_penalty = true;
+                            penalty_to_persist = Some(NodePenaltyDto {
+                                node_key: lease.node_key.clone(),
+                                node_type: lease.node_type,
+                                node_id: lease.node_id.clone(),
+                                model_scope: scope,
+                                reason: CompactString::const_new("timeout"),
+                                cooldown_until_ms: entry.until_ms,
+                                ladder_step: entry.ladder_step,
+                                permanent: false,
+                                updated_at_ms: now_ms,
+                            });
+                        }
                     }
                 } else {
                     let step = if lease.is_probe_one {
@@ -716,9 +781,14 @@ pub fn apply_failure(
                         .retry_after_sec
                         .map(|s| s.saturating_mul(1000))
                         .unwrap_or(NODE_COOLDOWN_LADDER_MS[step as usize]);
-                    st.node_cooldown_until_ms = now_ms.saturating_add(dur_ms);
-                    st.node_cooldown_reason =
-                        Some(CompactString::from(format!("http_{}", failure.http_status)));
+                    let target_until = now_ms.saturating_add(dur_ms);
+                    let reason = CompactString::from(format!("http_{}", failure.http_status));
+                    if st.node_cooldown_until_ms <= now_ms
+                        || target_until >= st.node_cooldown_until_ms
+                    {
+                        st.node_cooldown_until_ms = target_until;
+                        st.node_cooldown_reason = Some(reason.clone());
+                    }
                     emit_cooldown_detail =
                         Some(format!("node http={} dur_ms={dur_ms}", failure.http_status));
                     if dur_ms > LONG_COOLDOWN_PERSIST_THRESHOLD_MS {
@@ -728,7 +798,7 @@ pub fn apply_failure(
                             node_type: lease.node_type,
                             node_id: lease.node_id.clone(),
                             model_scope: CompactString::const_new("*"),
-                            reason: CompactString::from(format!("http_{}", failure.http_status)),
+                            reason: st.node_cooldown_reason.clone().unwrap_or(reason),
                             cooldown_until_ms: st.node_cooldown_until_ms,
                             ladder_step: st.node_cooldown_step,
                             permanent: false,
@@ -816,6 +886,7 @@ pub fn apply_failure(
             failure.error_message.as_deref(),
         );
 
+        poison_tracker.retain(|_, w| w.expires_at_ms > now_ms);
         let rollback_hits = {
             let mut entry = poison_tracker
                 .entry(lease.request_id.clone())
@@ -830,7 +901,7 @@ pub fn apply_failure(
                 if !entry.hits.iter().any(|h| h.node_key == lease.node_key) {
                     entry.hits.push(pre_snap);
                 }
-                if entry.hits.len() >= 2 {
+                if has_independent_poison_hits(&entry.hits) {
                     Some(entry.hits.clone())
                 } else {
                     None
@@ -843,6 +914,9 @@ pub fn apply_failure(
                 None
             }
         };
+        if rollback_hits.is_some() {
+            poison_tracker.remove(&lease.request_id);
+        }
 
         if let Some(hits) = rollback_hits {
             // Rollback cooldowns & failure counters on ALL nodes hit by this poison request!
@@ -1252,6 +1326,7 @@ mod tests {
                 apply_failure(
                     &lease,
                     &failure,
+                    None,
                     &nodes,
                     &poison_tracker,
                     &provider_last_healthy,
@@ -1353,5 +1428,352 @@ mod tests {
         let st = rt.inner.lock();
         assert!(!st.has_committed_in_flight());
         assert!(st.committed_leases.is_empty());
+    }
+
+    #[test]
+    fn poison_tracker_requires_distinct_exit_id_when_present_and_preserves_none_behavior() {
+        let make_lease = |node_id: &str, req_id: &str| ActiveLease {
+            lease_id: CompactString::from(format!("ls_{node_id}_{req_id}")),
+            request_id: CompactString::from(req_id),
+            attempt_no: 1,
+            controller_epoch: CompactString::const_new("ep1"),
+            origin_pool_id: CompactString::const_new("pool_1"),
+            resolved_pool_id: CompactString::const_new("pool_1"),
+            node_key: CompactString::from(format!("claude_vm:{node_id}")),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(node_id),
+            provider: Provider::Anthropic,
+            model: CompactString::const_new("claude-sonnet-4"),
+            model_group: None,
+            model_family: ModelFamily::Claude,
+            quota_group: None,
+            session_key: ScopedSessionKey::new("pool_1", ModelFamily::Claude, "sess_1"),
+            parent_session_key: None,
+            machine_id: None,
+            daily_account_key: None,
+            is_ephemeral_probe: false,
+            is_probe_one: false,
+            stood_in: false,
+            preserve_machine_home: false,
+            keep_session_pin: false,
+            prior_node_key: None,
+            prior_generation: 0,
+            parent_node_key: None,
+            reset_generation: 0,
+            target_generation: 0,
+            committed: false,
+            strict_session_overflow: false,
+            gate_hold: None,
+            created_at_ms: 1_000,
+            expires_at_ms: 10_000,
+        };
+        let setup = || {
+            let nodes = DashMap::new();
+            for id in ["vm1", "vm2", "vm3"] {
+                nodes.insert(
+                    CompactString::from(format!("claude_vm:{id}")),
+                    Arc::new(NodeRuntimeState::default()),
+                );
+            }
+            let poison_tracker = DashMap::new();
+            let provider_last_healthy = DashMap::new();
+            mark_provider_healthy(&provider_last_healthy, Provider::Anthropic, 1_000);
+            (
+                nodes,
+                poison_tracker,
+                provider_last_healthy,
+                AtomicU64::new(0),
+                DirtyDeltaRing::new(),
+                EventRingBuffer::new("ep1"),
+            )
+        };
+        let fail_with_exit = |exit_id: Option<&str>| FailureReport {
+            http_status: 403,
+            error_class: ErrorClass::Transport,
+            error_signature: Some("proxy_edge_403".to_owned()),
+            exit_id: exit_id.map(str::to_owned),
+            ..Default::default()
+        };
+
+        // 1. Same exit_id across 2 distinct nodes must NOT trigger PoisonAbort;
+        //    a 3rd node on a distinct exit_id DOES trigger and rolls back all 3.
+        let (nodes, pt, plh, sink, delta, events) = setup();
+        assert_eq!(
+            apply_failure(
+                &make_lease("vm1", "r_shared"),
+                &fail_with_exit(Some("px-shared")),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_001
+            ),
+            FailureVerdict::Recorded
+        );
+        assert_eq!(
+            apply_failure(
+                &make_lease("vm2", "r_shared"),
+                &fail_with_exit(Some("px-shared")),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_002
+            ),
+            FailureVerdict::Recorded,
+            "co-located slots sharing one exit_id must not trigger PoisonAbort"
+        );
+        assert!(matches!(
+            apply_failure(
+                &make_lease("vm3", "r_shared"),
+                &fail_with_exit(Some("px-other")),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_003
+            ),
+            FailureVerdict::PoisonAbort(_)
+        ));
+        for id in ["vm1", "vm2", "vm3"] {
+            let key = format!("claude_vm:{id}");
+            let rt = nodes.get(key.as_str()).unwrap();
+            let st = rt.inner.lock();
+            assert_eq!(st.consecutive_failures, 0, "{id} should be rolled back");
+        }
+
+        // 2. None exit_id on both nodes preserves original >=2 distinct node_key behavior.
+        let (nodes, pt, plh, sink, delta, events) = setup();
+        assert_eq!(
+            apply_failure(
+                &make_lease("vm1", "r_none"),
+                &fail_with_exit(None),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_001
+            ),
+            FailureVerdict::Recorded
+        );
+        assert!(matches!(
+            apply_failure(
+                &make_lease("vm2", "r_none"),
+                &fail_with_exit(None),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_002
+            ),
+            FailureVerdict::PoisonAbort(_)
+        ));
+
+        // 3. Mixed Some + None does not falsely assume exit independence.
+        let (nodes, pt, plh, sink, delta, events) = setup();
+        assert_eq!(
+            apply_failure(
+                &make_lease("vm1", "r_mix"),
+                &fail_with_exit(Some("px-a")),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_001
+            ),
+            FailureVerdict::Recorded
+        );
+        assert_eq!(
+            apply_failure(
+                &make_lease("vm2", "r_mix"),
+                &fail_with_exit(None),
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_002
+            ),
+            FailureVerdict::Recorded
+        );
+    }
+
+    #[test]
+    fn timeout_respects_quota_group_scope_rolls_back_on_poison_and_preserves_longer_node_cooldown()
+    {
+        let nodes: DashMap<NodeKey, Arc<NodeRuntimeState>> = DashMap::new();
+        let pt: DashMap<RequestId, PoisonWindow> = DashMap::new();
+        let plh: DashMap<Provider, AtomicU64> = DashMap::new();
+        let sink = AtomicU64::new(0);
+        let delta = DirtyDeltaRing::new();
+        let events = EventRingBuffer::new("ep1");
+        mark_provider_healthy(&plh, Provider::Google, 1_000);
+
+        let nk1 = CompactString::const_new("gemini_env:g1");
+        let nk2 = CompactString::const_new("gemini_env:g2");
+        nodes.insert(nk1.clone(), Arc::new(NodeRuntimeState::default()));
+        nodes.insert(nk2.clone(), Arc::new(NodeRuntimeState::default()));
+
+        // Seed an expired poison window to confirm TTL eviction.
+        pt.insert(
+            CompactString::const_new("stale_req"),
+            PoisonWindow {
+                signature: "stale".to_owned(),
+                hits: Vec::new(),
+                expires_at_ms: 999,
+            },
+        );
+
+        let make_gemini_lease = |id: &str, nk: &NodeKey| ActiveLease {
+            lease_id: CompactString::from(format!("l_{id}")),
+            request_id: CompactString::const_new("req_gem_timeout_poison"),
+            attempt_no: 1,
+            controller_epoch: CompactString::const_new("ep1"),
+            origin_pool_id: CompactString::const_new("p1"),
+            resolved_pool_id: CompactString::const_new("p1"),
+            model: CompactString::const_new("gemini-2.5-pro"),
+            model_group: None,
+            model_family: ModelFamily::Gemini,
+            quota_group: Some(CompactString::const_new("pro")),
+            provider: Provider::Google,
+            node_key: nk.clone(),
+            node_type: NodeType::GeminiEnv,
+            node_id: CompactString::from(id),
+            session_key: ScopedSessionKey::new("p1", ModelFamily::Gemini, "s1"),
+            parent_session_key: None,
+            machine_id: None,
+            daily_account_key: None,
+            is_ephemeral_probe: false,
+            is_probe_one: false,
+            stood_in: false,
+            preserve_machine_home: false,
+            keep_session_pin: false,
+            prior_node_key: None,
+            prior_generation: 0,
+            parent_node_key: None,
+            reset_generation: 0,
+            target_generation: 0,
+            committed: false,
+            strict_session_overflow: false,
+            gate_hold: None,
+            created_at_ms: 1_000,
+            expires_at_ms: 60_000,
+        };
+
+        let timeout_fail = FailureReport {
+            http_status: 504,
+            error_class: ErrorClass::Timeout,
+            error_signature: Some("gateway_timeout".to_owned()),
+            error_message: Some("upstream gateway timed out".to_owned()),
+            exit_id: None,
+            cooldown_scope: None,
+            retry_after_sec: None,
+            quota_headers: None,
+        };
+
+        assert_eq!(
+            apply_failure(
+                &make_gemini_lease("g1", &nk1),
+                &timeout_fail,
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_010,
+            ),
+            FailureVerdict::Recorded
+        );
+        assert!(
+            !pt.contains_key("stale_req"),
+            "expired poison window must be evicted"
+        );
+        {
+            let rt1 = nodes.get(&nk1).unwrap();
+            let st1 = rt1.inner.lock();
+            assert!(st1.model_cooldowns.contains_key("group:pro"));
+            assert!(!st1.model_cooldowns.contains_key("gemini-2.5-pro"));
+        }
+
+        // Second healthy Gemini node hits identical 504 -> PoisonAbort rolls back `group:pro` cleanly
+        // and evicts the completed poison window.
+        assert!(matches!(
+            apply_failure(
+                &make_gemini_lease("g2", &nk2),
+                &timeout_fail,
+                None,
+                &nodes,
+                &pt,
+                &plh,
+                &sink,
+                &delta,
+                &events,
+                1_020,
+            ),
+            FailureVerdict::PoisonAbort(_)
+        ));
+        assert!(pt.is_empty(), "aborted poison window must be removed");
+        for nk in [&nk1, &nk2] {
+            let rt = nodes.get(nk).unwrap();
+            let st = rt.inner.lock();
+            assert!(
+                st.model_cooldowns.is_empty(),
+                "orphaned model cooldown left on {nk}"
+            );
+            assert_eq!(st.consecutive_failures, 0);
+        }
+
+        // Escalated pre-commit timeout (>=3 failures) must never shorten an active longer node cooldown.
+        {
+            let rt1 = nodes.get(&nk1).unwrap();
+            let mut st = rt1.inner.lock();
+            st.consecutive_failures = 2;
+            st.node_cooldown_until_ms = 500_000;
+            st.node_cooldown_reason = Some(CompactString::const_new("auth_error"));
+        }
+        let short_timeout = FailureReport {
+            retry_after_sec: Some(5),
+            ..timeout_fail
+        };
+        let mut escalated_lease = make_gemini_lease("g1", &nk1);
+        escalated_lease.request_id = CompactString::const_new("req_escalated");
+        apply_failure(
+            &escalated_lease,
+            &short_timeout,
+            None,
+            &nodes,
+            &pt,
+            &plh,
+            &sink,
+            &delta,
+            &events,
+            2_000,
+        );
+        let rt1 = nodes.get(&nk1).unwrap();
+        let st1 = rt1.inner.lock();
+        assert_eq!(st1.node_cooldown_until_ms, 500_000);
+        assert_eq!(st1.node_cooldown_reason.as_deref(), Some("auth_error"));
     }
 }
