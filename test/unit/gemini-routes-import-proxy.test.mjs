@@ -246,8 +246,8 @@ test('POST /environments/:id/models returns call_models/models and preserves str
   })
   const okModels = await runModels('POST', `${root}/environments/${baseEnv.id}/models`)
   assert.equal(okModels.status, 200)
-  assert.deepEqual(okModels.body.data.models, ['gemini-4-neon', 'gemini-3.8-flash'])
-  assert.deepEqual(okModels.body.data.call_models, ['gemini-4-neon', 'gemini-3.8-flash'])
+  assert.deepEqual(okModels.body.data.models, ['gemini-4-neon', 'gemini-3.8-flash', 'gemini-2.5-pro'])
+  assert.deepEqual(okModels.body.data.call_models, ['gemini-4-neon', 'gemini-3.8-flash', 'gemini-2.5-pro'])
   assert.equal(okModels.body.data.models_discovered, true)
 
   // 2. Real UDS socket test (on Linux x64) verifying hostRequest status/code propagation
@@ -1813,4 +1813,40 @@ test('Gemini panel inventoryCache re-projects live slotPrefs (#3245), owner, and
   )
   assert.equal(rSteady304.statusCode, 304)
   assert.equal(listCalls, 1)
+})
+
+test('account discovery remains complete when every model is disabled, but downstream policy stays closed', async (t) => {
+  const {
+    setGeminiModelPolicyTestHooks,
+    saveGeminiModelPolicy,
+    getGeminiModelPolicy,
+    isGeminiModelEnabled,
+    listGeminiPolicyModels,
+  } = await import('../../src/lib/protocol/gemini-model-policy.mjs')
+  setGeminiModelPolicyTestHooks({ settings: { get: (_key, fallback) => fallback, set() {} } })
+  t.after(() => setGeminiModelPolicyTestHooks(null))
+  const policy = getGeminiModelPolicy()
+  for (const row of Object.values(policy.models)) row.enabled = false
+  saveGeminiModelPolicy({ ...policy, allow_third_party_models: false })
+  let models = ['gemini-4-neon-low', 'gemini-4-neon-high', 'claude-sonnet-4-6-high', 'tab_flash_lite_preview']
+  const run = makePanel({
+    proxies: [
+      { id: 'px-platform', enabled: true, status: 'ok', owner_user_id: null, url: 'socks5://198.51.100.10:1080' },
+    ],
+    callHost: () => ({ ...baseEnv, call_models: models }),
+  })
+  const response = await run('POST', root + '/environments/' + baseEnv.id + '/models')
+  assert.equal(response.status, 200)
+  assert.deepEqual(response.body.data.models, ['gemini-4-neon', 'ag-claude-sonnet-4-6'])
+  assert.deepEqual(response.body.data.call_models, response.body.data.models)
+  assert.deepEqual(response.body.data.model_enabled, { 'gemini-4-neon': false, 'ag-claude-sonnet-4-6': false })
+  assert.deepEqual(response.body.data.model_efforts['gemini-4-neon'].supported_efforts, ['low', 'high'])
+  assert.equal(response.body.data.models_discovered, true)
+  assert.deepEqual(listGeminiPolicyModels(), [])
+  assert.equal(isGeminiModelEnabled('gemini-4-neon-high'), false)
+  assert.equal(isGeminiModelEnabled('ag-claude-sonnet-4-6'), false)
+  models = []
+  const empty = await run('POST', root + '/environments/' + baseEnv.id + '/models')
+  assert.notEqual(empty.status, 200)
+  assert.match(JSON.stringify(empty.body), /gemini_models_empty/)
 })
