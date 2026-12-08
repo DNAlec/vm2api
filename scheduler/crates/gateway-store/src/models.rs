@@ -69,7 +69,7 @@ pub struct ApiKeyAuthRecord {
 
 fn strip_cc_1m_suffix(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case("[1m]") {
+    if trimmed.len() >= 4 && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b"[1m]") {
         trimmed[..trimmed.len() - 4].trim()
     } else {
         trimmed
@@ -585,6 +585,14 @@ pub struct VmRuntimeRecord {
     pub owner_id: Option<CompactString>,
     pub schedulable: bool,
     pub fingerprint_machine_id: Option<CompactString>,
+    /// Linux guest `/etc/machine-id` recorded in `fingerprint.guest_machine_id`
+    /// (distinct from 64-hex CC telemetry `fingerprint.machine_id`).
+    #[serde(default)]
+    pub guest_machine_id: Option<CompactString>,
+    /// Whether this slot runs on a KVM hypervisor (`runtime.type` / `runtime_type`
+    /// in `kvm | qemu | libvirt`), matching `isKvmRuntime` in `src/lib/vm/runtime-kind.mjs`.
+    #[serde(default)]
+    pub is_kvm: bool,
     #[serde(default)]
     pub virtual_cwd: Option<String>,
     #[serde(default)]
@@ -607,6 +615,13 @@ pub struct VmRuntimeRecord {
     /// Whether `GeminiEnv` bypasses per-model group quota gates.
     #[serde(default)]
     pub bypass_model_group_quota: bool,
+    /// Optional per-slot 64-hex HMAC seed for account-isolated outbound session derivation
+    /// (`machine_profile.session_id_seed`).
+    #[serde(default)]
+    pub session_id_seed: Option<CompactString>,
+    /// Persisted per-slot session epoch (`vm.slot_epoch`, default 0).
+    #[serde(default)]
+    pub slot_epoch: u64,
 }
 
 impl VmRuntimeRecord {
@@ -929,6 +944,28 @@ pub struct InflightMeta {
     pub vm_id: Option<CompactString>,
     pub started_at_ms: u64,
     pub phase: CompactString,
+    #[serde(default)]
+    pub attempt_count: u32,
+    #[serde(default)]
+    pub ttft_ms: Option<i64>,
+    #[serde(default)]
+    pub account_id: Option<CompactString>,
+    #[serde(default)]
+    pub outbound_session_id: Option<CompactString>,
+    #[serde(default)]
+    pub vm_owner_user_id: Option<CompactString>,
+    #[serde(default)]
+    pub stream: Option<bool>,
+    #[serde(default)]
+    pub has_tools: Option<bool>,
+    #[serde(default)]
+    pub method: Option<CompactString>,
+    #[serde(default)]
+    pub path: Option<CompactString>,
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    #[serde(default)]
+    pub client_ip: Option<CompactString>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1256,5 +1293,11 @@ mod tests {
                 "API-only key is not authorized for CRAG agent sessions"
             ))
         );
+    }
+
+    #[test]
+    fn strip_cc_1m_suffix_handles_multibyte_utf8_model_names_without_panicking() {
+        assert_eq!(strip_cc_1m_suffix("claude-模型ab"), "claude-模型ab");
+        assert_eq!(strip_cc_1m_suffix("claude-模型 [1M]"), "claude-模型");
     }
 }

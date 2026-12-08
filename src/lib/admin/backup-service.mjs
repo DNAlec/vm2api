@@ -54,6 +54,7 @@ import { invalidateReadCache, isVmRecordFile } from '../vm/vm-file.mjs'
 // keep the historical export surface for tests and callers.
 export { tarAvailable } from './backup-core.mjs'
 
+const RESTORE_SAFETY_SNAPSHOT = Symbol('restore safety snapshot')
 const SCHEDULE_KEY = 'backup_schedule'
 
 export const DEFAULT_SCHEDULE = {
@@ -240,7 +241,9 @@ export class BackupService {
    *
    * @returns {Promise<backup record>}
    */
-  async createBackup({ kind = 'manual', note = null } = {}) {
+  async createBackup({ kind = 'manual', note = null } = {}, owner = null) {
+    if (this.isRestoring && owner !== RESTORE_SAFETY_SNAPSHOT)
+      throw Object.assign(new Error('restore already in progress'), { code: 'restore_in_progress' })
     if (this._running) throw Object.assign(new Error('backup already in progress'), { code: 'backup_in_progress' })
     this._running = true
     const id = 'bak_' + crypto.randomBytes(6).toString('hex')
@@ -449,6 +452,12 @@ export class BackupService {
         try {
           manifest = JSON.parse(fs.readFileSync(path.join(tmp, 'manifest.json'), 'utf8'))
         } catch {}
+        if (manifest?.engine && manifest.engine !== 'postgres') {
+          throw Object.assign(
+            new Error(`backup engine (${manifest.engine}) is incompatible with current database (postgres)`),
+            { code: 'backup_incompatible' },
+          )
+        }
 
         const pgDumpFile = path.join(tmp, 'db', 'kin.pgdump')
         const pgJsonFile = path.join(tmp, 'db', 'kin.pg.ndjson.gz')
@@ -505,7 +514,7 @@ export class BackupService {
    * automatic `pre_restore` safety-net snapshot. Re-binds stores via onRestored.
    */
   async restoreBackup(id) {
-    const rec = this._repo().get(id)
+    const rec = await this._repo().getAsync(id)
     if (!rec) throw Object.assign(new Error('backup not found'), { code: 'backup_not_found' })
     if (rec.status !== 'ok')
       throw Object.assign(new Error('backup record is not restorable'), { code: 'backup_not_ok' })
@@ -513,7 +522,7 @@ export class BackupService {
       throw Object.assign(new Error('backup file missing on disk'), { code: 'backup_file_missing' })
     }
     if (this.isRestoring) throw Object.assign(new Error('restore already in progress'), { code: 'restore_in_progress' })
-
+    if (this._running) throw Object.assign(new Error('backup already in progress'), { code: 'backup_in_progress' })
     // integrity: archive checksum must match the record
     const actual = sha256File(rec.file_path)
     if (rec.sha256 && actual !== rec.sha256) {
@@ -521,16 +530,19 @@ export class BackupService {
     }
 
     this.isRestoring = true
-    await notifyRustGatewayRestoring(true)
     let tmp = null
     try {
+      await notifyRustGatewayRestoring(true)
       // 0. preflight format, manifest/inner checksums, engine compatibility, and pg_restore
       const prepared = await this._prepareRestoreArchive(rec)
       tmp = prepared.tmp
       const dbFile = prepared.dbFile
 
       // 1. safety net snapshot of the current state (only after preflight passes)
-      const pre = await this.createBackup({ kind: 'pre_restore', note: `before restore of ${rec.id}` })
+      const pre = await this.createBackup(
+        { kind: 'pre_restore', note: `before restore of ${rec.id}` },
+        RESTORE_SAFETY_SNAPSHOT,
+      )
 
       // 2. restore PostgreSQL database
       await this._restorePostgresSnapshot(dbFile)
@@ -588,7 +600,7 @@ export class BackupService {
       //    pre_restore snapshot (and any other on-disk archives) so the
       //    user can still see/undo from the panel.
       try {
-        this._registerOrphanArchives([pre, rec])
+        await this._registerOrphanArchivesAsync([pre, rec])
       } catch {}
 
       // 7. re-bind stores to the fresh connection. A failed rebind leaves the
@@ -690,6 +702,42 @@ export class BackupService {
     }
   }
 
+  async _registerOrphanArchivesAsync(known = []) {
+    const repo = this._repo()
+    const existing = new Set((await repo.listAsync({ limit: 500 })).map((r) => r.file_name))
+    for (const rec of known) {
+      if (rec?.file_name && !existing.has(rec.file_name) && rec.file_path && fs.existsSync(rec.file_path)) {
+        try {
+          await repo.insertAsync(rec)
+          existing.add(rec.file_name)
+        } catch {}
+      }
+    }
+    if (!fs.existsSync(this.backupDir)) return
+    for (const f of fs.readdirSync(this.backupDir)) {
+      if (!/^kin-backup-.*\.(tar\.gz|db\.gz|pgdump|pg\.ndjson\.gz)$/.test(f) || existing.has(f)) continue
+      const fp = path.join(this.backupDir, f)
+      try {
+        const st = fs.statSync(fp)
+        await repo.insertAsync({
+          id: 'bak_' + crypto.randomBytes(6).toString('hex'),
+          created_at: st.mtime.toISOString(),
+          kind: 'imported',
+          status: 'ok',
+          file_path: fp,
+          file_name: f,
+          size_bytes: st.size,
+          sha256: sha256File(fp),
+          db_bytes: null,
+          includes: null,
+          error: null,
+          note: 're-registered from disk after restore',
+        })
+        existing.add(f)
+      } catch {}
+    }
+  }
+
   // ---------- scheduler ----------
 
   /** Auto-backup checker: every checkIntervalMs + a catch-up run at boot. */
@@ -697,7 +745,7 @@ export class BackupService {
     this.stopScheduler()
     const check = async () => {
       try {
-        if (this.shouldRunScheduled()) {
+        if (await this.shouldRunScheduledAsync()) {
           const rec = await this.createBackup({ kind: 'scheduled' })
           console.log(`[backup] scheduled backup completed (${Math.round((rec.size_bytes || 0) / 1048576)} MiB)`)
         }
@@ -716,6 +764,14 @@ export class BackupService {
     const cfg = this.getSchedule()
     if (!cfg.enabled || this._running || this.isRestoring) return false
     const last = this._repo().lastSuccessful({})
+    if (!last) return true
+    return now - Date.parse(last.created_at) >= cfg.interval_hours * 3600_000
+  }
+
+  async shouldRunScheduledAsync(now = Date.now()) {
+    const cfg = await this.getScheduleAsync()
+    if (!cfg.enabled || this._running || this.isRestoring) return false
+    const last = await this._repo().lastSuccessfulAsync({})
     if (!last) return true
     return now - Date.parse(last.created_at) >= cfg.interval_hours * 3600_000
   }

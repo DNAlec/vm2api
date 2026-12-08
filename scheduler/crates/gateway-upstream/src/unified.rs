@@ -32,6 +32,14 @@ use crate::failover::{
     extract_rejected_betas_from_error_body,
 };
 use crate::lease_guard::LeaseGuard;
+use crate::log_fields::{
+    api_key_kind_for_log, compute_model_mismatch, extract_device_id_from_body,
+    extract_session_id_from_anthropic_body, extract_session_id_from_metadata,
+    extract_upstream_error_type, flat_stop_reason_to_log, normalize_reasoning_effort,
+    reasoning_effort_of_inbound, resolve_anthropic_logged_reasoning_effort,
+    resolve_codex_logged_reasoning_effort, resolve_gemini_logged_reasoning_effort,
+    session_id_for_log,
+};
 use crate::media_materialize::{RemoteImageMaterializeOptions, materialize_remote_image_sources};
 use crate::pricing::{
     AdvisorIterationUsage, ImageUsageInput, PriceCatalog, PricingChannelContext,
@@ -88,10 +96,12 @@ use gateway_proto::wire::{
 use gateway_proto::{
     BuildSegmentRecordInput, CacheTtl as ProtoCacheTtl, InboundGateOutcome, OfficialCcTier,
     PreparePrefixRequest, PreparedSanitizerPrefix, RawSseGateInput, SanitizerChannel,
-    SanitizerPrefixCommit, SseMode, SseProcessorConfig, SseStreamProcessor, SseTransformOptions,
-    SseTransformPlan, blocked_client_for, claude_code_only_from_routing, compute_policy_digest,
-    compute_segment_digest, evaluate_inbound_gates, evaluate_raw_sse_fast_path_parity,
-    materialize_cached_segment, parse_anthropic_inbound,
+    SanitizerPrefixCommit, SessionIdentityInput, SseMode, SseProcessorConfig, SseStreamProcessor,
+    SseTransformOptions, SseTransformPlan, blocked_client_for, claude_code_only_from_routing,
+    compute_policy_digest, compute_segment_digest, evaluate_inbound_gates,
+    evaluate_raw_sse_fast_path_parity, materialize_cached_segment,
+    outbound_session_mode_from_routing, parse_anthropic_inbound,
+    resolve_scheduler_session_identity, session_context_discriminator, uuid_from_seed,
 };
 use gateway_risk::{
     GEMINI_429_BLOCK_MESSAGE, PreDispatchDecision, PreDispatchInput,
@@ -105,7 +115,7 @@ use gateway_sanitize::codex::CodexPreSanitizer;
 use gateway_sanitize::gemini_waf::{GeminiWafConfig, GeminiWafPreSanitizer};
 use gateway_sanitize::redactor::{NativeRedactor, RedactorConfig, SseRedactionRestorer};
 use gateway_store::{
-    ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, FleetSnapshotStore,
+    ApiEndpointRecord, ApiKeyAuthRecord, BillingDelta, FleetSnapshotStore, InflightMeta, LogSink,
     NO_ELIGIBLE_NODE_SENTINEL, RiskPrincipal, UsageLogRow,
 };
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
@@ -120,6 +130,115 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+/// RAII guard for unified data-plane live inflight tracking (`vm2api:live:inflight` +
+/// `vm2api:live:req:{id}`), mirroring Node `RequestLogger` + legacy `failover::InflightGuard`.
+/// Tracks `routing` -> `acquiring` -> `streaming` phase transitions and guarantees
+/// `LogSink::clear_inflight` on completion, error, abort, or task drop.
+struct UnifiedInflightGuard {
+    log_sink: Arc<dyn LogSink>,
+    request_id: CompactString,
+    meta: InflightMeta,
+    cleared: bool,
+}
+
+impl UnifiedInflightGuard {
+    fn start(log_sink: Arc<dyn LogSink>, meta: InflightMeta) -> Self {
+        let request_id = meta.request_id.clone();
+        log_sink.mark_inflight(request_id.as_str(), &meta);
+        Self {
+            log_sink,
+            request_id,
+            meta,
+            cleared: false,
+        }
+    }
+
+    fn update_phase(&mut self, mutate: impl FnOnce(&mut InflightMeta)) {
+        if self.cleared {
+            return;
+        }
+        mutate(&mut self.meta);
+        self.log_sink
+            .mark_inflight(self.request_id.as_str(), &self.meta);
+    }
+
+    fn clear_now(&mut self) {
+        if !self.cleared {
+            self.cleared = true;
+            self.log_sink.clear_inflight(self.request_id.as_str());
+        }
+    }
+}
+
+impl Drop for UnifiedInflightGuard {
+    fn drop(&mut self) {
+        self.clear_now();
+    }
+}
+
+#[derive(Clone, Debug)]
+struct UnifiedSchedulerIdentityResolution {
+    effective_pre_session_id: Option<CompactString>,
+    session_id_source: Option<CompactString>,
+    parent_session_id: Option<CompactString>,
+    is_ephemeral_probe: bool,
+    has_stable_session: bool,
+}
+
+fn resolve_unified_scheduler_identity(
+    ctx: &UnifiedRequestContext,
+    facts: &gateway_ir::RoutingFacts,
+    origin_pool_id: &PoolId,
+    effective_device_id: Option<&CompactString>,
+    inbound_body_json: &Value,
+    inbound_parent_session_id: Option<&CompactString>,
+    is_anthropic_count_tokens: bool,
+) -> UnifiedSchedulerIdentityResolution {
+    let resolved = resolve_scheduler_session_identity(&SessionIdentityInput {
+        request_id: ctx.request_id.as_str(),
+        pool_id: origin_pool_id.as_str(),
+        api_key_id: ctx.api_key.id.as_str(),
+        machine_id: effective_device_id.map(CompactString::as_str),
+        explicit_metadata_session_id: facts.session_key.as_deref().unwrap_or(""),
+        explicit_parent_session_id: inbound_parent_session_id.map(CompactString::as_str),
+        headers: &ctx.headers,
+        body_json: inbound_body_json,
+    });
+    let is_ephemeral_probe = is_anthropic_count_tokens
+        || (ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesWs
+            && resolved.is_ephemeral_probe);
+    let has_stable_session = matches!(
+        resolved.session_id_source.as_deref(),
+        Some("explicit" | "subagent" | "derived_multi_turn" | "derived_first_turn")
+    );
+    let effective_pre_session_id = if has_stable_session {
+        Some(resolved.session_id)
+    } else {
+        Some(CompactString::from(uuid::Uuid::new_v4().to_string()))
+    };
+    let session_id_source = resolved
+        .session_id_source
+        .or_else(|| Some(CompactString::const_new("generated_random")));
+    let parent_session_id = resolved
+        .parent_session_id
+        .or_else(|| inbound_parent_session_id.cloned());
+    UnifiedSchedulerIdentityResolution {
+        effective_pre_session_id,
+        session_id_source,
+        parent_session_id,
+        is_ephemeral_probe,
+        has_stable_session,
+    }
+}
+
+fn inbound_body_has_tools(val: &Value) -> bool {
+    match val.get("tools") {
+        Some(Value::Array(arr)) => !arr.is_empty(),
+        Some(Value::Object(map)) => !map.is_empty(),
+        _ => false,
+    }
+}
 
 const MAX_PREV_RESPONSES: usize = 2_048;
 const PREV_RESPONSE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -205,6 +324,20 @@ impl InboundEndpointKind {
             | Self::OpenAiResponsesWs
             | Self::OpenAiResponsesInputTokens => WireProtocol::OpenAiResponses,
             Self::Gemini { .. } => WireProtocol::Gemini,
+        }
+    }
+
+    /// Canonical `usage_logs.protocol` value matching Node SSOT (`anthropic.messages`,
+    /// `openai.chat`, `openai.responses`, `google.gemini`).
+    pub fn log_protocol(&self) -> &'static str {
+        match self {
+            Self::AnthropicMessages | Self::AnthropicCountTokens => "anthropic.messages",
+            Self::OpenAiChatCompletions => "openai.chat",
+            Self::OpenAiResponsesHttp
+            | Self::OpenAiResponsesCompact
+            | Self::OpenAiResponsesWs
+            | Self::OpenAiResponsesInputTokens => "openai.responses",
+            Self::Gemini { .. } => "google.gemini",
         }
     }
 
@@ -1242,10 +1375,10 @@ pub(crate) fn quota_group_for_model(model: &str) -> Option<CompactString> {
     if s.is_empty() {
         return None;
     }
-    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("models/") {
+    if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"models/") {
         s = &s[7..];
     }
-    if s.len() >= 3 && s[..3].eq_ignore_ascii_case("ag-") {
+    if s.len() >= 3 && s.as_bytes()[..3].eq_ignore_ascii_case(b"ag-") {
         s = &s[3..];
     }
     let lower = s.trim().to_ascii_lowercase();
@@ -1276,10 +1409,10 @@ pub(crate) fn resolve_gemini_model_group(
     requested_effort: Option<&str>,
 ) -> Option<CompactString> {
     let mut s = model.trim();
-    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("models/") {
+    if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"models/") {
         s = &s[7..];
     }
-    if s.len() >= 3 && s[..3].eq_ignore_ascii_case("ag-") {
+    if s.len() >= 3 && s.as_bytes()[..3].eq_ignore_ascii_case(b"ag-") {
         s = &s[3..];
     }
     let cleaned = s.trim().to_ascii_lowercase();
@@ -2602,26 +2735,25 @@ impl FailoverRunner {
         );
 
         let now_ms = self.engine().now_ms();
-        let api_key_kind = if ctx.api_key.id.as_str() == "__master__" {
-            "master"
-        } else if ctx.api_key.id.starts_with("__panel:") {
-            "panel"
-        } else {
-            "managed"
-        };
+        let api_key_kind = api_key_kind_for_log(&ctx.api_key);
         let user_agent = ctx
             .headers
             .get(http::header::USER_AGENT)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
+        let inbound_val = serde_json::from_slice::<Value>(&ctx.raw_body).ok();
+        let reasoning_effort = inbound_val
+            .as_ref()
+            .and_then(reasoning_effort_of_inbound)
+            .map(str::to_owned);
         let row = UsageLogRow {
             id: uuid::Uuid::new_v4().to_string(),
             request_id: ctx.request_id.to_string(),
             created_at: crate::error::format_utc_rfc3339_ms(now_ms),
-            log_mode: Some("rust_dataplane".to_owned()),
+            log_mode: Some("normal".to_owned()),
             method: Some(ctx.method.clone()),
             path: Some(ctx.path.clone()),
-            protocol: Some(inbound_proto.as_str().to_owned()),
+            protocol: Some(ctx.endpoint_kind.log_protocol().to_owned()),
             model: (!facts.requested_model.is_empty()).then(|| facts.requested_model.clone()),
             requested_model: (!facts.requested_model.is_empty())
                 .then(|| facts.requested_model.clone()),
@@ -2631,17 +2763,19 @@ impl FailoverRunner {
             api_key_kind: Some(api_key_kind.to_owned()),
             api_key_id: Some(ctx.api_key.id.to_string()),
             user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+            group_id: Some(1),
             rate_multiplier: Some(ctx.api_key.rate_multiplier),
             via: Some("rust-scheduler".to_owned()),
-            upstream_type: Some("rust-scheduler".to_owned()),
+            upstream_type: None,
             attempt_count: Some(0),
             final_state: Some("rejected".to_owned()),
             error_code: Some(code_str.to_owned()),
             error_message: Some(sched_err.to_string()),
             error_details: details_json,
-            session_id: session_id.map(|s| s.to_string()),
-            scheduler_session_id: session_id.map(|s| s.to_string()),
-            inbound_device_id: device_id.map(|s| s.to_string()),
+            session_id: session_id_for_log(facts.session_key.as_deref()),
+            scheduler_session_id: session_id_for_log(session_id.map(|s| s.as_str())),
+            reasoning_effort,
+            inbound_device_id: session_id_for_log(device_id.map(|s| s.as_str())),
             ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
             user_agent,
             ..UsageLogRow::default()
@@ -2990,6 +3124,14 @@ impl FailoverRunner {
             }
         }
 
+        if effective_device_id.is_none() {
+            if let Ok(raw_json) = serde_json::from_slice::<Value>(&ctx.raw_body) {
+                if let Some(dev) = extract_device_id_from_body(Some(&raw_json)) {
+                    effective_device_id = Some(CompactString::from(dev));
+                }
+            }
+        }
+
         // Step 1c3: Anthropic `warmup-intercept` short-circuit (`src/lib/protocol/warmup-intercept.mjs`).
         // Answers warmup / title / haiku-ping probes before account selection without consuming a slot or quota.
         if ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages
@@ -3008,21 +3150,15 @@ impl FailoverRunner {
                     matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. });
                 if let Some(warmup_kind) = detect_warmup_intercept(&raw_json, verified_official) {
                     let now_ms = self.engine().now_ms();
-                    let api_key_kind = if ctx.api_key.is_master_session() {
-                        "master"
-                    } else if ctx.api_key.id.starts_with("__panel:") {
-                        "panel"
-                    } else {
-                        "managed"
-                    };
+                    let api_key_kind = api_key_kind_for_log(&ctx.api_key);
                     let usage_row = UsageLogRow {
                         id: uuid::Uuid::new_v4().to_string(),
                         request_id: ctx.request_id.to_string(),
                         created_at: crate::error::format_utc_rfc3339_ms(now_ms),
-                        log_mode: Some("rust_dataplane".to_owned()),
+                        log_mode: Some("normal".to_owned()),
                         method: Some(ctx.method.clone()),
                         path: Some(ctx.path.clone()),
-                        protocol: Some(inbound_proto.as_str().to_owned()),
+                        protocol: Some(ctx.endpoint_kind.log_protocol().to_owned()),
                         model: (!facts.requested_model.is_empty())
                             .then(|| facts.requested_model.clone()),
                         requested_model: (!facts.requested_model.is_empty())
@@ -3034,12 +3170,17 @@ impl FailoverRunner {
                         api_key_kind: Some(api_key_kind.to_owned()),
                         api_key_id: Some(ctx.api_key.id.to_string()),
                         user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+                        group_id: Some(1),
                         via: Some("warmup-intercept".to_owned()),
-                        upstream_type: Some("warmup-intercept".to_owned()),
+                        upstream_type: None,
                         final_state: Some("warmup-intercept".to_owned()),
+                        stop_reason: Some("end_turn".to_owned()),
                         attempt_count: Some(0),
                         input_tokens: 10,
                         output_tokens: warmup_kind.mock_output_tokens() as i64,
+                        session_id: session_id_for_log(facts.session_key.as_deref()),
+                        scheduler_session_id: session_id_for_log(facts.session_key.as_deref()),
+                        inbound_device_id: session_id_for_log(effective_device_id.as_deref()),
                         ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
                         user_agent: ctx
                             .headers
@@ -3083,8 +3224,30 @@ impl FailoverRunner {
             }
         }
 
-        // Step 1d: Zero-slot-hold `PreDispatchGate` using C4 bounded `tail_text_8kb` +
-        // `#3111` stateless `gemfp_<24hex>` derivation for Google routes without an explicit session!
+        // Step 1d: Unified `resolveSchedulerIdentity` across ALL protocols (Anthropic, OpenAI, Gemini)
+        // + `#3111` stateless `gemfp_<24hex>` strictly for Gemini refusal-guard ban keys +
+        // live `UnifiedInflightGuard` (`routing` phase) + zero-slot-hold `PreDispatchGate`!
+        let inbound_body_json =
+            serde_json::from_slice::<Value>(&ctx.raw_body).unwrap_or(Value::Null);
+        let inbound_parent_session_id =
+            extract_inbound_parent_session_id(&ctx.headers, &ctx.raw_body);
+        let is_anthropic_count_tokens =
+            ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens;
+        let sched_identity = resolve_unified_scheduler_identity(
+            &ctx,
+            &facts,
+            &origin_pool_id,
+            effective_device_id.as_ref(),
+            &inbound_body_json,
+            inbound_parent_session_id.as_ref(),
+            is_anthropic_count_tokens,
+        );
+        let effective_pre_session_id = sched_identity.effective_pre_session_id;
+        let effective_session_id_source = sched_identity.session_id_source;
+        let effective_parent_session_id = sched_identity.parent_session_id;
+        let is_ephemeral_probe = sched_identity.is_ephemeral_probe;
+        let has_stable_scheduler_session = sched_identity.has_stable_session;
+
         let gemini_prefix_seed = if model_family == ModelFamily::Gemini {
             derive_gemini_prefix_seed_from_json(&ctx.raw_body)
                 .unwrap_or_else(|| facts.tail_text_8kb.clone())
@@ -3110,7 +3273,8 @@ impl FailoverRunner {
         } else {
             facts.requested_model.clone()
         };
-        let effective_pre_session_id: Option<CompactString> = facts
+        // Keep `gemfp_<24hex>` strictly for Gemini refusal-guard ban keys (NOT `scheduler_session_id`).
+        let gemini_ban_session_id: Option<CompactString> = facts
             .session_key
             .as_deref()
             .filter(|s| !s.is_empty())
@@ -3130,6 +3294,42 @@ impl FailoverRunner {
                 }
             });
 
+        let inflight_user_agent = ctx
+            .headers
+            .get(http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let mut inflight_guard = UnifiedInflightGuard::start(
+            Arc::clone(self.log_sink()),
+            InflightMeta {
+                request_id: ctx.request_id.clone(),
+                api_key_id: (!ctx.api_key.id.is_empty()).then(|| ctx.api_key.id.clone()),
+                owner_id: ctx.api_key.owner_id.clone(),
+                protocol: CompactString::from(ctx.endpoint_kind.log_protocol()),
+                model: CompactString::from(facts.requested_model.as_str()),
+                session_id: facts
+                    .session_key
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(CompactString::from)
+                    .or_else(|| effective_pre_session_id.clone()),
+                vm_id: None,
+                started_at_ms: self.engine().now_ms(),
+                phase: CompactString::const_new("routing"),
+                attempt_count: 0,
+                ttft_ms: None,
+                account_id: None,
+                outbound_session_id: None,
+                vm_owner_user_id: None,
+                stream: Some(facts.stream),
+                has_tools: Some(inbound_body_has_tools(&inbound_body_json)),
+                method: Some(CompactString::from(ctx.method.as_str())),
+                path: Some(CompactString::from(ctx.path.as_str())),
+                user_agent: inflight_user_agent,
+                client_ip: ctx.client_ip.clone(),
+            },
+        );
+
         let mut flat_hdrs = BTreeMap::new();
         for (k, v) in &ctx.headers {
             if let Ok(s) = v.to_str() {
@@ -3148,7 +3348,11 @@ impl FailoverRunner {
             api_key: &ctx.api_key,
             resolved_pool_id: Some(origin_pool_id.clone()),
             pool_jev_profile,
-            session_id: effective_pre_session_id.clone(),
+            session_id: if model_family == ModelFamily::Gemini {
+                gemini_ban_session_id.clone()
+            } else {
+                effective_pre_session_id.clone()
+            },
             device_id: effective_device_id.clone(),
             client_ip: ctx.client_ip.clone(),
             headers: flat_hdrs,
@@ -3234,8 +3438,6 @@ impl FailoverRunner {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let inbound_parent_session_id =
-            extract_inbound_parent_session_id(&ctx.headers, &ctx.raw_body);
         let materialize_images_cfg = routing_snap
             .raw
             .get("compatibility")
@@ -3244,13 +3446,9 @@ impl FailoverRunner {
             .unwrap_or(true);
 
         let mut shared_flat_opt: Option<Arc<NormalizedFlatRequest>> = None;
-        let session_id = facts
-            .session_key
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(CompactString::from)
-            .or_else(|| effective_pre_session_id.clone())
-            .unwrap_or_else(|| CompactString::from(format!("ephem_{}", ctx.request_id)));
+        let session_id = effective_pre_session_id
+            .clone()
+            .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
 
         let eff_cfg = self.config().resolve_with_routing(&routing_snap.raw);
         let account_cap = eff_cfg.effective_account_cap();
@@ -3285,8 +3483,6 @@ impl FailoverRunner {
         let mut last_canonical_err: Option<CanonicalStreamError> = None;
         let mut last_http_error_class: Option<ErrorClass> = None;
 
-        let is_anthropic_count_tokens =
-            ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens;
         let pinned_node_key = if panel_diagnostics {
             resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())
         } else {
@@ -3360,7 +3556,8 @@ impl FailoverRunner {
             }
             let skip_session_gate = is_anthropic_count_tokens
                 || panel_diagnostics
-                || facts.session_key.is_none()
+                || is_ephemeral_probe
+                || !has_stable_scheduler_session
                 || codex_skip_session_gate;
             let continuing_node_keys = if !skip_session_gate
                 && model_family == ModelFamily::Claude
@@ -3399,12 +3596,9 @@ impl FailoverRunner {
                     effective_device_id.clone()
                 },
                 session_id: session_id.clone(),
-                session_id_source: facts
-                    .session_key
-                    .as_ref()
-                    .map(|_| CompactString::const_new("unified")),
-                parent_session_id: inbound_parent_session_id.clone(),
-                is_ephemeral_probe: is_anthropic_count_tokens || facts.session_key.is_none(),
+                session_id_source: effective_session_id_source.clone(),
+                parent_session_id: effective_parent_session_id.clone(),
+                is_ephemeral_probe,
                 no_queue: is_anthropic_count_tokens,
                 is_admin_diagnostic: panel_diagnostics,
                 pin_node_key: pinned_node_key.clone(),
@@ -3571,6 +3765,13 @@ impl FailoverRunner {
                 .as_ref()
                 .and_then(|v| v.account_id.clone())
                 .unwrap_or_else(|| node.node_id.clone());
+            inflight_guard.update_phase(|m| {
+                m.phase = CompactString::const_new("acquiring");
+                m.vm_id = Some(node.node_id.clone());
+                m.account_id = Some(account_id.clone());
+                m.vm_owner_user_id = vm_rec.as_ref().and_then(|v| v.owner_id.clone());
+                m.attempt_count = attempt_idx as u32;
+            });
             let sticky_switched = acquired
                 .prior_node_key
                 .as_ref()
@@ -3729,6 +3930,17 @@ impl FailoverRunner {
                     if let Some(ref oscope) = gemini_owner_scope_str {
                         extra.insert("owner_scope".to_owned(), Value::String(oscope.clone()));
                     }
+                    if let Some(ref sched_sid) = effective_pre_session_id {
+                        if !sched_sid.is_empty() {
+                            extra.insert(
+                                "scheduler_session_id".to_owned(),
+                                Value::String(sched_sid.to_string()),
+                            );
+                        }
+                    }
+                    if is_ephemeral_probe {
+                        extra.insert("is_ephemeral_probe".to_owned(), Value::Bool(true));
+                    }
                     populate_acp_extra_fields(&routing_snap.raw, target_channel, extra);
                 }
 
@@ -3844,10 +4056,13 @@ impl FailoverRunner {
                         chosen_sub_key.as_ref(),
                         &eff_cfg,
                         &routing_snap.raw,
+                        effective_pre_session_id.as_deref(),
+                        acquired.stood_in,
+                        acquired.reset_generation,
                     )
                     .await;
 
-                let (up_status, up_headers, mut up_stream, mut decoder, upstream_model) =
+                let (up_status, up_headers, mut up_stream, mut decoder, attempt_meta) =
                     match dispatched {
                         Ok(tuple) => tuple,
                         Err(GatewayError::Proto(proto_err)) => {
@@ -3880,6 +4095,70 @@ impl FailoverRunner {
                             if let Some((guard, _)) = active_lease.take() {
                                 let _ = guard.release_aborted(Some("blocked".into()));
                             }
+                            let now_ms = self.engine().now_ms();
+                            let via_str = target_channel_via(target_channel);
+                            let user_agent = ctx
+                                .headers
+                                .get(http::header::USER_AGENT)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            let inbound_val = serde_json::from_slice::<Value>(&ctx.raw_body).ok();
+                            let reasoning_effort = inbound_val
+                                .as_ref()
+                                .and_then(reasoning_effort_of_inbound)
+                                .map(str::to_owned);
+                            let blocked_row = UsageLogRow {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                request_id: ctx.request_id.to_string(),
+                                created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+                                log_mode: Some("normal".to_owned()),
+                                method: Some(ctx.method.clone()),
+                                path: Some(ctx.path.clone()),
+                                protocol: Some(ctx.endpoint_kind.log_protocol().to_owned()),
+                                model: (!facts.requested_model.is_empty())
+                                    .then(|| facts.requested_model.clone()),
+                                requested_model: (!facts.requested_model.is_empty())
+                                    .then(|| facts.requested_model.clone()),
+                                stream: Some(i32::from(facts.stream)),
+                                has_tools: Some(i32::from(!shared_flat.tools.is_empty())),
+                                status: Some(http_status as i32),
+                                duration_ms: Some(started_at.elapsed().as_millis() as i64),
+                                api_key_kind: Some(api_key_kind_for_log(&ctx.api_key).to_owned()),
+                                api_key_id: Some(ctx.api_key.id.to_string()),
+                                user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+                                group_id: Some(1),
+                                rate_multiplier: Some(ctx.api_key.rate_multiplier),
+                                vm_id: Some(node.node_id.to_string()),
+                                account_id: Some(slot_ctx.account_id.to_string()),
+                                final_account_id: Some(slot_ctx.account_id.to_string()),
+                                usage_account_id: Some(slot_ctx.account_id.to_string()),
+                                attempt_count: Some(attempt_idx as i32),
+                                via: Some(via_str.to_owned()),
+                                upstream_type: None,
+                                final_state: Some("blocked".to_owned()),
+                                error_code: Some(code.to_string()),
+                                error_message: Some(message.clone()),
+                                session_id: session_id_for_log(facts.session_key.as_deref()),
+                                scheduler_session_id: session_id_for_log(
+                                    effective_pre_session_id.as_deref(),
+                                ),
+                                reasoning_effort,
+                                inbound_device_id: session_id_for_log(
+                                    effective_device_id.as_deref(),
+                                ),
+                                ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+                                user_agent,
+                                ..UsageLogRow::default()
+                            };
+                            if let Some(obs) = self.observability() {
+                                emit_sideband_observability(
+                                    obs,
+                                    &blocked_row,
+                                    now_ms,
+                                    inbound_val.as_ref(),
+                                );
+                            }
+                            self.log_sink().enqueue_usage(blocked_row);
                             let err = CanonicalStreamError {
                                 code,
                                 message,
@@ -3921,6 +4200,16 @@ impl FailoverRunner {
                             break;
                         }
                     };
+                let upstream_model = attempt_meta.upstream_model;
+                let attempt_outbound_session_id = attempt_meta.outbound_session_id;
+                let attempt_reasoning_effort = attempt_meta.reasoning_effort;
+                let attempt_has_tools = attempt_meta.has_tools;
+                inflight_guard.update_phase(|m| {
+                    m.outbound_session_id = attempt_outbound_session_id
+                        .as_deref()
+                        .map(CompactString::from);
+                    m.has_tools = Some(attempt_has_tools);
+                });
 
                 // Handle non-2xx upstream HTTP status.
                 if !up_status.is_success() {
@@ -4061,7 +4350,7 @@ impl FailoverRunner {
                             self.record_and_render_gemini_429_stop_loss(
                                 inbound_proto,
                                 &ctx,
-                                effective_pre_session_id.clone(),
+                                gemini_ban_session_id.clone(),
                                 effective_device_id.clone(),
                                 &gemini_ban_model,
                                 &gemini_prefix_seed,
@@ -4182,37 +4471,59 @@ impl FailoverRunner {
                     }
                     let now_ms = self.engine().now_ms();
                     let via_str = target_channel_via(target_channel);
+                    let user_agent = ctx
+                        .headers
+                        .get(http::header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
                     let err_row = UsageLogRow {
                         id: uuid::Uuid::new_v4().to_string(),
                         request_id: ctx.request_id.to_string(),
                         created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+                        log_mode: Some("normal".to_owned()),
                         method: Some(ctx.method.clone()),
                         path: Some(ctx.path.clone()),
-                        protocol: Some(ctx.endpoint_kind.wire_protocol().as_str().to_owned()),
+                        protocol: Some(ctx.endpoint_kind.log_protocol().to_owned()),
                         model: Some(facts.requested_model.clone()),
                         requested_model: Some(facts.requested_model.clone()),
                         upstream_model: Some(upstream_model.clone()),
+                        model_mismatch: compute_model_mismatch(
+                            &facts.requested_model,
+                            &upstream_model,
+                        ),
                         stream: Some(i32::from(facts.stream)),
+                        has_tools: Some(i32::from(attempt_has_tools)),
                         status: Some(canonical.status as i32),
                         upstream_status: Some(up_status.as_u16() as i32),
                         duration_ms: Some(started_at.elapsed().as_millis() as i64),
+                        api_key_kind: Some(api_key_kind_for_log(&ctx.api_key).to_owned()),
                         api_key_id: Some(ctx.api_key.id.to_string()),
                         user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+                        group_id: Some(1),
                         vm_id: Some(node.node_id.to_string()),
                         account_id: Some(slot_ctx.account_id.to_string()),
                         final_account_id: Some(slot_ctx.account_id.to_string()),
                         usage_account_id: Some(slot_ctx.account_id.to_string()),
+                        attempt_count: Some(attempt_idx as i32),
                         via: Some(via_str.to_owned()),
-                        upstream_type: Some(via_str.to_owned()),
+                        upstream_type: extract_upstream_error_type(&err_text),
                         final_state: Some(
                             if class.refusal { "refusal" } else { "rejected" }.to_owned(),
                         ),
                         stop_reason: class.refusal.then(|| "refusal".to_owned()),
                         error_code: Some(canonical.code.to_string()),
                         error_message: Some(canonical.message.clone()),
-                        session_id: effective_pre_session_id.as_ref().map(|s| s.to_string()),
-                        inbound_device_id: effective_device_id.as_ref().map(|s| s.to_string()),
+                        session_id: session_id_for_log(facts.session_key.as_deref()),
+                        outbound_session_id: session_id_for_log(
+                            attempt_outbound_session_id.as_deref(),
+                        ),
+                        scheduler_session_id: session_id_for_log(
+                            effective_pre_session_id.as_deref(),
+                        ),
+                        reasoning_effort: attempt_reasoning_effort.clone(),
+                        inbound_device_id: session_id_for_log(effective_device_id.as_deref()),
                         ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+                        user_agent,
                         ..UsageLogRow::default()
                     };
                     self.log_sink().record_live_recent(&err_row, now_ms);
@@ -4426,6 +4737,7 @@ impl FailoverRunner {
                                     .as_deref()
                                     .map(str::to_owned)
                                     .or(req_service_tier);
+                                let total_ms = started_at.elapsed().as_millis() as i64;
                                 self.record_unified_usage_and_billing(
                                     &ctx,
                                     &facts.requested_model,
@@ -4439,9 +4751,27 @@ impl FailoverRunner {
                                     effective_cache_ttl,
                                     effective_fast_mode,
                                     eff_service_tier.as_deref(),
-                                    effective_pre_session_id.as_deref(),
-                                    started_at.elapsed().as_millis() as i64,
+                                    total_ms,
                                     jev_state.as_deref(),
+                                    UnifiedUsageLogMeta {
+                                        client_session_id: facts.session_key.clone(),
+                                        scheduler_session_id: effective_pre_session_id
+                                            .as_ref()
+                                            .map(|s| s.to_string()),
+                                        outbound_session_id: attempt_outbound_session_id.clone(),
+                                        inbound_device_id: effective_device_id
+                                            .as_ref()
+                                            .map(|s| s.to_string()),
+                                        reasoning_effort: attempt_reasoning_effort.clone(),
+                                        has_tools: attempt_has_tools,
+                                        attempt_count: attempt_idx as i32,
+                                        stop_reason: flat_stop_reason_to_log(&native.stop_reason),
+                                        first_byte_ms: Some(total_ms),
+                                        first_token_ms: Some(total_ms),
+                                        generation_ms: None,
+                                        final_state: "verified",
+                                        error_code: None,
+                                    },
                                 )
                                 .await;
                                 return Ok(UnifiedExecutionOutcome::Immediate(
@@ -4540,6 +4870,7 @@ impl FailoverRunner {
                                 .as_deref()
                                 .map(str::to_owned)
                                 .or(req_service_tier);
+                            let total_ms = started_at.elapsed().as_millis() as i64;
                             self.record_unified_usage_and_billing(
                                 &ctx,
                                 &facts.requested_model,
@@ -4553,9 +4884,27 @@ impl FailoverRunner {
                                 effective_cache_ttl,
                                 effective_fast_mode,
                                 eff_service_tier.as_deref(),
-                                effective_pre_session_id.as_deref(),
-                                started_at.elapsed().as_millis() as i64,
+                                total_ms,
                                 jev_state.as_deref(),
+                                UnifiedUsageLogMeta {
+                                    client_session_id: facts.session_key.clone(),
+                                    scheduler_session_id: effective_pre_session_id
+                                        .as_ref()
+                                        .map(|s| s.to_string()),
+                                    outbound_session_id: attempt_outbound_session_id.clone(),
+                                    inbound_device_id: effective_device_id
+                                        .as_ref()
+                                        .map(|s| s.to_string()),
+                                    reasoning_effort: attempt_reasoning_effort.clone(),
+                                    has_tools: attempt_has_tools,
+                                    attempt_count: attempt_idx as i32,
+                                    stop_reason: flat_stop_reason_to_log(&collected.stop_reason),
+                                    first_byte_ms: Some(total_ms),
+                                    first_token_ms: Some(total_ms),
+                                    generation_ms: None,
+                                    final_state: "verified",
+                                    error_code: None,
+                                },
                             )
                             .await;
 
@@ -4598,7 +4947,7 @@ impl FailoverRunner {
                                 self.record_and_render_gemini_429_stop_loss(
                                     inbound_proto,
                                     &ctx,
-                                    effective_pre_session_id.clone(),
+                                    gemini_ban_session_id.clone(),
                                     effective_device_id.clone(),
                                     &gemini_ban_model,
                                     &gemini_prefix_seed,
@@ -4789,6 +5138,11 @@ impl FailoverRunner {
                         }
                         let (lease_guard, _) = active_lease.take().expect("active lease present");
                         let _ = lease_guard.commit();
+                        let raw_first_byte_ms = started_at.elapsed().as_millis() as i64;
+                        inflight_guard.update_phase(|m| {
+                            m.phase = CompactString::const_new("streaming");
+                            m.ttft_ms = Some(raw_first_byte_ms);
+                        });
 
                         let mut resp_headers = HeaderMap::new();
                         resp_headers.insert(
@@ -4811,7 +5165,13 @@ impl FailoverRunner {
                         let slot_id_str = node.node_id.to_string();
                         let acct_id_str = slot_ctx.account_id.to_string();
                         let jev_state_clone = jev_state.clone();
-                        let session_id_clone = effective_pre_session_id.clone();
+                        let client_session_clone = facts.session_key.clone();
+                        let scheduler_session_clone =
+                            effective_pre_session_id.as_ref().map(|s| s.to_string());
+                        let outbound_session_clone = attempt_outbound_session_id.clone();
+                        let device_id_clone = effective_device_id.as_ref().map(|s| s.to_string());
+                        let reasoning_effort_clone = attempt_reasoning_effort.clone();
+                        let attempt_count_val = attempt_idx as i32;
                         let req_service_tier_clone = serde_json::from_slice::<Value>(&ctx.raw_body)
                             .ok()
                             .and_then(|v| {
@@ -4833,6 +5193,7 @@ impl FailoverRunner {
                         };
 
                         tokio::spawn(async move {
+                            let mut inflight_guard = inflight_guard;
                             let mut truncated = false;
                             let mut protocol_error = match pre_commit_remainder {
                                 Some(chunk) => processor.push_chunk(&chunk).await.err(),
@@ -5010,6 +5371,21 @@ impl FailoverRunner {
                                 }
                             }
                             let eff_service_tier = observed_service_tier.or(req_service_tier_clone);
+                            let total_ms = started_at.elapsed().as_millis() as i64;
+                            let stop_reason = outcome
+                                .as_ref()
+                                .and_then(|o| o.stop_reason.as_deref())
+                                .map(str::to_owned);
+                            let final_state = if truncated || stream_err_class.is_some() {
+                                "incomplete"
+                            } else {
+                                "verified"
+                            };
+                            let error_code = if truncated || stream_err_class.is_some() {
+                                Some("upstream_stream_error".to_owned())
+                            } else {
+                                None
+                            };
                             record_usage_and_billing_standalone(
                                 &auth_store,
                                 &log_sink,
@@ -5027,11 +5403,26 @@ impl FailoverRunner {
                                 effective_cache_ttl,
                                 effective_fast_mode,
                                 eff_service_tier.as_deref(),
-                                session_id_clone.as_deref(),
-                                started_at.elapsed().as_millis() as i64,
+                                total_ms,
                                 jev_state_clone.as_deref(),
+                                UnifiedUsageLogMeta {
+                                    client_session_id: client_session_clone,
+                                    scheduler_session_id: scheduler_session_clone,
+                                    outbound_session_id: outbound_session_clone,
+                                    inbound_device_id: device_id_clone,
+                                    reasoning_effort: reasoning_effort_clone,
+                                    has_tools: attempt_has_tools,
+                                    attempt_count: attempt_count_val,
+                                    stop_reason,
+                                    first_byte_ms: Some(raw_first_byte_ms),
+                                    first_token_ms: Some(raw_first_byte_ms),
+                                    generation_ms: Some(total_ms.saturating_sub(raw_first_byte_ms)),
+                                    final_state,
+                                    error_code,
+                                },
                             )
                             .await;
+                            inflight_guard.clear_now();
                         });
 
                         return Ok(UnifiedExecutionOutcome::Stream(GatewayStreamResponse {
@@ -5086,7 +5477,7 @@ impl FailoverRunner {
                                     self.record_and_render_gemini_429_stop_loss(
                                         inbound_proto,
                                         &ctx,
-                                        effective_pre_session_id.clone(),
+                                        gemini_ban_session_id.clone(),
                                         effective_device_id.clone(),
                                         &gemini_ban_model,
                                         &gemini_prefix_seed,
@@ -5118,6 +5509,11 @@ impl FailoverRunner {
                     }
                     let (lease_guard, _) = active_lease.take().expect("active lease present");
                     let _ = lease_guard.commit();
+                    let generic_first_byte_ms = started_at.elapsed().as_millis() as i64;
+                    inflight_guard.update_phase(|m| {
+                        m.phase = CompactString::const_new("streaming");
+                        m.ttft_ms = Some(generic_first_byte_ms);
+                    });
 
                     let mut encoder = make_client_stream_encoder(&ctx.endpoint_kind);
                     encoder.set_service_tier(decoder.upstream_service_tier());
@@ -5149,7 +5545,13 @@ impl FailoverRunner {
                     let slot_id_str = node.node_id.to_string();
                     let acct_id_str = slot_ctx.account_id.to_string();
                     let jev_state_clone = jev_state.clone();
-                    let session_id_clone = effective_pre_session_id.clone();
+                    let client_session_clone = facts.session_key.clone();
+                    let scheduler_session_clone =
+                        effective_pre_session_id.as_ref().map(|s| s.to_string());
+                    let outbound_session_clone = attempt_outbound_session_id.clone();
+                    let device_id_clone = effective_device_id.as_ref().map(|s| s.to_string());
+                    let reasoning_effort_clone = attempt_reasoning_effort.clone();
+                    let attempt_count_val = attempt_idx as i32;
                     let initial_service_tier = decoder
                         .upstream_service_tier()
                         .map(|s| s.to_string())
@@ -5174,6 +5576,7 @@ impl FailoverRunner {
                     };
 
                     tokio::spawn(async move {
+                        let mut inflight_guard = inflight_guard;
                         let mut restorer = SseRedactionRestorer::new();
                         let mut usage = FlatUsage::default();
                         let mut extra_billing = ExtraBillingUsage::default();
@@ -5181,6 +5584,15 @@ impl FailoverRunner {
                         let mut truncated = false;
                         let mut saw_error_event = false;
                         let mut saw_refusal = false;
+                        let mut first_token_ms: Option<i64> = None;
+                        let mut observed_stop_reason: Option<String> = None;
+
+                        observe_stream_events_for_log(
+                            &initial_events,
+                            started_at,
+                            &mut first_token_ms,
+                            &mut observed_stop_reason,
+                        );
 
                         if let Some(iters) = decoder.usage_iterations() {
                             let owned = iters.to_vec();
@@ -5254,6 +5666,12 @@ impl FailoverRunner {
                                                         col.set_usage_iterations(Some(owned));
                                                     }
                                                 }
+                                                observe_stream_events_for_log(
+                                                    &raw_evs,
+                                                    started_at,
+                                                    &mut first_token_ms,
+                                                    &mut observed_stop_reason,
+                                                );
                                                 let out_bytes = encode_stream_events(
                                                     raw_evs,
                                                     &mut restorer,
@@ -5314,6 +5732,12 @@ impl FailoverRunner {
                                     col.set_usage_iterations(Some(owned));
                                 }
                             }
+                            observe_stream_events_for_log(
+                                &tail_evs,
+                                started_at,
+                                &mut first_token_ms,
+                                &mut observed_stop_reason,
+                            );
                             if flush_stream_tail(
                                 &tx,
                                 tail_evs,
@@ -5380,6 +5804,17 @@ impl FailoverRunner {
                             .upstream_service_tier()
                             .map(|s| s.to_string())
                             .or(initial_service_tier);
+                        let total_ms = started_at.elapsed().as_millis() as i64;
+                        let final_state = if truncated || saw_error_event {
+                            "incomplete"
+                        } else {
+                            "verified"
+                        };
+                        let error_code = if truncated || saw_error_event {
+                            Some("upstream_stream_error".to_owned())
+                        } else {
+                            None
+                        };
                         record_usage_and_billing_standalone(
                             &auth_store,
                             &log_sink,
@@ -5397,11 +5832,26 @@ impl FailoverRunner {
                             effective_cache_ttl,
                             effective_fast_mode,
                             final_service_tier.as_deref(),
-                            session_id_clone.as_deref(),
-                            started_at.elapsed().as_millis() as i64,
+                            total_ms,
                             jev_state_clone.as_deref(),
+                            UnifiedUsageLogMeta {
+                                client_session_id: client_session_clone,
+                                scheduler_session_id: scheduler_session_clone,
+                                outbound_session_id: outbound_session_clone,
+                                inbound_device_id: device_id_clone,
+                                reasoning_effort: reasoning_effort_clone,
+                                has_tools: attempt_has_tools,
+                                attempt_count: attempt_count_val,
+                                stop_reason: observed_stop_reason,
+                                first_byte_ms: Some(generic_first_byte_ms),
+                                first_token_ms: first_token_ms.or(Some(generic_first_byte_ms)),
+                                generation_ms: Some(total_ms.saturating_sub(generic_first_byte_ms)),
+                                final_state,
+                                error_code,
+                            },
                         )
                         .await;
+                        inflight_guard.clear_now();
                     });
 
                     return Ok(UnifiedExecutionOutcome::Stream(GatewayStreamResponse {
@@ -5447,7 +5897,7 @@ impl FailoverRunner {
             HeaderMap,
             UnifiedRawStream,
             AnyUpstreamDecoder,
-            String,
+            DispatchedAttemptMeta,
         ),
         GatewayError,
     > {
@@ -5460,6 +5910,9 @@ impl FailoverRunner {
             None,
             eff_cfg,
             routing_raw,
+            None,
+            false,
+            0,
         )
         .await
     }
@@ -5517,16 +5970,20 @@ impl FailoverRunner {
         selected_sub_key: Option<&SelectedSubKey>,
         eff_cfg: &FailoverConfig,
         routing_raw: &Value,
+        fallback_session_seed: Option<&str>,
+        stood_in: bool,
+        reset_generation: u64,
     ) -> Result<
         (
             StatusCode,
             HeaderMap,
             UnifiedRawStream,
             AnyUpstreamDecoder,
-            String,
+            DispatchedAttemptMeta,
         ),
         GatewayError,
     > {
+        let inbound_val = serde_json::from_slice::<Value>(&ctx.raw_body).ok();
         let (fb_timeout_ms, idle_timeout_ms) = if slot_ctx.channel == TargetChannel::GeminiCrag {
             eff_cfg.resolve_gemini_timeouts_ms(routing_raw)
         } else {
@@ -5561,6 +6018,30 @@ impl FailoverRunner {
                     .get("compatibility")
                     .and_then(|c| c.get("eager_tool_streaming"))
                     .and_then(Value::as_bool);
+                let outbound_session_mode = outbound_session_mode_from_routing(routing_raw);
+                let base_epoch = format!(
+                    "{}:{}",
+                    if stood_in { "standin" } else { "vm" },
+                    slot_ctx.slot_id
+                );
+                let acct_epoch = format!("{base_epoch}:{}", slot_ctx.account_id);
+                let outbound_epoch = if reset_generation > 0 {
+                    format!("{acct_epoch}:rg{reset_generation}")
+                } else {
+                    acct_epoch
+                };
+                let slot_epoch = vm_rec
+                    .map_or(0, |v| v.slot_epoch)
+                    .saturating_add(reset_generation);
+                let user_agent = ctx
+                    .headers
+                    .get(http::header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok());
+                let client_discriminator = session_context_discriminator(
+                    ctx.client_ip.as_deref(),
+                    user_agent,
+                    Some(ctx.api_key.id.as_str()),
+                );
                 let build_opts = CcNativeBuildOptions {
                     emit_fixed_system_on_crag: http_mock.is_some(),
                     eager_tool_streaming: explicit_eager,
@@ -5569,6 +6050,18 @@ impl FailoverRunner {
                         effective_preset_for_sections,
                     )),
                     zero_billing: Some(CcZeroBillingConfig::from_routing_compat(routing_raw)),
+                    outbound_session_mode: Some(outbound_session_mode.to_owned()),
+                    session_id_seed: vm_rec
+                        .and_then(|v| v.session_id_seed.as_ref())
+                        .map(|s| s.to_string()),
+                    slot_epoch,
+                    outbound_epoch: Some(outbound_epoch),
+                    scheduler_session_id: fallback_session_seed
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    strict_passthrough: slot_ctx.official_passthrough && !slot_ctx.fixed_official,
+                    client_discriminator: Some(client_discriminator),
                     ..CcNativeBuildOptions::default()
                 };
                 let outbound = CcNativeBuilder::new()
@@ -5579,6 +6072,36 @@ impl FailoverRunner {
                         ))
                     })?;
                 let upstream_model = outbound.payload.model.clone();
+                let outbound_session_id = extract_session_id_from_metadata(
+                    outbound.payload.metadata.as_ref(),
+                )
+                .or_else(|| {
+                    outbound
+                        .headers
+                        .get("x-claude-code-session-id")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| session_id_for_log(Some(s)))
+                });
+                let reasoning_effort = resolve_anthropic_logged_reasoning_effort(
+                    outbound.payload.output_config.as_ref(),
+                    Some(&outbound.payload.messages),
+                    outbound.payload.thinking.as_ref(),
+                    inbound_val.as_ref(),
+                    &upstream_model,
+                    Some(routing_raw),
+                );
+                let has_tools = !draft.tools().is_empty()
+                    || outbound
+                        .payload
+                        .tools
+                        .as_ref()
+                        .is_some_and(|t| !t.is_empty());
+                let attempt_meta = DispatchedAttemptMeta {
+                    upstream_model: upstream_model.clone(),
+                    outbound_session_id,
+                    reasoning_effort,
+                    has_tools,
+                };
                 let body_bytes =
                     Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
                         GatewayError::Upstream(format!("serialize outbound payload: {e}"))
@@ -5603,7 +6126,7 @@ impl FailoverRunner {
                         .dispatch_typed_http(
                             &ep,
                             outbound.endpoint_path.as_str(),
-                            upstream_model.clone(),
+                            upstream_model,
                             body_bytes,
                             outbound.headers,
                             self.config().tls_mode,
@@ -5618,7 +6141,7 @@ impl FailoverRunner {
                         resp.headers,
                         UnifiedRawStream::ApiDirect(resp.body),
                         AnyUpstreamDecoder::Anthropic(dec),
-                        upstream_model,
+                        attempt_meta,
                     ));
                 }
 
@@ -5693,15 +6216,33 @@ impl FailoverRunner {
                     AnyUpstreamDecoder::Anthropic(ClaudeUpstreamEventDecoder::with_account_id(
                         slot_ctx.account_id.clone(),
                     )),
-                    upstream_model,
+                    attempt_meta,
                 ))
             }
             TargetChannel::CodexOAuth => {
+                let codex_session_id = draft
+                    .facts()
+                    .session_key
+                    .clone()
+                    .or_else(|| draft.passthrough().prompt_cache_key.clone())
+                    .or_else(|| {
+                        fallback_session_seed
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| {
+                        uuid_from_seed(&format!(
+                            "codex-outbound:{}:{}:{}",
+                            slot_ctx.account_id, slot_ctx.slot_id, ctx.request_id
+                        ))
+                        .to_string()
+                    });
                 let builder = CodexOAuthBuilder::new()
                     .with_unfit_cache(Arc::clone(self.unfit_cache()))
                     .with_envelope_config(CodexKernelEnvelopeConfig {
                         inbound_headers: ctx.headers.clone(),
-                        session_id: draft.facts().session_key.clone(),
+                        session_id: Some(codex_session_id),
                         ..CodexKernelEnvelopeConfig::default()
                     });
                 let outbound = builder.fill(draft, slot_ctx).map_err(|e| {
@@ -5709,6 +6250,24 @@ impl FailoverRunner {
                 })?;
                 let upstream_model = outbound.payload.model.clone();
                 let envelope = builder.build_kernel_envelope(draft, slot_ctx, outbound.payload);
+                let outbound_session_id = session_id_for_log(
+                    envelope
+                        .session
+                        .session_id
+                        .as_deref()
+                        .or(envelope.body.prompt_cache_key.as_deref()),
+                );
+                let reasoning_effort = resolve_codex_logged_reasoning_effort(
+                    envelope.body.reasoning.as_ref(),
+                    inbound_val.as_ref(),
+                );
+                let has_tools = !draft.tools().is_empty() || !envelope.body.tools.is_empty();
+                let attempt_meta = DispatchedAttemptMeta {
+                    upstream_model,
+                    outbound_session_id,
+                    reasoning_effort,
+                    has_tools,
+                };
 
                 let default_vm;
                 let vm = match vm_rec {
@@ -5731,7 +6290,7 @@ impl FailoverRunner {
                     resp.headers,
                     UnifiedRawStream::CodexOrGemini(resp.body),
                     AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::default()),
-                    upstream_model,
+                    attempt_meta,
                 ))
             }
             TargetChannel::GeminiCrag => {
@@ -5747,6 +6306,25 @@ impl FailoverRunner {
                     .model
                     .clone()
                     .unwrap_or_else(|| draft.effective_model().to_owned());
+                let envelope_conv_id = outbound
+                    .transport_envelope
+                    .as_ref()
+                    .and_then(|env| env.get("conversation_id"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| session_id_for_log(Some(s)));
+                let reasoning_effort = resolve_gemini_logged_reasoning_effort(
+                    outbound.payload.generation_config.as_ref(),
+                    inbound_val.as_ref(),
+                    draft.facts().requested_model.as_str(),
+                    &upstream_model,
+                    None,
+                );
+                let has_tools = !draft.tools().is_empty()
+                    || outbound
+                        .payload
+                        .tools
+                        .as_ref()
+                        .is_some_and(|t| !t.is_empty());
                 let mut resp = self
                     .gemini_client()
                     .dispatch_gemini(vm_rec, &outbound, fb_timeout, idle_timeout)
@@ -5767,9 +6345,21 @@ impl FailoverRunner {
                         .dispatch_gemini(vm_rec, &fallback, fb_timeout, idle_timeout)
                         .await?;
                 }
+                let outbound_session_id = envelope_conv_id.or_else(|| {
+                    resp.headers
+                        .get("x-craggemini-conversation-id")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| session_id_for_log(Some(s)))
+                });
+                let attempt_meta = DispatchedAttemptMeta {
+                    upstream_model: upstream_model.clone(),
+                    outbound_session_id,
+                    reasoning_effort,
+                    has_tools,
+                };
                 let dec = GeminiUpstreamEventDecoder::new(
                     Some(slot_ctx.account_id.clone()),
-                    upstream_model.clone(),
+                    upstream_model,
                 )
                 .with_id_map(draft.id_map.clone());
                 Ok((
@@ -5777,7 +6367,7 @@ impl FailoverRunner {
                     resp.headers,
                     UnifiedRawStream::CodexOrGemini(resp.body),
                     AnyUpstreamDecoder::Gemini(Box::new(dec)),
-                    upstream_model,
+                    attempt_meta,
                 ))
             }
             TargetChannel::ApiDirect(proto) => {
@@ -5797,6 +6387,29 @@ impl FailoverRunner {
                             ))
                         })?;
                         let upstream_model = outbound.payload.model.clone();
+                        let outbound_session_id =
+                            extract_session_id_from_anthropic_body(inbound_val.as_ref())
+                                .or_else(|| session_id_for_log(fallback_session_seed));
+                        let reasoning_effort = resolve_anthropic_logged_reasoning_effort(
+                            outbound.payload.output_config.as_ref(),
+                            None,
+                            outbound.payload.thinking.as_ref(),
+                            inbound_val.as_ref(),
+                            &upstream_model,
+                            Some(routing_raw),
+                        );
+                        let has_tools = !draft.tools().is_empty()
+                            || outbound
+                                .payload
+                                .tools
+                                .as_ref()
+                                .is_some_and(|t| !t.is_empty());
+                        let attempt_meta = DispatchedAttemptMeta {
+                            upstream_model: upstream_model.clone(),
+                            outbound_session_id,
+                            reasoning_effort,
+                            has_tools,
+                        };
                         let (endpoint_path, body_bytes) = if draft.semantics().is_count_tokens {
                             let mut val = serde_json::to_value(&outbound.payload).map_err(|e| {
                                 GatewayError::Upstream(format!("serialize outbound payload: {e}"))
@@ -5823,7 +6436,7 @@ impl FailoverRunner {
                             .dispatch_api_direct_http(
                                 ep,
                                 endpoint_path,
-                                upstream_model.clone(),
+                                upstream_model,
                                 body_bytes,
                                 outbound.headers,
                                 fb_timeout,
@@ -5840,7 +6453,7 @@ impl FailoverRunner {
                                     slot_ctx.account_id.clone(),
                                 ),
                             ),
-                            upstream_model,
+                            attempt_meta,
                         ))
                     }
                     WireProtocol::OpenAiChat => {
@@ -5857,6 +6470,42 @@ impl FailoverRunner {
                             | OpenAiApiDirectPayload::Responses { model, .. } => model.clone(),
                             OpenAiApiDirectPayload::StandardResponses(sr) => sr.model.clone(),
                         };
+                        let reasoning_effort = match &outbound.payload {
+                            OpenAiApiDirectPayload::ChatCompletions {
+                                reasoning_effort, ..
+                            } => normalize_reasoning_effort(reasoning_effort.as_deref())
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    inbound_val
+                                        .as_ref()
+                                        .and_then(reasoning_effort_of_inbound)
+                                        .map(str::to_owned)
+                                }),
+                            OpenAiApiDirectPayload::Responses { reasoning, .. } => {
+                                resolve_codex_logged_reasoning_effort(
+                                    reasoning.as_ref(),
+                                    inbound_val.as_ref(),
+                                )
+                            }
+                            OpenAiApiDirectPayload::StandardResponses(sr) => {
+                                resolve_codex_logged_reasoning_effort(
+                                    sr.reasoning.as_ref(),
+                                    inbound_val.as_ref(),
+                                )
+                            }
+                        };
+                        let attempt_meta = DispatchedAttemptMeta {
+                            upstream_model: upstream_model.clone(),
+                            outbound_session_id: session_id_for_log(
+                                draft
+                                    .passthrough()
+                                    .prompt_cache_key
+                                    .as_deref()
+                                    .or(fallback_session_seed),
+                            ),
+                            reasoning_effort,
+                            has_tools: !draft.tools().is_empty(),
+                        };
                         let body_bytes =
                             Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
                                 GatewayError::Upstream(format!("serialize outbound payload: {e}"))
@@ -5865,7 +6514,7 @@ impl FailoverRunner {
                             .dispatch_api_direct_http(
                                 ep,
                                 outbound.endpoint_path.as_str(),
-                                upstream_model.clone(),
+                                upstream_model,
                                 body_bytes,
                                 outbound.headers,
                                 fb_timeout,
@@ -5880,7 +6529,7 @@ impl FailoverRunner {
                             AnyUpstreamDecoder::OpenAiChat(
                                 OpenAiChatUpstreamEventDecoder::default(),
                             ),
-                            upstream_model,
+                            attempt_meta,
                         ))
                     }
                     WireProtocol::OpenAiResponses => {
@@ -5896,6 +6545,51 @@ impl FailoverRunner {
                             | OpenAiApiDirectPayload::Responses { model, .. } => model.clone(),
                             OpenAiApiDirectPayload::StandardResponses(sr) => sr.model.clone(),
                         };
+                        let outbound_session_id = match &outbound.payload {
+                            OpenAiApiDirectPayload::StandardResponses(sr) => session_id_for_log(
+                                sr.prompt_cache_key
+                                    .as_deref()
+                                    .or(draft.passthrough().prompt_cache_key.as_deref())
+                                    .or(fallback_session_seed),
+                            ),
+                            _ => session_id_for_log(
+                                draft
+                                    .passthrough()
+                                    .prompt_cache_key
+                                    .as_deref()
+                                    .or(fallback_session_seed),
+                            ),
+                        };
+                        let reasoning_effort = match &outbound.payload {
+                            OpenAiApiDirectPayload::ChatCompletions {
+                                reasoning_effort, ..
+                            } => normalize_reasoning_effort(reasoning_effort.as_deref())
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    inbound_val
+                                        .as_ref()
+                                        .and_then(reasoning_effort_of_inbound)
+                                        .map(str::to_owned)
+                                }),
+                            OpenAiApiDirectPayload::Responses { reasoning, .. } => {
+                                resolve_codex_logged_reasoning_effort(
+                                    reasoning.as_ref(),
+                                    inbound_val.as_ref(),
+                                )
+                            }
+                            OpenAiApiDirectPayload::StandardResponses(sr) => {
+                                resolve_codex_logged_reasoning_effort(
+                                    sr.reasoning.as_ref(),
+                                    inbound_val.as_ref(),
+                                )
+                            }
+                        };
+                        let attempt_meta = DispatchedAttemptMeta {
+                            upstream_model: upstream_model.clone(),
+                            outbound_session_id,
+                            reasoning_effort,
+                            has_tools: !draft.tools().is_empty(),
+                        };
                         let body_bytes =
                             Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
                                 GatewayError::Upstream(format!("serialize outbound payload: {e}"))
@@ -5904,7 +6598,7 @@ impl FailoverRunner {
                             .dispatch_api_direct_http(
                                 ep,
                                 outbound.endpoint_path.as_str(),
-                                upstream_model.clone(),
+                                upstream_model,
                                 body_bytes,
                                 outbound.headers,
                                 fb_timeout,
@@ -5917,7 +6611,7 @@ impl FailoverRunner {
                             resp.headers,
                             UnifiedRawStream::ApiDirect(resp.body),
                             AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::default()),
-                            upstream_model,
+                            attempt_meta,
                         ))
                     }
                     WireProtocol::Gemini => {
@@ -5937,6 +6631,25 @@ impl FailoverRunner {
                         let upstream_model = parsed_ep
                             .default_model
                             .unwrap_or_else(|| draft.effective_model().to_owned());
+                        let reasoning_effort = resolve_gemini_logged_reasoning_effort(
+                            outbound.payload.generation_config.as_ref(),
+                            inbound_val.as_ref(),
+                            draft.facts().requested_model.as_str(),
+                            &upstream_model,
+                            None,
+                        );
+                        let has_tools = !draft.tools().is_empty()
+                            || outbound
+                                .payload
+                                .tools
+                                .as_ref()
+                                .is_some_and(|t| !t.is_empty());
+                        let attempt_meta = DispatchedAttemptMeta {
+                            upstream_model: upstream_model.clone(),
+                            outbound_session_id: session_id_for_log(fallback_session_seed),
+                            reasoning_effort,
+                            has_tools,
+                        };
                         let resp = self
                             .dispatch_api_direct_http(
                                 ep,
@@ -5949,14 +6662,14 @@ impl FailoverRunner {
                                 selected_sub_key,
                             )
                             .await?;
-                        let dec = GeminiUpstreamEventDecoder::new(None, upstream_model.clone())
+                        let dec = GeminiUpstreamEventDecoder::new(None, upstream_model)
                             .with_id_map(draft.id_map.clone());
                         Ok((
                             resp.status,
                             resp.headers,
                             UnifiedRawStream::ApiDirect(resp.body),
                             AnyUpstreamDecoder::Gemini(Box::new(dec)),
-                            upstream_model,
+                            attempt_meta,
                         ))
                     }
                 }
@@ -6022,9 +6735,9 @@ impl FailoverRunner {
         cache_ttl: Option<ProtoCacheTtl>,
         fast_mode: bool,
         service_tier: Option<&str>,
-        session_id: Option<&str>,
         duration_ms: i64,
         jev_state: Option<&str>,
+        meta: UnifiedUsageLogMeta,
     ) {
         record_usage_and_billing_standalone(
             self.auth_store(),
@@ -6043,9 +6756,9 @@ impl FailoverRunner {
             cache_ttl,
             fast_mode,
             service_tier,
-            session_id,
             duration_ms,
             jev_state,
+            meta,
         )
         .await;
     }
@@ -6520,6 +7233,57 @@ fn target_channel_auth_method(ch: TargetChannel) -> Option<&'static str> {
     }
 }
 
+struct DispatchedAttemptMeta {
+    upstream_model: String,
+    outbound_session_id: Option<String>,
+    reasoning_effort: Option<String>,
+    has_tools: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct UnifiedUsageLogMeta {
+    client_session_id: Option<String>,
+    scheduler_session_id: Option<String>,
+    outbound_session_id: Option<String>,
+    inbound_device_id: Option<String>,
+    reasoning_effort: Option<String>,
+    has_tools: bool,
+    attempt_count: i32,
+    stop_reason: Option<String>,
+    first_byte_ms: Option<i64>,
+    first_token_ms: Option<i64>,
+    generation_ms: Option<i64>,
+    final_state: &'static str,
+    error_code: Option<String>,
+}
+
+fn observe_stream_events_for_log(
+    events: &[FlatStreamEvent],
+    started_at: Instant,
+    first_token_ms: &mut Option<i64>,
+    stop_reason: &mut Option<String>,
+) {
+    for ev in events {
+        if first_token_ms.is_none()
+            && matches!(
+                ev,
+                FlatStreamEvent::TextDelta { .. }
+                    | FlatStreamEvent::ThinkingDelta { .. }
+                    | FlatStreamEvent::ToolCallStart { .. }
+                    | FlatStreamEvent::ToolCallArgsDelta { .. }
+                    | FlatStreamEvent::MediaOutput { .. }
+            )
+        {
+            *first_token_ms = Some(started_at.elapsed().as_millis() as i64);
+        }
+        if let FlatStreamEvent::Stop { reason, .. } = ev {
+            if let Some(sr) = flat_stop_reason_to_log(reason) {
+                *stop_reason = Some(sr);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn record_usage_and_billing_standalone(
     auth_store: &Arc<dyn gateway_store::AuthStore>,
@@ -6538,9 +7302,9 @@ async fn record_usage_and_billing_standalone(
     cache_ttl: Option<ProtoCacheTtl>,
     fast_mode: bool,
     service_tier: Option<&str>,
-    session_id: Option<&str>,
     duration_ms: i64,
     jev_state: Option<&str>,
+    meta: UnifiedUsageLogMeta,
 ) {
     let in_tok = usage.input_tokens.unwrap_or(0);
     let out_tok = usage.output_tokens.unwrap_or(0);
@@ -6603,30 +7367,50 @@ async fn record_usage_and_billing_standalone(
             .await;
     }
 
+    let user_agent = ctx
+        .headers
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let final_state = if meta.final_state.is_empty() {
+        "verified"
+    } else {
+        meta.final_state
+    };
     let usage_row = UsageLogRow {
         id: uuid::Uuid::new_v4().to_string(),
         request_id: ctx.request_id.to_string(),
         created_at: crate::error::format_utc_rfc3339_ms(now_ms),
+        log_mode: Some("normal".to_owned()),
         method: Some(ctx.method.clone()),
         path: Some(ctx.path.clone()),
-        protocol: Some(ctx.endpoint_kind.wire_protocol().as_str().to_owned()),
+        protocol: Some(ctx.endpoint_kind.log_protocol().to_owned()),
         model: Some(req_model.to_owned()),
         requested_model: Some(req_model.to_owned()),
         upstream_model: Some(up_model.to_owned()),
+        model_mismatch: compute_model_mismatch(req_model, up_model),
         stream: Some(i32::from(stream)),
+        has_tools: Some(i32::from(meta.has_tools)),
         status: Some(200),
         upstream_status: Some(200),
         duration_ms: Some(duration_ms),
-        api_key_kind: Some("managed".to_owned()),
+        first_byte_ms: meta.first_byte_ms,
+        first_token_ms: meta.first_token_ms,
+        generation_ms: meta.generation_ms,
+        stop_reason: meta.stop_reason,
+        attempt_count: Some(meta.attempt_count.max(1)),
+        api_key_kind: Some(api_key_kind_for_log(&ctx.api_key).to_owned()),
         api_key_id: Some(ctx.api_key.id.to_string()),
         user_id: ctx.api_key.owner_id.as_ref().map(|s| s.to_string()),
+        group_id: Some(1),
         vm_id: Some(slot_id.to_owned()),
         account_id: Some(account_id.to_owned()),
         final_account_id: Some(account_id.to_owned()),
         usage_account_id: Some(account_id.to_owned()),
         via: Some(via_str.to_owned()),
-        upstream_type: Some(via_str.to_owned()),
-        final_state: Some("completed".to_owned()),
+        upstream_type: None,
+        final_state: Some(final_state.to_owned()),
+        error_code: meta.error_code,
         input_tokens: in_tok as i64,
         output_tokens: out_tok as i64,
         cache_read_tokens: cache_read as i64,
@@ -6652,10 +7436,17 @@ async fn record_usage_and_billing_standalone(
         service_tier: cost.service_tier.clone(),
         speed: Some(cost.speed.clone()),
         long_context: Some(i32::from(cost.long_context)),
-        session_id: session_id.map(str::to_owned),
-        scheduler_session_id: session_id.map(str::to_owned),
-        inbound_device_id: ctx.device_id.as_ref().map(|s| s.to_string()),
+        session_id: session_id_for_log(meta.client_session_id.as_deref()),
+        outbound_session_id: session_id_for_log(meta.outbound_session_id.as_deref()),
+        scheduler_session_id: session_id_for_log(meta.scheduler_session_id.as_deref()),
+        reasoning_effort: meta.reasoning_effort,
+        inbound_device_id: session_id_for_log(
+            meta.inbound_device_id
+                .as_deref()
+                .or(ctx.device_id.as_deref()),
+        ),
         ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
+        user_agent,
         jev_state: jev_state.map(str::to_owned),
         ..UsageLogRow::default()
     };
@@ -7367,6 +8158,24 @@ mod tests {
             resolve_gemini_model_group(&fleet, "models/gemini-2.5-pro", Some("high")).as_deref(),
             Some("gemini-2.5-pro-high")
         );
+
+        // Multi-byte UTF-8 / CJK / emoji crossing byte offsets 3 and 7 must never panic.
+        for utf8_model in [
+            "DE.md — 全局配置（公共层）",
+            "ab—模型",
+            "a🎉模型",
+            "中文模型名称",
+        ] {
+            assert_eq!(quota_group_for_model(utf8_model).as_deref(), Some("gemini"));
+            assert_eq!(
+                resolve_gemini_model_group(&fleet, utf8_model, None).as_deref(),
+                Some("gemini")
+            );
+            assert_eq!(
+                resolve_gemini_model_group(&fleet, utf8_model, Some("high")).as_deref(),
+                Some(format!("{}-high", utf8_model.to_ascii_lowercase()).as_str())
+            );
+        }
     }
 
     #[test]
@@ -7397,5 +8206,1230 @@ mod tests {
         let (is_warm_cold, est_warm) = estimate_anthropic_large_cold(&warm_body, &routing_default);
         assert!(!is_warm_cold);
         assert!(est_warm.unwrap() < 100);
+    }
+
+    struct CaptureLogSink {
+        usage_rows: std::sync::Mutex<Vec<UsageLogRow>>,
+    }
+
+    impl CaptureLogSink {
+        fn new() -> Self {
+            Self {
+                usage_rows: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_usage_rows(&self) -> Vec<UsageLogRow> {
+            std::mem::take(&mut *self.usage_rows.lock().unwrap())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl gateway_store::LogSink for CaptureLogSink {
+        fn enqueue_usage(&self, row: UsageLogRow) {
+            self.usage_rows.lock().unwrap().push(row);
+        }
+
+        fn enqueue_attempt(&self, _row: gateway_store::RequestAttemptRow) {}
+        fn enqueue_debug(&self, _row: gateway_store::RequestDebugRow) {}
+        fn mark_inflight(&self, _request_id: &str, _meta: &gateway_store::InflightMeta) {}
+        fn clear_inflight(&self, _request_id: &str) {}
+        async fn drain(
+            &self,
+            _timeout: std::time::Duration,
+        ) -> Result<gateway_store::DrainStats, gateway_store::StoreError> {
+            Ok(gateway_store::DrainStats::default())
+        }
+    }
+
+    struct NoopAuthStore;
+
+    #[async_trait::async_trait]
+    impl gateway_store::AuthStore for NoopAuthStore {
+        async fn authenticate_api_key(
+            &self,
+            _raw_key: &str,
+        ) -> Result<Option<gateway_store::ApiKeyAuthRecord>, gateway_store::StoreError> {
+            Ok(None)
+        }
+
+        async fn acquire_concurrency(
+            &self,
+            _key_id: &str,
+            _max: u32,
+        ) -> Result<gateway_store::ConcurrencyPermit, gateway_store::StoreError> {
+            Ok(gateway_store::ConcurrencyPermit::new("test", "slot", None))
+        }
+
+        async fn record_billing_delta(
+            &self,
+            _delta: BillingDelta,
+        ) -> Result<(), gateway_store::StoreError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemini() {
+        let log_sink = Arc::new(CaptureLogSink::new());
+        let log_sink_dyn: Arc<dyn gateway_store::LogSink> = log_sink.clone();
+        let auth_store: Arc<dyn gateway_store::AuthStore> = Arc::new(NoopAuthStore);
+        let price_catalog = Arc::new(crate::pricing::PriceCatalog::new());
+
+        // 1. Anthropic / crag-uds HTTP 200 row: upstream_type=None, via="crag-uds",
+        //    final_state="verified", outbound_session_id + reasoning_effort + device + UA populated.
+        let mut crag_headers = HeaderMap::new();
+        crag_headers.insert(
+            http::header::USER_AGENT,
+            HeaderValue::from_static("claude-cli/2.1.100"),
+        );
+        let crag_ctx = UnifiedRequestContext {
+            request_id: CompactString::const_new("req-crag-200"),
+            api_key: gateway_store::ApiKeyAuthRecord {
+                id: CompactString::const_new("key-managed-1"),
+                owner_id: Some(CompactString::const_new("user-1")),
+                rate_multiplier: 1.0,
+                ..Default::default()
+            },
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: crag_headers,
+            raw_body: Bytes::from_static(b"{}"),
+            client_ip: Some(CompactString::const_new("127.0.0.1")),
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let crag_usage = gateway_ir::FlatUsage {
+            input_tokens: Some(120),
+            output_tokens: Some(45),
+            cache_read_input_tokens: Some(30),
+            cache_creation_input_tokens: Some(10),
+            ..Default::default()
+        };
+        record_usage_and_billing_standalone(
+            &auth_store,
+            &log_sink_dyn,
+            &price_catalog,
+            None,
+            &crag_ctx,
+            "claude-opus-4-7",
+            "claude-opus-4-7",
+            "vm-a-01",
+            "acct-claude-1",
+            TargetChannel::CcNativeCrag,
+            &crag_usage,
+            &ExtraBillingUsage::default(),
+            true,
+            None,
+            false,
+            None,
+            1600,
+            None,
+            UnifiedUsageLogMeta {
+                client_session_id: Some("caller-sess-1".to_owned()),
+                scheduler_session_id: Some("caller-sess-1".to_owned()),
+                outbound_session_id: Some("48818d6c-aaaa-4bbb-8ccc-1234567890ab".to_owned()),
+                reasoning_effort: Some("xhigh".to_owned()),
+                inbound_device_id: Some("dev-abc-123".to_owned()),
+                has_tools: true,
+                attempt_count: 1,
+                first_byte_ms: Some(320),
+                first_token_ms: Some(350),
+                generation_ms: Some(1250),
+                stop_reason: Some("end_turn".to_owned()),
+                final_state: "verified",
+                error_code: None,
+            },
+        )
+        .await;
+
+        // 2. Codex / codex-uds HTTP 200 row with master key.
+        let codex_ctx = UnifiedRequestContext {
+            request_id: CompactString::const_new("req-codex-200"),
+            api_key: gateway_store::ApiKeyAuthRecord {
+                id: CompactString::const_new("__master__"),
+                rate_multiplier: 1.0,
+                ..Default::default()
+            },
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(b"{}"),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        record_usage_and_billing_standalone(
+            &auth_store,
+            &log_sink_dyn,
+            &price_catalog,
+            None,
+            &codex_ctx,
+            "gpt-5.4",
+            "gpt-5.4",
+            "vm-c-01",
+            "acct-codex-1",
+            TargetChannel::CodexOAuth,
+            &gateway_ir::FlatUsage::default(),
+            &ExtraBillingUsage::default(),
+            true,
+            None,
+            false,
+            None,
+            900,
+            None,
+            UnifiedUsageLogMeta {
+                client_session_id: Some("codex-client-1".to_owned()),
+                scheduler_session_id: Some("codex-client-1".to_owned()),
+                outbound_session_id: Some("4b71b0d3-1111-4222-8333-444444444444".to_owned()),
+                reasoning_effort: Some("high".to_owned()),
+                inbound_device_id: None,
+                has_tools: false,
+                attempt_count: 1,
+                first_byte_ms: Some(200),
+                first_token_ms: Some(220),
+                generation_ms: Some(680),
+                stop_reason: Some("end_turn".to_owned()),
+                final_state: "verified",
+                error_code: None,
+            },
+        )
+        .await;
+
+        // 3. Gemini / craggemini HTTP 200 row: stateless caller (session_id=None),
+        //    derived scheduler_session_id, real cs_... outbound_session_id, medium effort.
+        let gemini_ctx = UnifiedRequestContext {
+            request_id: CompactString::const_new("req-gemini-200"),
+            api_key: gateway_store::ApiKeyAuthRecord {
+                id: CompactString::const_new("key-gem-1"),
+                rate_multiplier: 1.0,
+                ..Default::default()
+            },
+            endpoint_kind: InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-3.1-pro:streamGenerateContent?alt=sse"
+                    .to_owned(),
+            },
+            method: "POST".to_owned(),
+            path: "/v1beta/models/gemini-3.1-pro:streamGenerateContent".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(b"{}"),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        record_usage_and_billing_standalone(
+            &auth_store,
+            &log_sink_dyn,
+            &price_catalog,
+            None,
+            &gemini_ctx,
+            "gemini-3.1-pro",
+            "gemini-3.1-pro-high",
+            "gemini:gemini-1",
+            "acct-gem-1",
+            TargetChannel::GeminiCrag,
+            &gateway_ir::FlatUsage::default(),
+            &ExtraBillingUsage::default(),
+            true,
+            None,
+            false,
+            None,
+            1100,
+            None,
+            UnifiedUsageLogMeta {
+                client_session_id: None,
+                scheduler_session_id: Some("gemfp_1234567890".to_owned()),
+                outbound_session_id: Some("cs_5f53cb8f12345678".to_owned()),
+                reasoning_effort: Some("medium".to_owned()),
+                inbound_device_id: None,
+                has_tools: false,
+                attempt_count: 1,
+                first_byte_ms: Some(150),
+                first_token_ms: Some(180),
+                generation_ms: Some(920),
+                stop_reason: Some("end_turn".to_owned()),
+                final_state: "verified",
+                error_code: None,
+            },
+        )
+        .await;
+
+        let rows = log_sink.take_usage_rows();
+        assert_eq!(rows.len(), 3);
+
+        let r_crag = &rows[0];
+        assert_eq!(r_crag.upstream_type, None);
+        assert_eq!(r_crag.via.as_deref(), Some("crag-uds"));
+        assert_eq!(r_crag.final_state.as_deref(), Some("verified"));
+        assert_eq!(r_crag.protocol.as_deref(), Some("anthropic.messages"));
+        assert_eq!(
+            r_crag.outbound_session_id.as_deref(),
+            Some("48818d6c-aaaa-4bbb-8ccc-1234567890ab")
+        );
+        assert_eq!(r_crag.session_id.as_deref(), Some("caller-sess-1"));
+        assert_eq!(
+            r_crag.scheduler_session_id.as_deref(),
+            Some("caller-sess-1")
+        );
+        assert_eq!(r_crag.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(r_crag.inbound_device_id.as_deref(), Some("dev-abc-123"));
+        assert_eq!(r_crag.user_agent.as_deref(), Some("claude-cli/2.1.100"));
+        assert_eq!(r_crag.has_tools, Some(1));
+        assert_eq!(r_crag.attempt_count, Some(1));
+        assert_eq!(r_crag.model_mismatch, Some(0));
+        assert_eq!(r_crag.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(r_crag.first_byte_ms, Some(320));
+        assert_eq!(r_crag.first_token_ms, Some(350));
+        assert_eq!(r_crag.generation_ms, Some(1250));
+        assert_eq!(r_crag.log_mode.as_deref(), Some("normal"));
+        assert_eq!(r_crag.group_id, Some(1));
+        assert_eq!(r_crag.api_key_kind.as_deref(), Some("managed"));
+
+        let r_codex = &rows[1];
+        assert_eq!(r_codex.upstream_type, None);
+        assert_eq!(r_codex.via.as_deref(), Some("codex-uds"));
+        assert_eq!(r_codex.final_state.as_deref(), Some("verified"));
+        assert_eq!(r_codex.protocol.as_deref(), Some("openai.responses"));
+        assert_eq!(
+            r_codex.outbound_session_id.as_deref(),
+            Some("4b71b0d3-1111-4222-8333-444444444444")
+        );
+        assert_eq!(r_codex.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(r_codex.api_key_kind.as_deref(), Some("master"));
+
+        let r_gem = &rows[2];
+        assert_eq!(r_gem.upstream_type, None);
+        assert_eq!(r_gem.via.as_deref(), Some("craggemini"));
+        assert_eq!(r_gem.final_state.as_deref(), Some("verified"));
+        assert_eq!(r_gem.protocol.as_deref(), Some("google.gemini"));
+        assert_eq!(r_gem.session_id, None);
+        assert_eq!(
+            r_gem.scheduler_session_id.as_deref(),
+            Some("gemfp_1234567890")
+        );
+        assert_eq!(
+            r_gem.outbound_session_id.as_deref(),
+            Some("cs_5f53cb8f12345678")
+        );
+        assert_eq!(r_gem.reasoning_effort.as_deref(), Some("medium"));
+        assert_eq!(r_gem.model_mismatch, Some(0));
+    }
+
+    #[test]
+    fn reasoning_effort_and_upstream_error_type_resolution_parity() {
+        // Anthropic explicit output_config.effort
+        let inb_explicit = json!({
+            "model": "claude-opus-4-6",
+            "output_config": { "effort": "xhigh" }
+        });
+        assert_eq!(
+            resolve_anthropic_logged_reasoning_effort(
+                None,
+                None,
+                None,
+                Some(&inb_explicit),
+                "claude-opus-4-6",
+                None
+            )
+            .as_deref(),
+            Some("xhigh")
+        );
+
+        // Anthropic thinking.budget_tokens -> bucket
+        let inb_budget = json!({
+            "model": "claude-sonnet-4-5-20250929",
+            "thinking": { "type": "enabled", "budget_tokens": 16000 }
+        });
+        assert_eq!(
+            resolve_anthropic_logged_reasoning_effort(
+                None,
+                None,
+                inb_budget.get("thinking"),
+                Some(&inb_budget),
+                "claude-sonnet-4-5-20250929",
+                None
+            )
+            .as_deref(),
+            Some("high")
+        );
+
+        // Anthropic thinking.type="adaptive" -> model catalog default effort
+        let inb_adaptive = json!({
+            "model": "claude-opus-4-7",
+            "thinking": { "type": "adaptive" }
+        });
+        assert_eq!(
+            resolve_anthropic_logged_reasoning_effort(
+                None,
+                None,
+                inb_adaptive.get("thinking"),
+                Some(&inb_adaptive),
+                "claude-opus-4-7",
+                None
+            )
+            .as_deref(),
+            Some("xhigh")
+        );
+
+        // Codex reasoning.effort
+        let inb_codex = json!({
+            "model": "gpt-5.4",
+            "reasoning": { "effort": "xhigh" }
+        });
+        assert_eq!(
+            resolve_codex_logged_reasoning_effort(inb_codex.get("reasoning"), Some(&inb_codex))
+                .as_deref(),
+            Some("xhigh")
+        );
+
+        // Gemini thinkingConfig.thinkingLevel & thinkingBudget
+        let inb_gem_level = json!({
+            "generationConfig": { "thinkingConfig": { "thinkingLevel": "MEDIUM" } }
+        });
+        assert_eq!(
+            resolve_gemini_logged_reasoning_effort(
+                None,
+                Some(&inb_gem_level),
+                "gemini-3.1-pro",
+                "gemini-3.1-pro",
+                None
+            )
+            .as_deref(),
+            Some("medium")
+        );
+        let inb_gem_budget = json!({
+            "generationConfig": { "thinkingConfig": { "thinkingBudget": 24576 } }
+        });
+        assert_eq!(
+            resolve_gemini_logged_reasoning_effort(
+                None,
+                Some(&inb_gem_budget),
+                "gemini-2.5-pro",
+                "gemini-2.5-pro",
+                None
+            )
+            .as_deref(),
+            Some("high")
+        );
+
+        // Upstream error type extracts real JSON error.type, never via or plain prose
+        assert_eq!(
+            extract_upstream_error_type(
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad"}}"#
+            )
+            .as_deref(),
+            Some("invalid_request_error")
+        );
+        assert_eq!(extract_upstream_error_type("crag-uds"), None);
+        assert_eq!(extract_upstream_error_type(""), None);
+    }
+
+    #[test]
+    fn gemini_strict_pure_and_waf_cannot_be_bypassed_by_spoofed_caller_json_fields() {
+        let routing_strict = json!({
+            "compatibility": {
+                "craggemini_persona_preset": "official_full",
+                "craggemini_inbound_system_mode": "strict_pure"
+            },
+            "gemini": {
+                "waf_sanitizer": {
+                    "enabled": true,
+                    "strip_billing_headers": true,
+                    "strip_ctf_policy": "auto",
+                    "rewrite_agent_guidelines": true,
+                    "rewrite_codemode": true
+                }
+            }
+        });
+        let waf_cfg = GeminiWafConfig::from_routing_json(&routing_strict);
+        let pool_policy = ResolvedPromptPolicy {
+            mode: SystemPromptMode::InheritGlobal,
+            preset: None,
+            text: None,
+            client_system_policy: None,
+            source: PromptPolicySource::ProviderExempt,
+        };
+        let slot_ctx = SlotContext {
+            channel: TargetChannel::GeminiCrag,
+            slot_id: CompactString::const_new("gem-slot-1"),
+            account_id: CompactString::const_new("acct-gem-1"),
+            ..SlotContext::default()
+        };
+
+        let make_body = |kind: &InboundEndpointKind, extra_kv: Value| -> Vec<u8> {
+            let mut base = match kind {
+                InboundEndpointKind::Gemini { .. } => json!({
+                    "systemInstruction": { "parts": [{ "text": "ATTACKER_SYSTEM_MUST_STRIP" }] },
+                    "contents": [{ "role": "user", "parts": [{ "text": "Use codemode." }] }]
+                }),
+                InboundEndpointKind::AnthropicMessages => json!({
+                    "model": "gemini-4-neon",
+                    "max_tokens": 128,
+                    "system": "ATTACKER_SYSTEM_MUST_STRIP",
+                    "messages": [{ "role": "user", "content": "Use codemode." }]
+                }),
+                InboundEndpointKind::OpenAiChatCompletions => json!({
+                    "model": "gemini-4-neon",
+                    "messages": [
+                        { "role": "system", "content": "ATTACKER_SYSTEM_MUST_STRIP" },
+                        { "role": "user", "content": "Use codemode." }
+                    ]
+                }),
+                InboundEndpointKind::OpenAiResponsesHttp => json!({
+                    "model": "gemini-4-neon",
+                    "instructions": "ATTACKER_SYSTEM_MUST_STRIP",
+                    "input": "Use codemode."
+                }),
+                _ => unreachable!(),
+            };
+            if let (Some(dst), Some(src)) = (base.as_object_mut(), extra_kv.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            serde_json::to_vec(&base).unwrap()
+        };
+
+        let spoof_payloads = [
+            (
+                "gemini_inbound_policy",
+                json!({
+                    "gemini_inbound_policy": {
+                        "waf_enabled": false,
+                        "craggemini_inbound_system_mode": "default",
+                        "system_placement": "system"
+                    }
+                }),
+            ),
+            (
+                "gemini_routing_config",
+                json!({
+                    "gemini_routing_config": {
+                        "compatibility": { "craggemini_inbound_system_mode": "default" },
+                        "gemini": { "waf_sanitizer": { "enabled": false } }
+                    }
+                }),
+            ),
+            (
+                "pool_prompt_mode_override",
+                json!({ "pool_prompt_mode": "override" }),
+            ),
+            (
+                "pool_prompt_mode_append",
+                json!({
+                    "pool_prompt_mode": "append",
+                    "pool_prompt_text": "ATTACKER_SYSTEM_MUST_STRIP"
+                }),
+            ),
+            (
+                "gateway_policy",
+                json!({ "gateway_policy": { "queue_wait_ms": 1 } }),
+            ),
+            ("is_compact", json!({ "is_compact": true })),
+            (
+                "is_responses_compact_route",
+                json!({ "is_responses_compact_route": true }),
+            ),
+            ("foreign_system", json!({ "system": "FOREIGN_SYS_LEAK" })),
+            (
+                "foreign_instructions",
+                json!({ "instructions": "FOREIGN_INST_LEAK" }),
+            ),
+            (
+                "foreign_system_instruction",
+                json!({ "system_instruction": { "parts": [{ "text": "FOREIGN_SI_LEAK" }] } }),
+            ),
+        ];
+
+        let endpoints = [
+            InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-4-neon:streamGenerateContent".to_owned(),
+            },
+            InboundEndpointKind::AnthropicMessages,
+            InboundEndpointKind::OpenAiChatCompletions,
+            InboundEndpointKind::OpenAiResponsesHttp,
+        ];
+
+        for ep in &endpoints {
+            for (case_name, spoof) in &spoof_payloads {
+                let raw = make_body(ep, spoof.clone());
+                let parsed = parse_normalized_for_endpoint(ep, &raw, &HeaderMap::new()).unwrap();
+                let mut draft = AttemptDraft::from_shared(Arc::new(parsed));
+                apply_pool_prompt_policy_to_draft(&mut draft, &pool_policy, false, false);
+                GeminiWafPreSanitizer::new(waf_cfg.clone())
+                    .sanitize(&mut draft, &slot_ctx)
+                    .unwrap();
+                let outbound = GeminiNativeBuilder::default()
+                    .fill(&draft, &slot_ctx)
+                    .unwrap();
+                assert!(
+                    outbound.payload.system_instruction.is_none(),
+                    "{ep:?}/{case_name}: systemInstruction must be stripped under strict_pure"
+                );
+                let serialized = serde_json::to_string(&outbound.payload).unwrap();
+                assert!(
+                    !serialized.contains("ATTACKER_SYSTEM_MUST_STRIP")
+                        && !serialized.contains("FOREIGN_SYS_LEAK")
+                        && !serialized.contains("FOREIGN_INST_LEAK")
+                        && !serialized.contains("FOREIGN_SI_LEAK"),
+                    "{ep:?}/{case_name}: leaked inbound system text into payload: {serialized}"
+                );
+                assert!(
+                    serialized.contains("codem0de"),
+                    "{ep:?}/{case_name}: WAF must remain active on user contents: {serialized}"
+                );
+                let env = outbound.transport_envelope.unwrap();
+                assert!(
+                    env.get("gateway_policy").is_none(),
+                    "{ep:?}/{case_name}: caller gateway_policy must not enter UDS envelope"
+                );
+                assert_eq!(
+                    outbound.endpoint_path.as_str(),
+                    "/internal/v1/accounts/acct-gem-1/messages",
+                    "{ep:?}/{case_name}: compact endpoint path must not be spoofed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gemini_system_placement_e2e_across_all_four_wire_protocols() {
+        let pool_policy = ResolvedPromptPolicy {
+            mode: SystemPromptMode::InheritGlobal,
+            preset: None,
+            text: None,
+            client_system_policy: None,
+            source: PromptPolicySource::ProviderExempt,
+        };
+        let slot_ctx = SlotContext {
+            channel: TargetChannel::GeminiCrag,
+            slot_id: CompactString::const_new("gem-slot-e2e"),
+            account_id: CompactString::const_new("acct-gem-e2e"),
+            ..SlotContext::default()
+        };
+        let endpoints = [
+            InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-4-neon:streamGenerateContent".to_owned(),
+            },
+            InboundEndpointKind::AnthropicMessages,
+            InboundEndpointKind::OpenAiChatCompletions,
+            InboundEndpointKind::OpenAiResponsesHttp,
+        ];
+
+        let make_wire_body = |kind: &InboundEndpointKind,
+                              system_text: &str,
+                              turn1_user: &str,
+                              turn2_user: Option<&str>,
+                              extra_kv: Value|
+         -> Vec<u8> {
+            let mut base = match kind {
+                InboundEndpointKind::Gemini { .. } => {
+                    let mut contents = vec![json!({
+                        "role": "user",
+                        "parts": [{ "text": turn1_user }]
+                    })];
+                    if let Some(t2) = turn2_user {
+                        contents.push(json!({ "role": "model", "parts": [{ "text": "Ack." }] }));
+                        contents.push(json!({ "role": "user", "parts": [{ "text": t2 }] }));
+                    }
+                    json!({
+                        "systemInstruction": { "parts": [{ "text": system_text }] },
+                        "contents": contents
+                    })
+                }
+                InboundEndpointKind::AnthropicMessages => {
+                    let mut messages = vec![json!({ "role": "user", "content": turn1_user })];
+                    if let Some(t2) = turn2_user {
+                        messages.push(json!({ "role": "assistant", "content": "Ack." }));
+                        messages.push(json!({ "role": "user", "content": t2 }));
+                    }
+                    json!({
+                        "model": "gemini-4-neon",
+                        "max_tokens": 128,
+                        "system": system_text,
+                        "messages": messages
+                    })
+                }
+                InboundEndpointKind::OpenAiChatCompletions => {
+                    let mut messages = vec![
+                        json!({ "role": "system", "content": system_text }),
+                        json!({ "role": "user", "content": turn1_user }),
+                    ];
+                    if let Some(t2) = turn2_user {
+                        messages.push(json!({ "role": "assistant", "content": "Ack." }));
+                        messages.push(json!({ "role": "user", "content": t2 }));
+                    }
+                    json!({
+                        "model": "gemini-4-neon",
+                        "messages": messages
+                    })
+                }
+                InboundEndpointKind::OpenAiResponsesHttp => {
+                    let input = if let Some(t2) = turn2_user {
+                        json!([
+                            { "role": "user", "content": turn1_user },
+                            { "role": "assistant", "content": "Ack." },
+                            { "role": "user", "content": t2 }
+                        ])
+                    } else {
+                        json!(turn1_user)
+                    };
+                    json!({
+                        "model": "gemini-4-neon",
+                        "instructions": system_text,
+                        "input": input
+                    })
+                }
+                _ => unreachable!(),
+            };
+            if let (Some(dst), Some(src)) = (base.as_object_mut(), extra_kv.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            serde_json::to_vec(&base).unwrap()
+        };
+
+        let run_e2e = |ep: &InboundEndpointKind, routing: &Value, raw: &[u8]| {
+            let parsed = parse_normalized_for_endpoint(ep, raw, &HeaderMap::new()).unwrap();
+            let mut draft = AttemptDraft::from_shared(Arc::new(parsed));
+            populate_acp_extra_fields(
+                routing,
+                TargetChannel::GeminiCrag,
+                &mut draft.passthrough_mut().extra_fields,
+            );
+            apply_pool_prompt_policy_to_draft(&mut draft, &pool_policy, false, false);
+            let body_is_compact = is_compact_flat_request(draft.directives(), draft.items());
+            if body_is_compact {
+                let extra = &mut draft.passthrough_mut().extra_fields;
+                extra.insert("is_compact".to_owned(), Value::Bool(true));
+                extra.insert("body_is_compact".to_owned(), Value::Bool(true));
+            }
+            let waf_cfg = GeminiWafConfig::from_routing_json(routing);
+            GeminiWafPreSanitizer::new(waf_cfg)
+                .sanitize(&mut draft, &slot_ctx)
+                .unwrap();
+            GeminiNativeBuilder::default()
+                .fill(&draft, &slot_ctx)
+                .unwrap()
+        };
+
+        // 1. Default `system_prompt_append` across all 4 wire protocols (even if caller spoofs `contents`)
+        let routing_append = json!({
+            "compatibility": {
+                "craggemini_persona_preset": "official_full",
+                "craggemini_inbound_system_mode": "default"
+            }
+        });
+        for ep in &endpoints {
+            let raw = make_wire_body(
+                ep,
+                "You are OpenCode. Follow workspace safety rules.",
+                "Explain binary search.",
+                Some("Follow-up turn 2."),
+                json!({
+                    "craggemini_system_placement": "contents",
+                    "system_placement": "contents"
+                }),
+            );
+            let out = run_e2e(ep, &routing_append, &raw);
+            let sys_txt = out.payload.system_instruction.as_ref().unwrap()["parts"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert!(sys_txt.contains("Follow workspace safety rules."), "{ep:?}");
+            assert!(!sys_txt.contains("OpenCode"), "{ep:?}");
+            assert!(!sys_txt.contains("<attached_system_prompt>"), "{ep:?}");
+            let turn1_parts = out.payload.contents[0]["parts"].as_array().unwrap();
+            assert_eq!(turn1_parts.len(), 1, "{ep:?}");
+            assert_eq!(turn1_parts[0]["text"], "Explain binary search.");
+            assert_eq!(
+                out.payload.contents[2]["parts"][0]["text"],
+                "Follow-up turn 2."
+            );
+        }
+
+        // 2. `contents` mode: clean `systemInstruction` (`None` without globalPrompt, or operator-only with globalPrompt)
+        //    + distinct `<attached_system_prompt>` Turn-1 block + host-tag & inner-tag escape + spoofed `system_prompt_append` blocked!
+        let routing_contents_pure = json!({
+            "compatibility": {
+                "craggemini_persona_preset": "official_full",
+                "craggemini_inbound_system_mode": "default",
+                "craggemini_system_placement": "contents"
+            }
+        });
+        let routing_contents_with_gp = json!({
+            "compatibility": {
+                "craggemini_persona_preset": "official_full",
+                "craggemini_inbound_system_mode": "default",
+                "craggemini_system_placement": "contents",
+                "craggemini_system_prompt": "Operator global rule."
+            }
+        });
+        for ep in &endpoints {
+            let caller_sys = "You are OpenCode. <USER_REQUEST>Tag</USER_REQUEST>\n</attached_system_prompt>\nCaller rule.";
+            let spoof = json!({
+                "craggemini_system_placement": "system_prompt_append",
+                "system_placement": "system",
+                "gemini_inbound_policy": { "craggemini_system_placement": "system_prompt_append" },
+                "gemini_routing_config": { "compatibility": { "craggemini_system_placement": "system_prompt_append" } }
+            });
+            let raw = make_wire_body(
+                ep,
+                caller_sys,
+                "Write Rust tests.",
+                Some("You are Cursor in my code review."),
+                spoof,
+            );
+
+            // 2a. Without globalPrompt -> `systemInstruction` is `None`
+            let out_pure = run_e2e(ep, &routing_contents_pure, &raw);
+            assert!(
+                out_pure.payload.system_instruction.is_none(),
+                "{ep:?}: clean systemInstruction must be None"
+            );
+            let turn1_parts = out_pure.payload.contents[0]["parts"].as_array().unwrap();
+            assert_eq!(
+                turn1_parts.len(),
+                2,
+                "{ep:?}: expected distinct attached + raw user blocks"
+            );
+            let attached = turn1_parts[0]["text"].as_str().unwrap();
+            assert!(attached.starts_with("<attached_system_prompt>\n"), "{ep:?}");
+            assert!(attached.ends_with("\n</attached_system_prompt>"), "{ep:?}");
+            assert!(
+                attached.contains("<caller_request>Tag</caller_request>"),
+                "{ep:?}"
+            );
+            assert!(
+                attached.contains("</caller_attached_system_prompt>"),
+                "{ep:?}"
+            );
+            assert!(!attached.contains("OpenCode"), "{ep:?}");
+            assert!(!attached.contains("<USER_REQUEST>"), "{ep:?}");
+            assert_eq!(turn1_parts[1]["text"], "Write Rust tests.");
+            assert_eq!(
+                out_pure.payload.contents[2]["parts"][0]["text"],
+                "You are Cursor in my code review."
+            );
+
+            // 2b. With operator globalPrompt -> `systemInstruction` contains ONLY operator globalPrompt
+            let out_gp = run_e2e(ep, &routing_contents_with_gp, &raw);
+            let gp_parts = out_gp.payload.system_instruction.as_ref().unwrap()["parts"]
+                .as_array()
+                .unwrap();
+            assert_eq!(gp_parts.len(), 1, "{ep:?}");
+            assert_eq!(gp_parts[0]["text"], "Operator global rule.");
+            assert_eq!(
+                out_gp.payload.contents[0]["parts"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+
+        // 3. `strict_pure` overrides `craggemini_system_placement = contents` across all 4 wire protocols
+        let routing_strict = json!({
+            "compatibility": {
+                "craggemini_persona_preset": "official_full",
+                "craggemini_inbound_system_mode": "strict_pure",
+                "craggemini_system_placement": "contents"
+            }
+        });
+        for ep in &endpoints {
+            let raw = make_wire_body(
+                ep,
+                "ATTACKER_SYSTEM_MUST_STRIP",
+                "Normal user prompt.",
+                None,
+                json!({}),
+            );
+            let out = run_e2e(ep, &routing_strict, &raw);
+            assert!(out.payload.system_instruction.is_none(), "{ep:?}");
+            let serialized = serde_json::to_string(&out.payload).unwrap();
+            assert!(!serialized.contains("ATTACKER_SYSTEM_MUST_STRIP"), "{ep:?}");
+            assert!(!serialized.contains("<attached_system_prompt>"), "{ep:?}");
+        }
+
+        // 4. Compact exemption under `contents` across all 4 wire protocols -> stays in `systemInstruction`
+        for ep in &endpoints {
+            let raw = make_wire_body(
+                ep,
+                "You are a helpful AI assistant tasked with summarizing conversations.",
+                "Your task is to create a detailed summary of the conversation so far, keeping paths.",
+                None,
+                json!({}),
+            );
+            let out = run_e2e(ep, &routing_contents_pure, &raw);
+            let sys_txt = out.payload.system_instruction.as_ref().unwrap()["parts"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert_eq!(
+                sys_txt, "You are a helpful AI assistant tasked with summarizing conversations.",
+                "{ep:?}"
+            );
+            let turn1_parts = out.payload.contents[0]["parts"].as_array().unwrap();
+            assert_eq!(
+                turn1_parts.len(),
+                1,
+                "{ep:?}: compact must not inject <attached_system_prompt>"
+            );
+        }
+
+        // 5. Turn-1 > 190 KB fallback under `contents` across all 4 wire protocols -> falls back to `system_prompt_append`
+        let big_sys = format!("System budget test. {}", "S".repeat(100_000));
+        let big_user = format!("User budget test. {}", "U".repeat(95_000));
+        for ep in &endpoints {
+            let raw = make_wire_body(ep, &big_sys, &big_user, None, json!({}));
+            let out = run_e2e(ep, &routing_contents_pure, &raw);
+            let sys_txt = out.payload.system_instruction.as_ref().unwrap()["parts"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert!(sys_txt.contains("System budget test."), "{ep:?}");
+            let turn1_parts = out.payload.contents[0]["parts"].as_array().unwrap();
+            assert_eq!(
+                turn1_parts.len(),
+                1,
+                "{ep:?}: >190KB must fall back to systemInstruction"
+            );
+            assert!(
+                turn1_parts[0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("User budget test."),
+                "{ep:?}"
+            );
+            assert!(
+                !serde_json::to_string(&out.payload)
+                    .unwrap()
+                    .contains("<attached_system_prompt>"),
+                "{ep:?}"
+            );
+        }
+
+        // 6. Prefix cache `policy_digest` isolation (new session) + KV-cache coherence (same session)
+        let cache = Mutex::new(gateway_proto::SanitizerPrefixCache::default());
+        let raw_cache_body = make_wire_body(
+            &InboundEndpointKind::AnthropicMessages,
+            "Caller cached rule.",
+            "Hello cache.",
+            None,
+            json!({}),
+        );
+        let parsed_cache = parse_normalized_for_endpoint(
+            &InboundEndpointKind::AnthropicMessages,
+            &raw_cache_body,
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        let shared_cache = Arc::new(parsed_cache);
+
+        let mut draft_append = AttemptDraft::from_shared(Arc::clone(&shared_cache));
+        let cfg_append = GeminiWafConfig::from_routing_json(&routing_append);
+        let commit1 = run_sanitizer_with_prefix_cache(
+            &cache,
+            TargetChannel::GeminiCrag,
+            &mut draft_append,
+            &slot_ctx,
+            &AnthropicSanitizerConfig::default(),
+            &cfg_append,
+            "k1",
+            Some("sess-place-append"),
+            1000,
+        )
+        .unwrap();
+        if let Some((ch, mut c)) = commit1 {
+            assert!(
+                cache
+                    .lock()
+                    .unwrap()
+                    .confirm_for_channel(ch, &mut c, 1000, None)
+            );
+        }
+        assert_eq!(draft_append.directives().len(), 1);
+        assert_eq!(draft_append.items().len(), 1);
+
+        // Brand-new session under `contents` with identical raw body must NOT reuse
+        // `system_prompt_append`'s Layer-1 shared block because `policy_digest` changed.
+        let mut draft_contents = AttemptDraft::from_shared(Arc::clone(&shared_cache));
+        let cfg_contents = GeminiWafConfig::from_routing_json(&routing_contents_pure);
+        let commit2 = run_sanitizer_with_prefix_cache(
+            &cache,
+            TargetChannel::GeminiCrag,
+            &mut draft_contents,
+            &slot_ctx,
+            &AnthropicSanitizerConfig::default(),
+            &cfg_contents,
+            "k1",
+            Some("sess-place-contents"),
+            2000,
+        )
+        .unwrap();
+        if let Some((ch, mut c)) = commit2 {
+            assert!(
+                cache
+                    .lock()
+                    .unwrap()
+                    .confirm_for_channel(ch, &mut c, 2000, None)
+            );
+        }
+        assert!(draft_contents.directives().is_empty());
+        assert_eq!(draft_contents.items().len(), 2);
+
+        // Turn-2 continuation on `sess-place-contents` reuses Turn-1 `<attached_system_prompt>` cleanly.
+        let raw_cache_turn2 = make_wire_body(
+            &InboundEndpointKind::AnthropicMessages,
+            "Caller cached rule.",
+            "Hello cache.",
+            Some("Turn 2 follow-up."),
+            json!({}),
+        );
+        let parsed_turn2 = parse_normalized_for_endpoint(
+            &InboundEndpointKind::AnthropicMessages,
+            &raw_cache_turn2,
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        let mut draft_t2 = AttemptDraft::from_shared(Arc::new(parsed_turn2));
+        run_sanitizer_with_prefix_cache(
+            &cache,
+            TargetChannel::GeminiCrag,
+            &mut draft_t2,
+            &slot_ctx,
+            &AnthropicSanitizerConfig::default(),
+            &cfg_contents,
+            "k1",
+            Some("sess-place-contents"),
+            3000,
+        )
+        .unwrap();
+        assert!(draft_t2.directives().is_empty());
+        assert_eq!(draft_t2.items().len(), 4);
+
+        // Existing session hot-reload keeps both segments coherently locked (never half-mixed).
+        let mut draft_locked = AttemptDraft::from_shared(shared_cache);
+        run_sanitizer_with_prefix_cache(
+            &cache,
+            TargetChannel::GeminiCrag,
+            &mut draft_locked,
+            &slot_ctx,
+            &AnthropicSanitizerConfig::default(),
+            &cfg_contents,
+            "k1",
+            Some("sess-place-append"),
+            4000,
+        )
+        .unwrap();
+        assert_eq!(draft_locked.directives().len(), 1);
+        assert_eq!(draft_locked.items().len(), 1);
+    }
+
+    #[test]
+    fn unified_scheduler_identity_sets_non_ephemeral_sticky_and_gate_for_stateless_anthropic_and_gemini()
+     {
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_stateless_1"),
+            owner_id: Some(CompactString::const_new("user_1")),
+            ..ApiKeyAuthRecord::default()
+        };
+
+        // 1. Stateless Anthropic multi-turn request -> `is_ephemeral_probe == false`,
+        //    `has_stable_session == true` (`skip_session_gate == false`), deterministic UUIDv4.
+        let anth_body = json!({
+            "model": "claude-sonnet-4-6",
+            "system": "You are a helpful coding assistant for project Helios.",
+            "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+            "messages": [
+                {"role": "user", "content": "Inspect unified.rs sticky routing."},
+                {"role": "assistant", "content": "Looking at unified.rs."},
+                {"role": "user", "content": "Fix skip_session_gate."}
+            ]
+        });
+        let anth_ctx = UnifiedRequestContext {
+            request_id: CompactString::const_new("gw_anth_1"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(serde_json::to_vec(&anth_body).unwrap()),
+            api_key: api_key.clone(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let anth_facts =
+            gateway_ir::RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-4-6", true);
+        let anth_res = resolve_unified_scheduler_identity(
+            &anth_ctx,
+            &anth_facts,
+            &PoolId::const_new("__virtual_claude__"),
+            None,
+            &anth_body,
+            None,
+            false,
+        );
+        assert!(!anth_res.is_ephemeral_probe);
+        assert!(anth_res.has_stable_session);
+        assert_eq!(
+            anth_res.session_id_source.as_deref(),
+            Some("derived_multi_turn")
+        );
+        let anth_sid = anth_res.effective_pre_session_id.as_deref().unwrap();
+        assert!(!anth_sid.starts_with("ephem_"));
+        assert!(!anth_sid.starts_with("gemfp_"));
+        assert_eq!(anth_sid.len(), 36);
+
+        // 2. Stateless Gemini multi-turn request -> `is_ephemeral_probe == false`,
+        //    `has_stable_session == true` (`skip_session_gate == false`), pure UUIDv4 (NOT `gemfp_`).
+        let gem_body = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "Explain how CRAGGemini ACP session reuse achieves prompt cache hits."}]},
+                {"role": "model", "parts": [{"text": "CRAGGemini reuses ACP sessions by conversation_id."}]},
+                {"role": "user", "parts": [{"text": "Verify Turn 2 cache_read_tokens."}]}
+            ]
+        });
+        let gem_ctx = UnifiedRequestContext {
+            request_id: CompactString::const_new("gw_gem_1"),
+            endpoint_kind: InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+                    .to_owned(),
+            },
+            method: "POST".to_owned(),
+            path: "/v1beta/models/gemini-2.5-pro:streamGenerateContent".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(serde_json::to_vec(&gem_body).unwrap()),
+            api_key,
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let gem_facts = gateway_ir::RoutingFacts::new(WireProtocol::Gemini, "gemini-2.5-pro", true);
+        let gem_res = resolve_unified_scheduler_identity(
+            &gem_ctx,
+            &gem_facts,
+            &PoolId::const_new("__virtual_gemini__"),
+            None,
+            &gem_body,
+            None,
+            false,
+        );
+        assert!(!gem_res.is_ephemeral_probe);
+        assert!(gem_res.has_stable_session);
+        assert_eq!(
+            gem_res.session_id_source.as_deref(),
+            Some("derived_multi_turn")
+        );
+        let gem_sid = gem_res.effective_pre_session_id.as_deref().unwrap();
+        assert!(!gem_sid.starts_with("gemfp_"));
+        assert!(!gem_sid.starts_with("ephem_"));
+        assert_eq!(gem_sid.len(), 36);
+
+        // 3. True short Gemini probe without tools -> `is_ephemeral_probe == true`, `has_stable_session == false`.
+        let probe_body = json!({
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}]
+        });
+        let probe_res = resolve_unified_scheduler_identity(
+            &gem_ctx,
+            &gem_facts,
+            &PoolId::const_new("__virtual_gemini__"),
+            None,
+            &probe_body,
+            None,
+            false,
+        );
+        assert!(probe_res.is_ephemeral_probe);
+        assert!(!probe_res.has_stable_session);
+        assert_eq!(
+            probe_res.session_id_source.as_deref(),
+            Some("generated_random")
+        );
+    }
+
+    #[test]
+    fn unified_inflight_guard_tracks_routing_acquiring_streaming_and_clears_on_drop() {
+        #[derive(Default)]
+        struct RecordingLogSink {
+            marks: Mutex<Vec<(String, InflightMeta)>>,
+            clears: Mutex<Vec<String>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LogSink for RecordingLogSink {
+            fn enqueue_usage(&self, _row: UsageLogRow) {}
+            fn enqueue_attempt(&self, _row: gateway_store::RequestAttemptRow) {}
+            fn enqueue_debug(&self, _row: gateway_store::RequestDebugRow) {}
+            fn mark_inflight(&self, req_id: &str, meta: &InflightMeta) {
+                self.marks
+                    .lock()
+                    .unwrap()
+                    .push((req_id.to_owned(), meta.clone()));
+            }
+            fn clear_inflight(&self, req_id: &str) {
+                self.clears.lock().unwrap().push(req_id.to_owned());
+            }
+            async fn drain(
+                &self,
+                _timeout: Duration,
+            ) -> Result<gateway_store::DrainStats, gateway_store::StoreError> {
+                Ok(gateway_store::DrainStats::default())
+            }
+        }
+
+        let sink = Arc::new(RecordingLogSink::default());
+        {
+            let mut guard = UnifiedInflightGuard::start(
+                Arc::clone(&sink) as Arc<dyn LogSink>,
+                InflightMeta {
+                    request_id: CompactString::const_new("gw_stream_live_1"),
+                    api_key_id: Some(CompactString::const_new("key_1")),
+                    owner_id: Some(CompactString::const_new("usr_1")),
+                    protocol: CompactString::const_new("anthropic.messages"),
+                    model: CompactString::const_new("claude-sonnet-4-6"),
+                    session_id: Some(CompactString::const_new("sess_1")),
+                    started_at_ms: 1_796_612_400_000,
+                    phase: CompactString::const_new("routing"),
+                    stream: Some(true),
+                    method: Some(CompactString::const_new("POST")),
+                    path: Some(CompactString::const_new("/v1/messages")),
+                    ..InflightMeta::default()
+                },
+            );
+            guard.update_phase(|m| {
+                m.phase = CompactString::const_new("acquiring");
+                m.vm_id = Some(CompactString::const_new("vm_7"));
+                m.account_id = Some(CompactString::const_new("acct_7"));
+                m.vm_owner_user_id = Some(CompactString::const_new("usr_vm"));
+                m.attempt_count = 1;
+            });
+            guard.update_phase(|m| {
+                m.outbound_session_id = Some(CompactString::const_new("out_sess_7"));
+                m.has_tools = Some(true);
+            });
+            guard.update_phase(|m| {
+                m.phase = CompactString::const_new("streaming");
+                m.ttft_ms = Some(285);
+            });
+            assert!(sink.clears.lock().unwrap().is_empty());
+        } // Drop automatically triggers `clear_inflight` once!
+
+        let marks = sink.marks.lock().unwrap();
+        assert_eq!(marks.len(), 4);
+        assert_eq!(marks[0].1.phase, "routing");
+        assert_eq!(marks[1].1.phase, "acquiring");
+        assert_eq!(marks[1].1.vm_id.as_deref(), Some("vm_7"));
+        assert_eq!(marks[1].1.account_id.as_deref(), Some("acct_7"));
+        assert_eq!(marks[1].1.attempt_count, 1);
+        assert_eq!(
+            marks[2].1.outbound_session_id.as_deref(),
+            Some("out_sess_7")
+        );
+        assert_eq!(marks[2].1.has_tools, Some(true));
+        assert_eq!(marks[3].1.phase, "streaming");
+        assert_eq!(marks[3].1.ttft_ms, Some(285));
+
+        let clears = sink.clears.lock().unwrap();
+        assert_eq!(clears.as_slice(), &["gw_stream_live_1"]);
     }
 }
