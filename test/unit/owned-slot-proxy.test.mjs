@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { SettingsRepo } from '../../src/lib/db/repos/settings-repo.mjs'
 import { AFO_BACKEND_MODE_KEY, AfoBackendModeStore } from '../../src/lib/afo/backend-mode.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
@@ -12,15 +12,12 @@ import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 
 async function fixture(t, { fallback }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-owned-proxy-'))
-  const testDb = await openTestDatabase({ global: true, prefix: 'owned_slot' })
-  const { db } = testDb
+  const db = await openCaseDatabase(t, { global: true })
   new SettingsRepo(db).set(AFO_BACKEND_MODE_KEY, { allow_platform_proxy_fallback: fallback })
   const pool = new ProxyPool({ db, geoLookup: async () => ({ ok: false, error: 'offline' }) })
   pool.updateConfig({ enabled: false })
-  t.after(async () => {
+  t.after(() => {
     pool.stopScheduler()
-    await pool.flush()
-    await testDb.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   fs.mkdirSync(path.join(root, 'vms'), { recursive: true })

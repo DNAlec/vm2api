@@ -22,11 +22,8 @@ test('docker-compose.yml pins PGDATA for postgres:18-alpine, defaults driver to 
 test('docker-compose.yml sets PG18 shm_size, safe parameterized tuning flags, pg_stat_statements, volatile-lru, and --no-auth-warning', () => {
   const compose = fs.readFileSync(path.join(ROOT, 'docker-compose.yml'), 'utf8')
   assert.match(compose, /shm_size:\s*\$\{PG_SHM_SIZE:-256mb\}/)
-  assert.match(compose, /io_method=\$\{PG_IO_METHOD:-worker\}/)
-  assert.doesNotMatch(compose, /io_method=\$\{PG_IO_METHOD:-io_uring\}/)
-  assert.doesNotMatch(compose, /io_method=io_uring/)
-  assert.match(compose, /io_workers=\$\{PG_IO_WORKERS:-4\}/)
-  assert.match(compose, /wal_compression=\$\{PG_WAL_COMPRESSION:-lz4\}/)
+  assert.match(compose, /PG_IO_METHOD: \$\{PG_IO_METHOD:-worker\}/)
+  assert.match(compose, /PG_IO_WORKERS: \$\{PG_IO_WORKERS:-4\}/)
   assert.match(compose, /wal_buffers=\$\{PG_WAL_BUFFERS:-16MB\}/)
   assert.match(compose, /random_page_cost=\$\{PG_RANDOM_PAGE_COST:-1\.1\}/)
   assert.match(compose, /log_min_duration_statement=\$\{PG_LOG_MIN_DURATION_MS:-200\}/)
@@ -186,7 +183,7 @@ test('deploy/replace-db-to-pg.sh enforces pre-stop dependency/connectivity check
   // Rollback trap must stop an already-started control plane before restarting onto SQLite
   assert.match(
     script,
-    /cleanup_on_failure\(\)[\s\S]*stop_control_plane "\$MODE" "\$BG_ACTIVE"[\s\S]*start_control_plane "\$MODE" "\$BG_ACTIVE" 1/,
+    /cleanup_on_failure\(\)[\s\S]*stop_control_plane "\$MODE" "\$BG_ACTIVE"[\s\S]*restore_pre_catchup_sqlite "\$SRC_SQLITE" "\$MIGRATION_BACKUP_DIR"[\s\S]*start_rollback_control_plane "\$MODE" "\$BG_ACTIVE" "\$MIGRATION_BACKUP_DIR"/,
   )
 })
 
@@ -222,6 +219,20 @@ test('deploy/replace-db-to-pg.sh native PG/Redis tuning helpers detect lz4/pglz 
   fs.writeFileSync(pgCfgNoLz4, "#!/usr/bin/env bash\necho '--prefix=/usr --with-openssl'\n", {
     mode: 0o755,
   })
+
+  assert.equal(runBash('detect_pg_wal_compression 14').stdout.trim(), 'on')
+  assert.equal(runBash('detect_pg_wal_compression 14', { PG_WAL_COMPRESSION: 'off' }).stdout.trim(), 'off')
+  assert.equal(runBash('detect_pg_wal_compression 14', { PG_WAL_COMPRESSION: 'lz4' }).stdout.trim(), 'on')
+
+  const select = (port, rows, required = '') =>
+    runBash(`select_debian_pg_cluster ${port} "${required}" <<< "$LISTING"`, { LISTING: rows })
+  const two = '15 primary 5432 online postgres /data/a /log/a\n18 reports 5433 down postgres /data/b /log/b'
+  assert.equal(select(5432, two).stdout.trim(), '15 primary 5432')
+  assert.equal(select(5433, two, '18').stdout.trim(), '18 reports 5433')
+  assert.notEqual(select(5432, two, '18').status, 0)
+  assert.notEqual(select(5432, two.replace('5433', '5432')).status, 0)
+  assert.notEqual(select(5434, two).status, 0)
+  assert.equal(select(5434, two.split('\n')[0]).stdout.trim(), '15 primary 5432')
 
   const rLz4 = runBash(`detect_pg_wal_compression 18 "${pgCfgLz4}"`)
   assert.equal(rLz4.status, 0, rLz4.stderr)

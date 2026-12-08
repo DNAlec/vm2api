@@ -36,9 +36,9 @@ import {
 import { disjointOpenaiUsage } from '../../src/lib/protocol/openai-usage.mjs'
 import { normalizeUsage } from '../../src/lib/admin/pricing.mjs'
 
-async function tmpLogStore(mode = 'debug') {
+async function tmpLogStore(mode = 'debug', { global = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-gem-rlog-'))
-  const testDb = await openTestDatabase({ prefix: 'gemini_request_log' })
+  const testDb = await openTestDatabase({ prefix: 'gemini_request_log', global })
   const store = new RequestLogStore({ dataDir: dir, mode, db: testDb.db, forceSyncWrite: true })
   store.closeTestDatabase = () => testDb.close()
   return store
@@ -976,8 +976,8 @@ test('API-backend Gemini path records first_byte_ms, first_token_ms, generation_
   assert.match(dbg.response?.body || '', /API ok/)
 })
 
-test('Gemini multi-attempt failover and all-429 errors populate hop_meta.attempts in debug logs', async (t) => {
-  const store = await tmpLogStore('debug')
+test('Gemini upstream 429 with audit enabled records the stopped attempt in debug logs', async (t) => {
+  const store = await tmpLogStore('debug', { global: true })
   t.after(async () => {
     await store.closeTestDatabase()
     fs.rmSync(store.dataDir, { recursive: true, force: true })

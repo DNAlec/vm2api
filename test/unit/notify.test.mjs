@@ -3,7 +3,9 @@ import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
 import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
 import fs from 'node:fs'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import os from 'node:os'
+import path from 'node:path'
+import { openCaseDatabase, openTestDatabase } from '../lib/pg-test-db.mjs'
 import { SchedulerPoolsRepo } from '../../src/lib/db/repos/scheduler-pools-repo.mjs'
 import { NotifyAuditRepo } from '../../src/lib/db/repos/notify-audit-repo.mjs'
 import {
@@ -1310,9 +1312,7 @@ test('3-platform snapshot (incl. Gemini), today_revoked SSOT dedup, and Anthropi
 test('NotifyAuditRepo PostgreSQL read/write, efficiency KPI math, and cursor pagination', async (t) => {
   const { NotifyAuditRepo } = await import('../../src/lib/db/repos/notify-audit-repo.mjs')
 
-  const isolated = await openTestDatabase()
-  const db = isolated.db
-  t.after(() => isolated.close())
+  const db = await openCaseDatabase(t)
 
   const repo = new NotifyAuditRepo(db)
   const now = Date.parse('2026-12-03T10:00:00Z')
@@ -1404,6 +1404,8 @@ test('NotifyAuditRepo PostgreSQL read/write, efficiency KPI math, and cursor pag
   assert.equal(page1.has_more, true)
   const page2 = repo.listDeliveries({ limit: 2, cursor: page1.next_cursor })
   assert.equal(page2.items.length, 2)
+
+  db.close()
 })
 
 test('Telegram client: HTML escaping, <=4096 chunking, 429 retry_after, and proxy credential redaction', async () => {
@@ -1647,6 +1649,8 @@ test('notify deliveries passes every filter and the cursor to the monitor', asyn
 
 test('quiet-hour suppressed incident fires once after DND ends, snapshot works without slot_identities + upstream_type, and deliveries cursor preserves same-tick rows', async (t) => {
   const { DatabaseSync } = await import('node:sqlite')
+  const fs = await import('node:fs')
+  const path = await import('node:path')
   const { createNoiseEngine } = await import('../../src/lib/admin/notify/noise-engine.mjs')
   const { collectOperationalSnapshot, queryPeriodStats, queryTodayRevokedByPlatform } = await import(
     '../../src/lib/admin/notify/snapshot.mjs'
@@ -1757,9 +1761,7 @@ test('quiet-hour suppressed incident fires once after DND ends, snapshot works w
   dbNoSlotIdent.close()
 
   // 3. NotifyAuditRepo.listDeliveries composite cursor preserves all rows sharing identical created_at
-  const isolated = await openTestDatabase()
-  const auditDb = isolated.db
-  t.after(() => isolated.close())
+  const auditDb = await openCaseDatabase(t)
   const repo = new NotifyAuditRepo(auditDb)
   const sameTs = '2026-12-03T10:00:00.000Z'
   for (const id of ['deliv-1', 'deliv-2', 'deliv-3', 'deliv-4', 'deliv-5']) {
@@ -1784,14 +1786,18 @@ test('quiet-hour suppressed incident fires once after DND ends, snapshot works w
     cursor = page.next_cursor
   }
   assert.deepEqual(collectedIds, ['deliv-5', 'deliv-4', 'deliv-3', 'deliv-2', 'deliv-1'])
+  auditDb.close()
 })
 
-test('period stats read the real migrated usage_logs schema (created_at, not ts)', async () => {
+test('period stats read the real migrated usage_logs schema (created_at, not ts)', async (t) => {
   // Earlier cases build usage_logs by hand; this one runs every migration so a
   // column rename in the real schema cannot hide behind a hand-made table.
+  const fs = await import('node:fs')
+  const os = await import('node:os')
+  const path = await import('node:path')
   const { queryPeriodStats, queryPeriodStatsAsync } = await import('../../src/lib/admin/notify/snapshot.mjs')
-  const isolated = await openTestDatabase()
-  const db = isolated.db
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-real-schema-'))
+  const db = await openCaseDatabase(t)
   try {
     const at = (minutesAgo) => new Date(Date.parse('2026-12-03T04:00:00Z') - minutesAgo * 60_000).toISOString()
     const insert = db.prepare(
@@ -1808,7 +1814,8 @@ test('period stats read the real migrated usage_logs schema (created_at, not ts)
       assert.equal(stats.cost_total, 3)
     }
   } finally {
-    await isolated.close()
+    db.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
 
@@ -2018,7 +2025,8 @@ test('quota notify cooldown is scoped per account and per group pool', async () 
 })
 
 test('createSchedulerPoolSnapshot uses real migrated PostgreSQL SchedulerPoolsRepo.list(), logs errors, and fires pool_quota_5h through monitor', async () => {
-  const isolated = await openTestDatabase({ global: true })
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-notify-pool-snap-'))
+  const fixture = await openTestDatabase({ global: true })
   try {
     const poolsRepo = new SchedulerPoolsRepo()
     const auditRepo = new NotifyAuditRepo()
@@ -2112,7 +2120,8 @@ test('createSchedulerPoolSnapshot uses real migrated PostgreSQL SchedulerPoolsRe
       `expected pool-scoped audit fingerprint, got: ${JSON.stringify(audits.map((r) => r.fingerprint))}`,
     )
   } finally {
-    await isolated.close()
+    await fixture.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
 
@@ -2164,7 +2173,8 @@ test('quota limit notifications are edge-triggered even after cooldown expires w
 })
 
 test('group pool quota cooldown and audit fingerprints are isolated per pool_id', async () => {
-  const isolated = await openTestDatabase({ global: true })
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-notify-dual-pool-'))
+  const fixture = await openTestDatabase({ global: true })
   try {
     const auditRepo = new NotifyAuditRepo()
     const sent = []
@@ -2221,6 +2231,7 @@ test('group pool quota cooldown and audit fingerprints are isolated per pool_id'
     assert.ok(fingerprints.has('pool_quota_5h:pool-a'))
     assert.ok(fingerprints.has('pool_quota_5h:pool-b'))
   } finally {
-    await isolated.close()
+    await fixture.close()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })

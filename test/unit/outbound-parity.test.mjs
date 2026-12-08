@@ -1,3 +1,4 @@
+import { OFFICIAL_CLI_VERSION } from '../../src/lib/identity/vm-identity.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -43,7 +44,7 @@ test('CLI hop normalizes markers added after a caller 5m marker', () => {
     ['5m', '5m', '5m'],
   )
 })
-test('saved entrypoint preserves the slot CLI version and uses the current default when absent on both boundaries', () => {
+test('saved entrypoint overrides stale slot and caller UAs on both outbound boundaries', () => {
   const body = { model: 'claude-sonnet-5', messages: [{ role: 'user', content: 'hello' }] }
   const routing = { compatibility: { cc_entrypoint: 'cli' } }
   const identity = { userAgent: 'claude-cli/2.1.321 (external, sdk-cli)' }
@@ -54,7 +55,7 @@ test('saved entrypoint preserves the slot CLI version and uses the current defau
       const envelope = prepareOutboundEnvelope({ canonicalBody: body, identity: slotIdentity, reqHeaders, routing })
       const worker = finalizeWorkerPayload({ body, identity: slotIdentity, reqHeaders, routing })
       for (const outbound of [envelope, worker]) {
-        const version = slotIdentity.userAgent ? '2.1.321' : '2.1.337'
+        const version = slotIdentity.userAgent ? '2.1.321' : OFFICIAL_CLI_VERSION
         assert.equal(outbound.headers['user-agent'], `claude-cli/${version} (external, ${entrypoint})`)
         assert.equal(outbound.headers['x-stainless-lang'], 'js')
       }

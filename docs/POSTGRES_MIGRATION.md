@@ -29,6 +29,8 @@ NekoCloud fork 升级时继续通过 `VM2API_GITHUB_REPO=DNAlec/vm2api` 选择 f
 curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install-pg.sh | sudo bash
 ```
 
+原生 Debian/Ubuntu 安装会根据 `pg_lsclusters` 的端口选择集群，并在初始化角色前核对活动配置。多个集群并存时，请用 `--pg-port` 指定目标集群原有的端口；`--pgdg-pg18` 要求选中的集群确实是 PG18。无法唯一确定时，脚本会停止。
+
 常用参数示例：
 
 ```bash

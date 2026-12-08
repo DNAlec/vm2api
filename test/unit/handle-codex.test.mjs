@@ -1,4 +1,3 @@
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { test, beforeEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -21,11 +20,9 @@ import { activeHoursOf, evaluateActiveHours } from '../../src/lib/pool/active-ho
 import { markCodexGrantDead, persistCodexCredentialState } from '../../src/lib/vm/codex-slot.mjs'
 import { SchedulerApiError } from '../../src/lib/transport/scheduler-client.mjs'
 
-async function createTestSticky(t, root) {
-  const testDb = await openTestDatabase({ prefix: 'handle_codex_sticky' })
-  t.after(() => testDb.close())
-  return new StickyRouter({ dataDir: path.join(root, 'data'), db: testDb.db, config: { sticky: { enabled: true } } })
-}
+import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
+
+useGlobalTestDatabase()
 
 const mockRuntimes = new Map()
 
@@ -448,7 +445,7 @@ test('quota 429 hops the next GPT slot and records 5h/7d extra', async () => {
   assert.equal(spent.codex.usage.quota.utilization_5h, 1)
   assert.equal(spent.schedulable, true)
   assert.equal(spent.schedule_disabled_reason ?? null, null)
-  assert.equal(spent.claude?.temp_unschedulable_reason || spent.temp_unschedulable_reason, undefined)
+  assert.equal(spent.claude?.temp_unschedulable_reason ?? spent.temp_unschedulable_reason ?? null, null)
   assert.equal(spent.status, 'running')
   fs.rmSync(root, { recursive: true, force: true })
 })
@@ -475,7 +472,7 @@ test('persistCodexUsage writes cluster 5h/7d quota', () => {
 test('persistCodexUsage keeps switch on and clears restriction after the 5h window opens', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-restore-'))
   writeGptVm(root, 'vm-gpt-a')
-  const now = Date.now()
+  const now = Date.parse('2026-09-17T00:00:00.000Z')
   persistCodexUsage(root, 'vm-gpt-a', {
     now,
     headers: {
@@ -485,8 +482,9 @@ test('persistCodexUsage keeps switch on and clears restriction after the 5h wind
     },
   })
   const spent = getVm(root, 'vm-gpt-a')
+  assert.equal(Date.parse(spent.codex.extra.codex_limited_until), now + 60_000)
   assert.equal(spent.schedulable, true)
-  assert.equal(spent.claude?.temp_unschedulable_reason || spent.temp_unschedulable_reason, undefined)
+  assert.equal(spent.claude?.temp_unschedulable_reason ?? spent.temp_unschedulable_reason ?? null, null)
   persistCodexUsage(root, 'vm-gpt-a', {
     now: now + 61_000,
     headers: {
@@ -496,10 +494,10 @@ test('persistCodexUsage keeps switch on and clears restriction after the 5h wind
     },
   })
   const restored = getVm(root, 'vm-gpt-a')
-  assert.equal(restored.codex.usage.quota.utilization_5h, 0.12)
   assert.equal(restored.schedulable, true)
   assert.equal(restored.schedule_disabled_reason ?? null, null)
   assert.equal(restored.claude?.temp_unschedulable_reason, undefined)
+  assert.equal(restored.codex.extra.codex_limited_until, undefined)
   fs.rmSync(root, { recursive: true, force: true })
 })
 
@@ -1609,9 +1607,9 @@ async function hopCodex({ root, stickyRouter, routing = {}, headers = {}, body, 
   return { out, envelopes, res }
 }
 
-test('codex rebuild outbound session is not the inbound session', async (t) => {
+test('codex rebuild outbound session is not the inbound session', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-sess-'))
-  const sticky = await createTestSticky(t, root)
+  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
   writeGptVm(root, 'vm-gpt-a')
   const inbound = '11111111-1111-4111-8111-111111111111'
   const { envelopes } = await hopCodex({
@@ -1635,14 +1633,15 @@ test('codex rebuild outbound session is not the inbound session', async (t) => {
   assert.equal(envelopes[0].body.prompt_cache_key, session.session_id)
   assert.equal(envelopes[0].body.conversation_id, undefined)
   assert.equal(envelopes[0].body.session_id, undefined)
-
+  sticky.db?.close?.()
   fs.rmSync(root, { recursive: true, force: true })
 })
 
 test('Codex follow-ups keep their VM and outbound session after another VM gains priority', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-stable-'))
-  const sticky = await createTestSticky(t, root)
+  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
   t.after(() => {
+    sticky.db.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   writeGptVm(root, 'vm-gpt-a')
@@ -1716,9 +1715,9 @@ test('M3 D4: handleCodexProtocol fails closed 503 scheduler_unavailable when run
   }
 })
 
-test('codex rebuild remints session after failover to another slot', async (t) => {
+test('codex rebuild remints session after failover to another slot', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-fail-'))
-  const sticky = await createTestSticky(t, root)
+  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
   writeGptVm(root, 'vm-gpt-a')
   writeGptVm(root, 'vm-gpt-b')
   const inbound = 'sess-fail'
@@ -1779,14 +1778,15 @@ test('codex rebuild remints session after failover to another slot', async (t) =
   })
   assert.equal(followup.envelopes[0].session.session_id, envelopes[1].session.session_id)
   assert.equal(followup.envelopes[0].body.prompt_cache_key, envelopes[1].session.session_id)
-
+  sticky.db?.close?.()
   fs.rmSync(root, { recursive: true, force: true })
 })
 
 test('codex rebuild stand-in hop does not overwrite home outbound session', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-standin-'))
-  const sticky = await createTestSticky(t, root)
+  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
   t.after(() => {
+    sticky.db?.close?.()
     fs.rmSync(root, { recursive: true, force: true })
   })
   writeGptVm(root, 'vm-gpt-a')
@@ -1849,9 +1849,9 @@ test('codex rebuild stand-in hop does not overwrite home outbound session', asyn
   assert.equal(home2.body.prompt_cache_key, home1.body.prompt_cache_key)
 })
 
-test('codex passthrough keeps the inbound session and cache key', async (t) => {
+test('codex passthrough keeps the inbound session and cache key', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-pass-'))
-  const sticky = await createTestSticky(t, root)
+  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
   writeGptVm(root, 'vm-gpt-a')
   const inbound = 'sess-pass'
   const { envelopes } = await hopCodex({
@@ -1870,13 +1870,13 @@ test('codex passthrough keeps the inbound session and cache key', async (t) => {
   assert.equal(envelopes[0].session.session_id, inbound)
   assert.equal(envelopes[0].body.prompt_cache_key, 'cache-pass')
   assert.equal(envelopes[0].body.conversation_id, inbound)
-
+  sticky.db?.close?.()
   fs.rmSync(root, { recursive: true, force: true })
 })
 
-test('codex passthrough without an inbound session derives a stable fallback session', async (t) => {
+test('codex passthrough without an inbound session derives a stable fallback session', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-pass-fallback-'))
-  const sticky = await createTestSticky(t, root)
+  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
   writeGptVm(root, 'vm-gpt-a')
   const opener = (question) => ({
     model: 'gpt-5.4',
@@ -1900,7 +1900,7 @@ test('codex passthrough without an inbound session derives a stable fallback ses
   assert.match(sessionId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
   assert.equal(again.envelopes[0].session.session_id, sessionId)
   assert.notEqual(other.envelopes[0].session.session_id, sessionId)
-
+  sticky.db?.close?.()
   fs.rmSync(root, { recursive: true, force: true })
 })
 
@@ -2025,8 +2025,9 @@ test('tool argument disagreement terminates the client stream instead of recordi
 
 test('codex rebuild stand-in hop seeds missing sticky ledger and reuses outbound session across turns', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-standin-seed-'))
-  const sticky = await createTestSticky(t, root)
+  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
   t.after(() => {
+    sticky.db?.close?.()
     fs.rmSync(root, { recursive: true, force: true })
   })
   writeGptVm(root, 'vm-gpt-b')
@@ -2084,8 +2085,9 @@ test('codex rebuild stand-in hop seeds missing sticky ledger and reuses outbound
 
 test('codex rebuild stand-in hop replaces expired sticky row instead of resurrecting dead session or reminting', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-standin-expired-'))
-  const sticky = await createTestSticky(t, root)
+  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
   t.after(() => {
+    sticky.db?.close?.()
     fs.rmSync(root, { recursive: true, force: true })
   })
   writeGptVm(root, 'vm-gpt-b')
@@ -2160,8 +2162,9 @@ test('codex rebuild stand-in hop replaces expired sticky row instead of resurrec
 
 test('codex rebuild stand-in hop keeps distinct deterministic stand-in and home sessions without writing legacy sticky', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-standin-renew-'))
-  const sticky = await createTestSticky(t, root)
+  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
   t.after(() => {
+    sticky.db?.close?.()
     fs.rmSync(root, { recursive: true, force: true })
   })
   writeGptVm(root, 'vm-gpt-a')
@@ -2228,8 +2231,9 @@ test('codex rebuild stand-in hop keeps distinct deterministic stand-in and home 
 
 test('codex rebuild stand-in seed updates deterministic outbound session after mid-request failover without writing legacy sticky', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-standin-failover-'))
-  const sticky = await createTestSticky(t, root)
+  const sticky = new StickyRouter({ dataDir: path.join(root, 'data'), config: { sticky: { enabled: true } } })
   t.after(() => {
+    sticky.db?.close?.()
     fs.rmSync(root, { recursive: true, force: true })
   })
   writeGptVm(root, 'vm-gpt-b')

@@ -26,8 +26,8 @@ const T0 = Date.parse('2026-12-01T00:00:00.000Z')
 
 async function withEnv(fn) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-evidence-'))
-  const testDb = await openTestDatabase({ prefix: 'evidence_store' })
-  const { db } = testDb
+  const fixture = await openTestDatabase()
+  const { db } = fixture
   const clock = { now: T0 }
   const store = new EvidenceStore({ dataDir: dir, db, now: () => clock.now })
   const run = async () => {
@@ -35,7 +35,7 @@ async function withEnv(fn) {
       return await fn({ dir, db, clock, store, repo: new EvidenceFilesRepo(db) })
     } finally {
       store.stop()
-      await testDb.close()
+      await fixture.close()
       fs.rmSync(dir, { recursive: true, force: true })
     }
   }
@@ -343,8 +343,8 @@ test('RequestLogStore in normal mode hands problem-request bodies to the evidenc
 
 test('lifecycle tracker notifies the ended listener with slot and reason', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vm2api-evidence-lc-'))
-  const testDb = await openTestDatabase({ prefix: 'evidence_store' })
-  const { db } = testDb
+  const fixture = await openTestDatabase()
+  const { db } = fixture
   try {
     const events = []
     const tracker = createCredentialLifecycleTracker({ db, flushIntervalMs: 0, useWriteBehind: false })
@@ -356,7 +356,7 @@ test('lifecycle tracker notifies the ended listener with slot and reason', async
     assert.equal(events[0].reason, 'oauth_revoked')
     assert.equal(events[0].status, 'revoked')
   } finally {
-    await testDb.close()
+    await fixture.close()
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })

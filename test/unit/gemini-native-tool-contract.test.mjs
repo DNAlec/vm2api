@@ -3626,8 +3626,8 @@ for (const native of [false, true]) {
     })
     const req = nativeRequest('gemini', true)
     await f.call(req.body, { path: req.path })
-    // Real Google 429 now follows the upstream channel-scoped refusal policy.
-    assert.equal(f.logs[0].error_code, 'refusal_guard')
+    // With no audit database, the already parsed quota error survives the transport reset.
+    assert.equal(f.logs[0].error_code, 'gemini_quota_exhausted')
     assert.equal(f.logs[0].upstream_status, 429)
     assert.equal(f.logs[0].usage.output_tokens, 5)
     assert.equal(f.calls, 1)

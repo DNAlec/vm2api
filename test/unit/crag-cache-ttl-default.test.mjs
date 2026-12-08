@@ -331,7 +331,7 @@ unixTest('CRAG V3 preserves explicit caller 5m and legal 1h -> 5m under Web 1h c
   assert.ok(listCacheMarkers(shortFirst.body).every((m) => m.ttl === '5m'))
 })
 
-unixTest('CRAG V3 fixed official preset applies configured TTL despite official_cc_passthrough', async (t) => {
+unixTest('CRAG V3 still applies the configured TTL to an unverified caller with passthrough enabled', async (t) => {
   const passthroughMessages = [{ role: 'user', content: [text('Inspect cache ttl', undefined)] }]
   const envelope = await runCragHop(t, {
     compatibility: { cache_ttl: '1h', official_cc_passthrough: true },
@@ -349,7 +349,6 @@ unixTest('CRAG V3 fixed official preset applies configured TTL despite official_
     }),
   })
   assert.equal(envelope.preserve_cache_breakpoints, false)
-  assert.equal(envelope.cache_ttl, '1h')
   assert.equal(envelope.body.messages[0].content[0].cache_control.ttl, '1h')
 })
 

@@ -1,15 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
 import { UsageLogsView } from '../../src/lib/db/repos/usage-logs-view.mjs'
 
 let seq = 0
 
 async function freshDb(t) {
-  const testDb = await openTestDatabase({ prefix: 'usage_logs_view' })
-  t.after(() => testDb.close())
-  const { db } = testDb
+  const db = await openCaseDatabase(t)
   db.exec(`
     INSERT INTO users (id, email, username, password_hash) VALUES ('u1', 'a@x', 'alice', 'x'), ('u2', 'b@x', 'bob', 'x');
     INSERT INTO api_keys (id, name, key, user_id) VALUES ('k1', 'alice-key', 'sk-1', 'u1'), ('k2', 'bob-key', 'sk-2', 'u2');
@@ -950,6 +948,7 @@ test('slot_identities hydrates canonical slot codes (g-01, vm-a-01, vm-c-01) acr
 
 test('toolContinuations hydration queries only craggemini rows with tool_continuations in SQL', async (t) => {
   const db = await freshDb(t)
+  t.after(() => db.close())
 
   const [claudeToolRow, gemPlainRow, gemFoldedRow] = seed(db, [
     {

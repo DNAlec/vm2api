@@ -7,7 +7,7 @@ import test from 'node:test'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { createHandleProtocol } from '../../src/lib/protocol/handle-protocol.mjs'
 import { DashboardCache, EntityCache, LiveLogCache, MultiTierCacheClient } from '../../src/lib/cache/index.mjs'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { openCaseDatabase } from '../lib/pg-test-db.mjs'
 import { PgLogWriter, getPgLogWriter, setPgLogWriter } from '../../src/lib/db/pg/pg-log-writer.mjs'
 import { RequestAttemptsRepo } from '../../src/lib/db/repos/request-attempts-repo.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
@@ -25,8 +25,7 @@ function createIsolatedCache() {
 
 async function createFixtureDb(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-rt-merge-'))
-  const testDb = await openTestDatabase({ prefix: 'log_realtime' })
-  const { db } = testDb
+  const db = await openCaseDatabase(t)
   db.exec(`
     INSERT INTO users (id, email, username, password_hash) VALUES
       ('u1', 'a@x', 'alice', 'x'),
@@ -41,9 +40,9 @@ async function createFixtureDb(t) {
       ('acc-a', 'vm-a', 'a@pool', 'A'),
       ('acc-b', 'vm-b', NULL, 'Bee');
   `)
-  t.after(async () => {
+  t.after(() => {
     try {
-      await testDb.close()
+      db.close()
     } catch {}
     fs.rmSync(dir, { recursive: true, force: true })
   })
@@ -284,18 +283,9 @@ test('EntityCache getVmOwnerSync eliminates repeated vmOwner lookups and PG snap
     await pgWriter.close()
   })
 
-  // Create a PG-tagged wrapper around SQLite db to exercise PG branches deterministically.
-  const pgDb = new Proxy(db, {
-    get(target, prop) {
-      if (prop === 'engine') return 'postgres'
-      const v = Reflect.get(target, prop)
-      return typeof v === 'function' ? v.bind(target) : v
-    },
-  })
-
   const store = new RequestLogStore({
     dataDir: dir,
-    db: pgDb,
+    db,
     mode: 'debug',
     cache,
     pgLogWriter: pgWriter,
@@ -371,7 +361,7 @@ test('EntityCache getVmOwnerSync eliminates repeated vmOwner lookups and PG snap
   assert.equal(reloadedOverview, true, 'PG cleanup must invalidate DashboardCache namespaces')
 })
 
-test('RequestAttemptsRepo routes PG writes to PgLogWriter and honors forced synchronous writes', async (t) => {
+test('RequestAttemptsRepo keeps detached writes in their schema and batches writes through an explicitly bound writer', async (t) => {
   const { db } = await createFixtureDb(t)
   const pool = createSpyPgPool()
   const pgWriter = new PgLogWriter(pool, { batchSize: 64, flushIntervalMs: 60_000 })
@@ -382,10 +372,10 @@ test('RequestAttemptsRepo routes PG writes to PgLogWriter and honors forced sync
     await pgWriter.close()
   })
 
-  // Forced synchronous writes bypass the singleton writer and persist to PostgreSQL immediately.
-  const syncAttempts = new RequestAttemptsRepo(db, { forceSyncWrite: true })
-  syncAttempts.begin({
-    requestId: 'req-sync-att',
+  // A detached PostgreSQL handle must not write into the primary database.
+  const detachedAttempts = new RequestAttemptsRepo(db)
+  detachedAttempts.begin({
+    requestId: 'req-detached-att',
     attemptNo: 1,
     vmId: 'vm-a',
     accountId: 'acc-a',
@@ -393,7 +383,7 @@ test('RequestAttemptsRepo routes PG writes to PgLogWriter and honors forced sync
     selectionReason: 'sticky',
     selectionNotes: [{ why: 'session_node_unavailable', node: 'claude_vm:vm-b', reason: 'quota_exhausted' }],
   })
-  syncAttempts.complete('req-sync-att', 1, {
+  detachedAttempts.complete('req-detached-att', 1, {
     upstreamStatus: 200,
     downstreamCommitted: true,
     terminalState: 'verified',
@@ -401,14 +391,14 @@ test('RequestAttemptsRepo routes PG writes to PgLogWriter and honors forced sync
     latencyMs: 200,
   })
   assert.equal(pgWriter.pending(), 0)
-  assert.equal(syncAttempts.list('req-sync-att').length, 1)
-  assert.equal(syncAttempts.list('req-sync-att')[0].terminal_state, 'verified')
+  assert.equal(detachedAttempts.list('req-detached-att').length, 1)
+  assert.equal(detachedAttempts.list('req-detached-att')[0].terminal_state, 'verified')
   const { selection_notes_json: notes } = db.prepare('SELECT selection_notes_json FROM request_attempts').get()
   assert.equal(JSON.parse(notes)[0].reason, 'quota_exhausted')
-  assert.doesNotMatch(JSON.stringify(syncAttempts.list('req-sync-att')), /vm-b/)
+  assert.doesNotMatch(JSON.stringify(detachedAttempts.list('req-detached-att')), /vm-b/)
 
   // 2. PG repo routes begin/complete/record into PgLogWriter and merges same-batch begin+complete.
-  const pgAttempts = new RequestAttemptsRepo(db)
+  const pgAttempts = new RequestAttemptsRepo(db, { pgLogWriter: pgWriter })
   pgAttempts.begin({
     requestId: 'req-pg-att',
     attemptNo: 1,
@@ -434,8 +424,8 @@ test('RequestAttemptsRepo routes PG writes to PgLogWriter and honors forced sync
     upstreamStatus: 503,
     terminalState: 'rejected',
   })
-  // Buffered writes are not visible in PostgreSQL until the writer flushes.
-  assert.equal(syncAttempts.list('req-pg-att').length, 0)
+  // The bound writer queues these separately from the detached schema.
+  assert.equal(detachedAttempts.list('req-pg-att').length, 0)
   assert.equal(pgWriter.stats().queues.attempts, 3)
 
   await pgWriter.flush()

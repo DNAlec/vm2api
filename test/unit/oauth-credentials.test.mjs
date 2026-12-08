@@ -1291,7 +1291,7 @@ test('persistOauthToVm and mirrorWorkerCredentialsToVm preserve active quota par
       active: true,
     })
 
-    // The panel preserves the legacy park; Rust evaluates current quotas independently.
+    // Availability displays the park; Rust owns quota gating without a second hard telemetry park.
     const avail = evaluateAccount({ vm, now })
     assert.equal(avail.accept, false)
     assert.equal(avail.key, 'cool')
@@ -1307,7 +1307,6 @@ test('persistOauthToVm and mirrorWorkerCredentialsToVm preserve active quota par
     })
     const tel = schedRuntime.buildTelemetryBatch({ now }).find((u) => u.node_key === 'claude_vm:vm-m1')
     assert.ok(tel)
-    // Soft quota parks must not become shadow gates in Rust telemetry.
     assert.equal(tel.schedulable, true)
     assert.equal(tel.temp_unschedulable_until_ms, 0)
     assert.equal(tel.temp_unschedulable_reason, null)

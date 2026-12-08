@@ -182,8 +182,9 @@ async function fixture(t, { mode = 'setup-token', headers = true, failed = false
       policy: { maxConcurrency: 20, sessionSlots: 20 },
     }),
   )
-  const isolated = await openTestDatabase()
-  let db = isolated.db
+  const fixtureDb = await openTestDatabase()
+  t.after(() => fixtureDb.close())
+  let db = fixtureDb.db
   let quota = new AccountQuota({ db })
   const acc = quota.ensure({ account_id: 'account-test', vm_id: 'vm-02', max_concurrency: 20 })
   acc.unified.headers = headers
@@ -199,9 +200,8 @@ async function fixture(t, { mode = 'setup-token', headers = true, failed = false
     acc.unified.usage_rate_limited_until = '2099-01-01T00:00:00Z'
   }
   quota.repo.save(acc)
-  t.after(async () => {
-    if (db !== isolated.db) await db.close()
-    await isolated.close()
+  t.after(() => {
+    db.close()
     fs.rmSync(project, { recursive: true, force: true })
   })
   const args = { cfg: { paths: { project }, rewrite: {} }, id: 'vm-02', force: true, hop: true }
@@ -209,9 +209,8 @@ async function fixture(t, { mode = 'setup-token', headers = true, failed = false
     quota,
     args,
     async reopen() {
-      await db.close()
-      db = await createPgSyncDb(resolvePgConfig({ connectionString: isolated.schemaUrl }))
-      db.engine = 'postgres'
+      db.close()
+      db = await createPgSyncDb(resolvePgConfig({ connectionString: fixtureDb.schemaUrl }))
       quota = new AccountQuota({ db })
       return quota
     },

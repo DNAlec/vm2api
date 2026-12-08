@@ -1,4 +1,3 @@
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -749,14 +748,14 @@ test('persistCodexQuotaSnapshot backfills email and markCodexGrantDead ends acti
   const { markCodexGrantDead, readCodexAccounts, setCodexSlotTrackers } = await import(
     '../../src/lib/vm/codex-slot.mjs'
   )
+  const { openCaseDatabase } = await import('../lib/pg-test-db.mjs')
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
   const { createCredentialLifecycleTracker } = await import('../../src/lib/stats/credential-lifecycle-tracker.mjs')
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-email-lc-'))
-  const isolated = await openTestDatabase()
-  const db = isolated.db
-  t.after(() => isolated.close())
+  const db = await openCaseDatabase(t)
   t.after(() => {
     setCodexSlotTrackers({})
+    db.close()
     fs.rmSync(root, { recursive: true, force: true })
   })
   fs.mkdirSync(path.join(root, 'vms', 'vm-31'), { recursive: true })

@@ -1,13 +1,3 @@
-import { beforeEach as beforeDatabaseTest, afterEach as afterDatabaseTest } from 'node:test'
-
-let testDatabase
-beforeDatabaseTest(async () => {
-  testDatabase = await openTestDatabase({ global: true, prefix: 'panel_vm_create' })
-})
-afterDatabaseTest(async () => {
-  await testDatabase?.close()
-})
-
 import '../fixtures/kin-computer-test-env.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -15,12 +5,14 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { createPanelHandler } from '../../src/lib/admin/panel-routes.mjs'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { openCaseDatabase, useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
 import { deriveCodexSurfaceStableId } from '../../src/lib/oauth/codex-oauth.mjs'
 import { stopSharedCodexKernel } from '../../src/lib/transport/codex-kernel-supervisor.mjs'
 import { ProxyPool } from '../../src/lib/vm/proxy-pool.mjs'
 import { verifyCragV2Tree } from '../../src/lib/vm/wrap-cli-runtime.mjs'
 import { seedEncryptedPackage } from '../fixtures/crag-license.mjs'
+
+useGlobalTestDatabase()
 
 function makeCreateHandler(project, body, proxyPool, accountQuota, extra = {}) {
   if (extra.missing !== 'crag') seedEncryptedPackage(project)
@@ -611,9 +603,8 @@ test('POST /vms/create persists slot_code/slot_seq and defaults name to slot_cod
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-create-slotcode-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
   const { createSlotIdentityRegistry } = await import('../../src/lib/vm/slot-code.mjs')
-  const testDb = await openTestDatabase({ prefix: 'panel_vm_slots' })
-  const { db } = testDb
-  t.after(() => testDb.close())
+  const db = await openCaseDatabase(t)
+  t.after(() => db.close())
   const slotRegistry = createSlotIdentityRegistry({ db })
 
   // 1. Anthropic without explicit name -> name defaults to vm-a-01
@@ -666,8 +657,7 @@ test('POST /vms/create persists slot_code/slot_seq and defaults name to slot_cod
 
 test('Codex host create defaults to runtime.type=host, creates unified computer profile, exposes detail & health, and supports fingerprint/reset + migrate-host + Strategy 2A proxy rebind', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-codex-host-panel-'))
-  const testDb = await openTestDatabase({ prefix: 'panel_codex_host' })
-  const { db } = testDb
+  const db = await openCaseDatabase(t)
   const proxyPool = new ProxyPool({
     db,
     geoLookup: async () => ({ ok: false, error: 'offline_test' }),
@@ -675,7 +665,7 @@ test('Codex host create defaults to runtime.type=host, creates unified computer 
   })
   t.after(async () => {
     proxyPool.stopScheduler()
-    await testDb.close()
+    db.close()
     await stopSharedCodexKernel({ projectRoot: root }).catch(() => {})
     fs.rmSync(root, { recursive: true, force: true })
   })
