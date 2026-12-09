@@ -403,12 +403,14 @@ export class JevUsageRepo {
 
   configuredKeys(keys) {
     const rows = this.db
-      .prepare(`SELECT key_fingerprint,
+      .prepare(
+        `SELECT key_fingerprint,
       COUNT(*) AS requests,
       SUM(CASE WHEN outcome='success' THEN 1 ELSE 0 END) AS successful,
       SUM(COALESCE(estimated_cost_nano_usd,0)) AS estimated_cost_nano_usd,
       SUM(CASE WHEN estimated_cost_nano_usd IS NULL THEN 1 ELSE 0 END) AS unknown_cost_requests
-      FROM jev_usage_events GROUP BY key_fingerprint`)
+      FROM jev_usage_events GROUP BY key_fingerprint`,
+      )
       .all()
     const totals = new Map(rows.map((row) => [row.key_fingerprint, row]))
     const latest = this._latestKeyEvent()

@@ -330,6 +330,7 @@ usage() {
   install              安装到 ${INSTALL_DIR}（amd64 自动获取 CRAG 和 Gemini）
   upgrade | update     升级控制面和 CRAG，准备缺失的 Gemini（保留 .env / vms / data）
   crag-update          独立更新 CRAG V2 包及全部既有 CRAG 副本，不切换槽位内核
+  crag-os-sync         校验并下发 crag-debian13 KVM OS 资产（share/os/crag-debian13）
   fleet-reconcile      声明式核对与热更新集群 CRAG / 遥测（默认不重建容器）
   vm-maintain | maintain 统一巡检与修复 VM 状态、配置漂移与磁盘容量（默认 --dry-run 仅预览）
   prepare-native       仅准备 Docker CRAG 的宿主 AppArmor userns 权限
@@ -812,9 +813,8 @@ env_set() {
   local value="$2"
   local envf="${3:-${INSTALL_DIR}/.env}"
   local tmp
-  # Compose accepts a linked .env. Replace the file at its target, not the link.
   if [ -L "$envf" ]; then
-    [ -f "$envf" ] || { err "无效的配置文件链接: ${envf}"; return 1; }
+    [ -f "$envf" ] || { err "无效 .env 链接: $envf"; return 1; }
     envf="$(readlink -f -- "$envf")" || return 1
   fi
   touch "$envf"
@@ -1132,8 +1132,8 @@ build_source_images() (
   ensure_build_context
   local ignore=Dockerfile.dockerignore
   [ "$HOST_ARCH" != arm64 ] || ignore=deploy/Dockerfile.arm64-control.dockerignore
-  # Keep the legacy CHANGELOG workaround local to this build. Never edit
-  # tracked ignore rules or overwrite an operator's Dockerfile-specific file.
+  # Work around old release contexts for this build without editing tracked
+  # .dockerignore or overwriting an operator's Dockerfile-specific rules.
   if [ -f "${ignore%.dockerignore}" ] && [ -f .dockerignore ] && grep -Fqx '*.md' .dockerignore &&
      ! grep -Fqx '!CHANGELOG.md' .dockerignore && [ ! -e "$ignore" ] && [ ! -L "$ignore" ]; then
     (set -C; : > "$ignore") || return 1
@@ -1412,6 +1412,8 @@ fetch_release_files() {
   fetch_file "$tag" deploy/install-pg.sh "${INSTALL_DIR}/deploy/install-pg.sh" 1
   fetch_file "$tag" deploy/replace-db-to-pg.sh "${INSTALL_DIR}/deploy/replace-db-to-pg.sh" 1
   fetch_file "$tag" scripts/migrate-sqlite-to-pg.mjs "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" 1
+  fetch_file "$tag" deploy/payload.json "${INSTALL_DIR}/deploy/payload.json" 1
+  fetch_file "$tag" scripts/fetch-payload.mjs "${INSTALL_DIR}/scripts/fetch-payload.mjs" 1
   chmod +x "${INSTALL_DIR}/deploy/install.sh" "${INSTALL_DIR}/deploy/install-pg.sh" "${INSTALL_DIR}/deploy/replace-db-to-pg.sh" 2>/dev/null || true
   if [ "$HOST_ARCH" = arm64 ]; then
     fetch_file "$tag" deploy/prepare-arm64.py "${INSTALL_DIR}/deploy/prepare-arm64.py" 1
@@ -3108,25 +3110,27 @@ prepare_crag_host() {
   if [ -z "$configured" ]; then env_set VM2API_CRAG_HOST_ID_FILE "$snapshot"; fi
 }
 
-staged_checkout_safe() (
+# Git may consume a staged edit that already matches the destination, even
+# without --force. Refuse those paths so recovery can preserve the index.
+source_staged_checkout_safe() (
   cd "$INSTALL_DIR" || return 1
   git diff --cached --name-only --no-renames -z HEAD -- |
     xargs -0 -r git --literal-pathspecs diff --quiet HEAD "$1" -- || {
-      err "目标提交改动了已暂存文件，无法安全切换，请先处理暂存区"
+      err "目标提交改动了已暂存文件，请先处理暂存区"
       return 1
     }
 )
 
-installed_env_checkout_safe() {
-  [ -e .env ] || [ -L .env ] || return 0
-  # A tracked dotenv, its target, or any symlink on the way there can
-  # change in a clean checkout. Protect the configuration actually in use.
-  python3 -I - "$1" <<'PY'
+source_environment_checkout_safe() (
+  cd "$INSTALL_DIR" || return 1
+  # Follow every path component: comparing .env and its final target alone
+  # misses a tracked symlink in the middle whose destination changes.
+  python3 -I - "$1" <<'PYCODE'
 import os, subprocess, sys
 from collections import deque
 from pathlib import Path
 root = current = Path.cwd()
-pending, inputs, followed = deque([".env"]), set(), 0
+pending, inputs, hops = deque([".env"]), set(), 0
 while pending:
     part = pending.popleft()
     if part == "..":
@@ -3136,38 +3140,133 @@ while pending:
     if root in current.parents:
         inputs.add(os.fsencode(current.relative_to(root)))
     if current.is_symlink():
-        followed += 1
-        if followed > 40:
-            sys.exit("无法解析部署的 .env 链接")
+        hops += 1
+        if hops > 40: sys.exit("Cannot resolve deployment .env")
         target = Path(os.readlink(current))
         current = Path(target.anchor) if target.is_absolute() else current.parent
         pending.extendleft(reversed(target.parts[1:] if target.is_absolute() else target.parts))
-if not current.is_file():
-    sys.exit("部署的 .env 不是可读取的普通文件")
 changed = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", "HEAD", sys.argv[1], "--"])
 if inputs.intersection(changed.split(b"\0")):
-    sys.exit("目标提交会替换正在使用的 .env 或其链接目标，已取消切换")
-PY
+    sys.exit("The release changes the active .env or a link it uses; reconcile it before upgrading")
+PYCODE
+)
+
+# Only the source preparation phase is reversible. Once container recreation
+# or database migration starts, keep the selected code for manual recovery.
+source_upgrade_begin() {
+  [ -z "${SOURCE_UPGRADE_SNAPSHOT:-}" ] || return 0
+  SOURCE_UPGRADE_SNAPSHOT="$(mktemp -d)" || return 1
+  SOURCE_UPGRADE_READY=0
+  trap source_upgrade_finish EXIT
+  chmod 700 "$SOURCE_UPGRADE_SNAPSHOT"
+  git -C "$INSTALL_DIR" rev-parse HEAD > "$SOURCE_UPGRADE_SNAPSHOT/head" || return 1
+  git -C "$INSTALL_DIR" symbolic-ref -q --short HEAD > "$SOURCE_UPGRADE_SNAPSHOT/branch" || true
+  if [ -e "$INSTALL_DIR/.env" ] || [ -L "$INSTALL_DIR/.env" ]; then
+    [ -f "$INSTALL_DIR/.env" ] || { err "无法备份 .env"; return 1; }
+    cp -pL "$INSTALL_DIR/.env" "$SOURCE_UPGRADE_SNAPSHOT/env" || return 1
+    [ ! -L "$INSTALL_DIR/.env" ] || cp -a "$INSTALL_DIR/.env" "$SOURCE_UPGRADE_SNAPSHOT/env-link" || return 1
+  fi
+  SOURCE_UPGRADE_READY=1
+}
+
+# Tracked defaults that the panel rewrites at runtime. A plain checkout refuses to switch when the
+# operator edited one of them and the release changed it too, so set the edit aside, let the checkout
+# take the release version, then put the edit back (the loader merges new defaults over it).
+OPERATOR_CONFIG_FILES='src/config/routing.json src/config/intercept-rules.json src/config/distill-rules.json'
+
+operator_config_set_aside() {
+  local f dir="$SOURCE_UPGRADE_SNAPSHOT/operator-config"
+  for f in $OPERATOR_CONFIG_FILES; do
+    [ -f "$INSTALL_DIR/$f" ] && ! git -C "$INSTALL_DIR" diff --quiet -- "$f" &&
+      git -C "$INSTALL_DIR" diff --cached --quiet -- "$f" &&
+      ! git -C "$INSTALL_DIR" diff --quiet "$1" "$2" -- "$f" || continue
+    mkdir -p "$dir/${f%/*}" && cp -p "$INSTALL_DIR/$f" "$dir/$f" &&
+      git -C "$INSTALL_DIR" checkout -- "$f" || return 1
+  done
+}
+
+operator_config_put_back() {
+  local f dir="$SOURCE_UPGRADE_SNAPSHOT/operator-config"
+  for f in $OPERATOR_CONFIG_FILES; do
+    [ -f "$dir/$f" ] || continue
+    cp -p "$dir/$f" "$INSTALL_DIR/$f" || return 1
+    warn "保留了被运维修改的 $f（新版本也改了它）"
+  done
+}
+
+operator_config_reset_to_index() {
+  local f dir="$SOURCE_UPGRADE_SNAPSHOT/operator-config"
+  for f in $OPERATOR_CONFIG_FILES; do
+    [ -f "$dir/$f" ] || continue
+    git -C "$INSTALL_DIR" checkout -- "$f" || return 1
+  done
+}
+
+source_upgrade_finish() {
+  local status=$? old branch current restored=1
+  trap - EXIT
+  if [ "$status" != 0 ] && [ "${SOURCE_UPGRADE_READY:-0}" = 1 ]; then
+    old="$(cat "$SOURCE_UPGRADE_SNAPSHOT/head")"
+    branch="$(cat "$SOURCE_UPGRADE_SNAPSHOT/branch")"
+    current="$(git -C "$INSTALL_DIR" rev-parse HEAD)" || restored=0
+    if [ "$current" != "$old" ] && [ "$current" != "${SOURCE_UPGRADE_TARGET:-}" ]; then restored=0; fi
+    source_staged_checkout_safe "$old" && source_environment_checkout_safe "$old" || restored=0
+    if [ "$restored" = 1 ] && [ "$current" != "$old" ]; then
+      operator_config_reset_to_index || restored=0
+    fi
+    if [ "$restored" = 1 ]; then
+      if [ -n "$branch" ]; then
+        [ "$(git -C "$INSTALL_DIR" rev-parse "refs/heads/$branch")" = "$old" ] &&
+          git -C "$INSTALL_DIR" checkout --no-overwrite-ignore "$branch" || restored=0
+      else
+        git -C "$INSTALL_DIR" checkout --no-overwrite-ignore --detach "$old" || restored=0
+      fi
+    fi
+    if [ "$restored" = 1 ]; then operator_config_put_back || restored=0; fi
+    if [ "$restored" = 1 ]; then
+      if [ -L "$SOURCE_UPGRADE_SNAPSHOT/env-link" ]; then
+        cp -aT --remove-destination "$SOURCE_UPGRADE_SNAPSHOT/env-link" "$INSTALL_DIR/.env" &&
+          cp -p "$SOURCE_UPGRADE_SNAPSHOT/env" "$INSTALL_DIR/.env" || restored=0
+      elif [ -f "$SOURCE_UPGRADE_SNAPSHOT/env" ]; then
+        cp -aT --remove-destination "$SOURCE_UPGRADE_SNAPSHOT/env" "$INSTALL_DIR/.env" || restored=0
+      else
+        rm -f "$INSTALL_DIR/.env" || restored=0
+      fi
+    fi
+    if [ "$restored" = 1 ]; then warn "已还原升级前的源码和 .env"
+    else err "无法安全恢复源码，已保留快照 $SOURCE_UPGRADE_SNAPSHOT"; fi
+  fi
+  [ "$restored" != 1 ] || rm -rf "$SOURCE_UPGRADE_SNAPSHOT"
+  exit "$status"
+}
+
+source_upgrade_commit() {
+  [ -n "${SOURCE_UPGRADE_SNAPSHOT:-}" ] || return 0
+  trap - EXIT
+  rm -rf "$SOURCE_UPGRADE_SNAPSHOT"
+  SOURCE_UPGRADE_SNAPSHOT=""
 }
 
 checkout_tag() {
   local tag="$1" commit
-  is_release_tag "$tag" || { err "无效发行标签 ${tag}"; return 1; }
-  cd "${INSTALL_DIR}"
-  if [ ! -e .git ]; then
-    err "${INSTALL_DIR} 不是 git 仓库。请重新安装，或手动 git clone。"
-    exit 1
-  fi
+  [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][a-zA-Z0-9]+)*$ ]] || { err "无效发行标签 $tag"; return 1; }
+  cd "$INSTALL_DIR" || return 1
+  [ -e .git ] || { err "$INSTALL_DIR 不是 git 仓库"; return 1; }
   ensure_git_safe
+  source_upgrade_begin || return 1
   info "从 ${GITHUB_REPO} 获取 ${tag}"
-  # Resolve the selected repository's tag without replacing any local tag.
   git fetch --no-tags "https://github.com/${GITHUB_REPO}.git" "refs/tags/${tag}" || return 1
   commit="$(git rev-parse --verify 'FETCH_HEAD^{commit}')" || return 1
-  info "checkout ${tag}（不碰 .env / vms / data）"
-  # Let Git carry non-conflicting operator edits and refuse to overwrite others.
-  staged_checkout_safe "$commit" || return 1
-  installed_env_checkout_safe "$commit" || return 1
+  source_staged_checkout_safe "$commit" && source_environment_checkout_safe "$commit" || return 1
+  # Protocol tables must match their release; do not carry locally edited specs.
+  git diff --quiet -- src/config/claude-code-spec.json src/config/agy-acp-spec.json &&
+    git diff --cached --quiet -- src/config/claude-code-spec.json src/config/agy-acp-spec.json || {
+      err "协议配置有本地修改，请先处理后再升级"; return 1;
+    }
+  operator_config_set_aside "$(git rev-parse HEAD)" "$commit" || return 1
   git checkout --no-overwrite-ignore --detach "$commit" || return 1
+  SOURCE_UPGRADE_TARGET="$commit"
+  operator_config_put_back || return 1
 }
 
 fresh_clone() {
@@ -3450,7 +3549,7 @@ except Exception:
 }
 
 start_stack() {
-  local mode auto_sync_wrap log local_pg=0 local_redis=0 status=0
+  local mode auto_sync_wrap local_pg=0 local_redis=0 status=0
   mode="$(install_mode)"
   if [ "$NO_START" = 1 ]; then
     warn "--no-start：跳过 compose up"
@@ -3523,9 +3622,9 @@ start_stack() {
   else
     build_source_images "$SERVICE_NAME" || { err "源码镜像构建失败，未重建控制面"; return 1; }
   fi
-  # Record the live container only after building. A build failure can restore
-  # source/configuration without touching the original running container.
-  record_upgrade_container
+  # A successful build ends the reversible preparation phase. Any subsequent
+  # failure may have already changed a container, so retain the selected code.
+  source_upgrade_commit
   local -a up_args=(up -d --no-build)
   if [ "$local_pg" != 1 ] || [ "$local_redis" != 1 ]; then
     if [ "$local_pg" = 1 ]; then compose up -d postgres && wait_local_service_ready postgres; fi
@@ -3538,7 +3637,7 @@ start_stack() {
     refresh_slot_services
     return
   fi
-  err "docker compose 失败，请核查运行容器后重试"
+  err "docker compose 失败；已保留构建版本，请核查运行容器后重试"
   return 1
 }
 
@@ -3589,6 +3688,53 @@ refresh_kvm_runner_images() {
   done
 }
 
+sync_crag_debian13_os() {
+  [ -n "$HOST_ARCH" ] || resolve_host_arch
+  if [ "$HOST_ARCH" != amd64 ]; then
+    warn "crag-debian13 OS 资产当前仅支持 amd64，已跳过 ${HOST_ARCH}"
+    return 0
+  fi
+  local -a docker_exec=(docker exec)
+  if [ -n "${VM2API_PAYLOAD_BASE_URL:-}" ]; then
+    docker_exec+=(-e "VM2API_PAYLOAD_BASE_URL=${VM2API_PAYLOAD_BASE_URL}")
+  fi
+  docker_exec+=("$SERVICE_NAME")
+  if command -v docker >/dev/null 2>&1 &&
+    [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ] &&
+    docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
+    if "${docker_exec[@]}" node /opt/vm2api/scripts/fetch-payload.mjs \
+      --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --check --crag-debian13 --if-pinned >/dev/null 2>&1; then
+      ok "crag-debian13 OS 资产已就绪"
+      return 0
+    fi
+    info "下载并校验 crag-debian13 KVM OS 资产（share/os/crag-debian13）"
+    "${docker_exec[@]}" node /opt/vm2api/scripts/fetch-payload.mjs \
+      --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --crag-debian13 --if-pinned
+    return $?
+  fi
+  if [ -f "${INSTALL_DIR}/scripts/fetch-payload.mjs" ] &&
+    [ -f "${INSTALL_DIR}/deploy/payload.json" ] &&
+    gemini_node_supported; then
+    if node "${INSTALL_DIR}/scripts/fetch-payload.mjs" \
+      --dest "${INSTALL_DIR}" --manifest "${INSTALL_DIR}/deploy/payload.json" --check --crag-debian13 --if-pinned >/dev/null 2>&1; then
+      ok "crag-debian13 OS 资产已就绪"
+      return 0
+    fi
+    info "下载并校验 crag-debian13 KVM OS 资产（share/os/crag-debian13）"
+    node "${INSTALL_DIR}/scripts/fetch-payload.mjs" \
+      --dest "${INSTALL_DIR}" --manifest "${INSTALL_DIR}/deploy/payload.json" --crag-debian13 --if-pinned
+    return $?
+  fi
+  err "控制面容器 ${SERVICE_NAME} 未运行（且本机缺少 Node 18.3+ 或 scripts/fetch-payload.mjs），无法同步 crag-debian13 OS 资产"
+  return 1
+}
+
+cmd_sync_crag_os() {
+  need_root
+  resolve_host_arch
+  sync_crag_debian13_os
+}
+
 cmd_update_crag() {
   need_root
   if [ "$NO_START" = 1 ]; then
@@ -3609,6 +3755,12 @@ update_default_crag() {
     return 0
   fi
   refresh_kvm_runner_images
+  # The ~338 MB OS image is optional for the control plane: a failed download must not turn an
+  # otherwise complete install/upgrade (the stack is already up) into a failure. KVM slots just
+  # cannot start until it is synced, so say how to retry. The explicit `crag-os-sync` command
+  # still reports the failure.
+  sync_crag_debian13_os ||
+    warn "crag-debian13 OS 资产同步失败：在同步完成前 KVM 槽位无法启动，请稍后运行 install.sh crag-os-sync 重试"
   info "获取 CRAG ${CRAG_TARGET_VERSION:-最新正式版}（保留槽位内核选择）"
   cmd_update_crag
 }
@@ -3993,6 +4145,7 @@ cmd_upgrade() {
     [ -n "$REDIS_DATA_DIR_ARG" ] && margs+=(--redis-data-dir "$REDIS_DATA_DIR_ARG")
     [ "$AUTO_INSTALL_DEPS" = 0 ] && margs+=(--no-install-deps)
     [ "$ASSUME_YES" = 1 ] && margs+=(--yes)
+    source_upgrade_commit
     VM2API_UPGRADE_SNAPSHOT_DIR="$UPGRADE_SNAPSHOT_DIR" cmd_db_migrate "${margs[@]}"
     if [ ! -f "${UPGRADE_SNAPSHOT_DIR}/migration-committed" ]; then
       warn "迁移未完成，恢复升级前状态"
@@ -4066,6 +4219,7 @@ cmd_upgrade() {
     [ -n "$REDIS_DATA_DIR_ARG" ] && margs+=(--redis-data-dir "$REDIS_DATA_DIR_ARG")
     [ "$AUTO_INSTALL_DEPS" = 0 ] && margs+=(--no-install-deps)
     [ "$ASSUME_YES" = 1 ] && margs+=(--yes)
+    source_upgrade_commit
     cmd_db_migrate "${margs[@]}"
   fi
   run_upgrade_vm_maintain || exit 1
@@ -4217,7 +4371,7 @@ COMMAND="install"
 EXTRA_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
-    install|upgrade|update|crag-update|fleet-reconcile|vm-maintain|maintain|prepare-native|prepare-crag-host|prepare-gemini|prepare-deps|check|changelog|status|db-migrate|db-status|db-rollback|uninstall)
+    install|upgrade|update|crag-update|crag-os-sync|fleet-reconcile|vm-maintain|maintain|prepare-native|prepare-crag-host|prepare-gemini|prepare-deps|check|changelog|status|db-migrate|db-status|db-rollback|uninstall)
       COMMAND="$1"
       shift
       if [ "$COMMAND" = "db-migrate" ]; then
@@ -4461,6 +4615,7 @@ case "$COMMAND" in
   install) cmd_install ;;
   upgrade|update) cmd_upgrade ;;
   crag-update) cmd_update_crag ;;
+  crag-os-sync) cmd_sync_crag_os ;;
   fleet-reconcile) cmd_fleet_reconcile ;;
   vm-maintain|maintain) cmd_vm_maintain ;;
   prepare-native) need_root; prepare_docker_crag_apparmor ;;

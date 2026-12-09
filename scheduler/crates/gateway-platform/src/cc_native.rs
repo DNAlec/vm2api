@@ -233,6 +233,8 @@ pub struct CcNativeMessagesPayload {
     pub container: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference_geo: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<Value>,
     pub stream: bool,
 }
 
@@ -497,6 +499,23 @@ pub struct CcNativeBuildOptions {
     pub prompt_sections: Option<CcPromptSectionsConfig>,
     /// Optional zero-injection billing config (`angle` / `bare`, NEVER `kv`).
     pub zero_billing: Option<CcZeroBillingConfig>,
+    /// Outbound session policy from `routing.sticky.outbound_session` (`"rebuild"` default vs `"passthrough"`).
+    pub outbound_session_mode: Option<String>,
+    /// Optional per-slot 64-hex HMAC seed (`vm.machine_profile.session_id_seed`).
+    pub session_id_seed: Option<String>,
+    /// Effective per-slot epoch (`vm.slot_epoch + reset_generation`).
+    pub slot_epoch: u64,
+    /// Deterministic outbound epoch (`"{standin|vm}:{slot_id}:{account_id}"` + optional `":rg{reset_generation}"`).
+    pub outbound_epoch: Option<String>,
+    /// Resolved scheduler session ID (`resolveSchedulerIdentity`) used when explicit `facts.session_key` is absent.
+    pub scheduler_session_id: Option<String>,
+    /// True under strict official CC passthrough (bypasses rebuild/seed rewrites).
+    pub strict_passthrough: bool,
+    /// Optional client context discriminator (`ip:ua:api_key_id`) when caller & scheduler sessions are absent.
+    pub client_discriminator: Option<String>,
+    /// Resolved & conversation-pinned prompt cache TTL (`x-kin-cache-ttl` -> body -> `routing.compatibility.cache_ttl` -> `1h`),
+    /// capped to `5m` whenever `extended-cache-ttl-2025-04-11` is inactive or sticky-rejected.
+    pub cache_ttl: Option<CacheTtl>,
 }
 
 /// Configured wrapper around [`CcNativeBuilder`].
@@ -657,10 +676,10 @@ impl CcNativeBuilder {
         let allow_diagnostics =
             active_beta_lower.contains(BETA_CACHE_DIAGNOSIS) && !is_legacy_haiku;
 
-        let default_ttl = if allow_extended_ttl {
-            CacheTtl::OneHour
-        } else {
+        let default_ttl = if !allow_extended_ttl {
             CacheTtl::FiveMin
+        } else {
+            opts.cache_ttl.unwrap_or(CacheTtl::OneHour)
         };
 
         // 6. C3 Rule 1: Sample `fp3` strictly from the first non-`is_system_context` real user text
@@ -719,11 +738,8 @@ impl CcNativeBuilder {
             .and_then(|t| t.get("type"))
             .and_then(Value::as_str)
             == Some("adaptive");
-        let thinking_active = thinking_val
-            .as_ref()
-            .and_then(|t| t.get("type"))
-            .and_then(Value::as_str)
-            .is_some_and(|ty| matches!(ty, "enabled" | "adaptive"));
+        let thinking_active =
+            crate::api_direct::is_anthropic_thinking_active(thinking_val.as_ref());
         if (draft.semantics().last_is_turn || adaptive_thinking_active)
             && ends_with_non_directive_assistant(&messages)
         {
@@ -799,7 +815,13 @@ impl CcNativeBuilder {
         let has_tools = tools_val.as_ref().is_some_and(|t| !t.is_empty());
         let tool_choice_val = build_cc_tool_choice_value(draft, has_tools, thinking_active);
 
-        // 12. Rolling cache breakpoint placement & global `<= 4` budget + monotonic TTL repair.
+        // 12. Rolling cache breakpoint placement & global `<= 4` budget + monotonic TTL repair
+        //     (including CC 2.1.328+ top-level automatic `body.cache_control`).
+        let mut top_level_cache_control = extract_sanitized_top_level_cache_control(
+            &draft.passthrough().extra_fields,
+            default_ttl,
+            allow_extended_ttl,
+        );
         let is_multi_turn = draft.first_assistant_index().is_some();
         let system_is_gateway_injected = matches!(
             prompt_mode,
@@ -809,15 +831,17 @@ impl CcNativeBuilder {
             &mut tools_val,
             &mut system_blocks,
             &mut messages,
+            &mut top_level_cache_control,
             is_official_cc_inbound,
             is_multi_turn,
             system_is_gateway_injected,
             default_ttl,
             allow_caching_scope,
+            allow_extended_ttl,
         );
 
         // 13. Resolve deterministic session / prompt / request UUIDs & `metadata`.
-        let session_uuid = resolve_cc_session_uuid(draft, ctx);
+        let session_uuid = resolve_cc_session_uuid(draft, ctx, opts);
         let prompt_uuid = uuid_from_seed(&format!(
             "cc-prompt-2.1.337:{}:{}",
             session_uuid,
@@ -859,7 +883,7 @@ impl CcNativeBuilder {
                 }
             }
             (!existing.is_null()).then_some(existing)
-        } else if !is_official_cc_inbound {
+        } else if !is_official_cc_inbound && thinking_active {
             Some(json!({
                 "edits": [
                     {
@@ -901,15 +925,8 @@ impl CcNativeBuilder {
 
         // Preserve 13+ caller wire fields when present (never forcing defaults when absent).
         let extra = &draft.passthrough().extra_fields;
-        let (temperature, top_p, top_k) = if thinking_active {
-            (None, draft.params().top_p, None)
-        } else {
-            (
-                draft.params().temperature,
-                draft.params().top_p,
-                draft.params().top_k,
-            )
-        };
+        let (temperature, top_p, top_k) =
+            crate::api_direct::resolve_anthropic_sampling(draft.params(), thinking_active);
         let stop_sequences = (!draft.params().stop_sequences.is_empty())
             .then(|| draft.params().stop_sequences.clone());
         let speed = extra.get("speed").filter(|v| !v.is_null()).cloned();
@@ -968,6 +985,7 @@ impl CcNativeBuilder {
             mcp_servers,
             container,
             inference_geo,
+            cache_control: top_level_cache_control,
             stream: stream_flag,
         };
 
@@ -3045,19 +3063,55 @@ fn strip_rejected_tool_beta_fields_in_value(
     }
 }
 
+/// Extracts and sanitizes CC 2.1.328+ top-level automatic `body.cache_control` from
+/// `draft.passthrough().extra_fields`, keeping only legal ephemeral fields (`type`, optional `ttl`)
+/// and capping `1h` to `5m` when `extended-cache-ttl` is disabled or `default_ttl == FiveMin`.
+fn extract_sanitized_top_level_cache_control(
+    extra: &BTreeMap<String, Value>,
+    default_ttl: CacheTtl,
+    allow_extended_ttl: bool,
+) -> Option<Value> {
+    let obj = extra.get("cache_control")?.as_object()?;
+    if obj.get("type").and_then(Value::as_str) != Some("ephemeral") {
+        return None;
+    }
+    let mut out = Map::new();
+    out.insert("type".to_owned(), Value::String("ephemeral".to_owned()));
+    match obj.get("ttl").and_then(Value::as_str).map(str::trim) {
+        Some("5m") => {
+            out.insert("ttl".to_owned(), Value::String("5m".to_owned()));
+        }
+        Some("1h") => {
+            let eff = if !allow_extended_ttl || default_ttl == CacheTtl::FiveMin {
+                "5m"
+            } else {
+                "1h"
+            };
+            out.insert("ttl".to_owned(), Value::String(eff.to_owned()));
+        }
+        _ => {
+            // Omitted TTL is filled during monotonic repair using `default_ttl` / `saw_short_ttl`.
+        }
+    }
+    Some(Value::Object(out))
+}
+
 /// Applies CC `2.1.337` rolling breakpoint #3 (`messages[1]` on Turn 1 -> `messages[last]` on
 /// Turn 2+, `root-cwd-turn2.json:147,188`) and enforces Anthropic's global `<= 4` breakpoint
-/// ceiling and monotonic TTL invariant (`1h` may never follow `5m`).
+/// ceiling and monotonic TTL invariant (`1h` may never follow `5m`) across
+/// `tools -> system -> messages -> top-level cache_control`.
 #[allow(clippy::too_many_arguments)]
 fn apply_cc_2_1_337_rolling_cache_and_repair(
     tools: &mut Option<Vec<Value>>,
     system: &mut Option<Vec<Value>>,
     messages: &mut [Value],
+    top_level_cache_control: &mut Option<Value>,
     is_official_cc_inbound: bool,
     is_multi_turn: bool,
     system_is_gateway_injected: bool,
     default_ttl: CacheTtl,
     allow_caching_scope: bool,
+    allow_extended_ttl: bool,
 ) {
     let existing_total_breakpoints = tools
         .as_ref()
@@ -3088,12 +3142,18 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
                     })
                     .unwrap_or(0)
             })
-            .sum::<usize>();
+            .sum::<usize>()
+        + usize::from(top_level_cache_control.is_some());
 
     // Rolling breakpoint #3 for third-party / fixed `2.1.337` layout:
-    // Only stamp when spare breakpoint budget remains (`< 4`), so caller-authored multi-breakpoint
-    // caching layouts (e.g., 2-4 explicit breakpoints across tools/system/messages) are never crowded out.
-    if !is_official_cc_inbound && !messages.is_empty() && existing_total_breakpoints < 4 {
+    // Only stamp when spare breakpoint budget remains (`< 4`) and caller did NOT already supply
+    // top-level automatic `body.cache_control` (which caches the trailing message block itself),
+    // so caller-authored multi-breakpoint caching layouts are never crowded out.
+    if !is_official_cc_inbound
+        && !messages.is_empty()
+        && existing_total_breakpoints < 4
+        && top_level_cache_control.is_none()
+    {
         if is_multi_turn {
             // Turn 2+: strip `cache_control` from `messages[1]` (`role: "system"`) and stamp
             // breakpoint #3 on the last non-thinking block of the trailing message.
@@ -3166,43 +3226,50 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
         }
     }
 
-    // Enforce global `<= 4` breakpoint limit across `tools -> system -> messages`.
+    // Enforce global `<= 4` breakpoint limit across `tools -> system -> messages -> top-level`.
     #[derive(Clone, Copy)]
     enum Loc {
         Tool(usize),
         System(usize),
         Msg(usize, usize),
+        TopLevel,
     }
-    let collect_locs =
-        |tools: &Option<Vec<Value>>, system: &Option<Vec<Value>>, messages: &[Value]| -> Vec<Loc> {
-            let mut locs = Vec::new();
-            if let Some(t_arr) = tools {
-                for (i, t) in t_arr.iter().enumerate() {
-                    if t.get("cache_control").is_some_and(Value::is_object) {
-                        locs.push(Loc::Tool(i));
+    let collect_locs = |tools: &Option<Vec<Value>>,
+                        system: &Option<Vec<Value>>,
+                        messages: &[Value],
+                        top_level: &Option<Value>|
+     -> Vec<Loc> {
+        let mut locs = Vec::new();
+        if let Some(t_arr) = tools {
+            for (i, t) in t_arr.iter().enumerate() {
+                if t.get("cache_control").is_some_and(Value::is_object) {
+                    locs.push(Loc::Tool(i));
+                }
+            }
+        }
+        if let Some(s_arr) = system {
+            for (i, s) in s_arr.iter().enumerate() {
+                if s.get("cache_control").is_some_and(Value::is_object) {
+                    locs.push(Loc::System(i));
+                }
+            }
+        }
+        for (mi, m) in messages.iter().enumerate() {
+            if let Some(blocks) = m.get("content").and_then(Value::as_array) {
+                for (bi, b) in blocks.iter().enumerate() {
+                    if b.get("cache_control").is_some_and(Value::is_object) {
+                        locs.push(Loc::Msg(mi, bi));
                     }
                 }
             }
-            if let Some(s_arr) = system {
-                for (i, s) in s_arr.iter().enumerate() {
-                    if s.get("cache_control").is_some_and(Value::is_object) {
-                        locs.push(Loc::System(i));
-                    }
-                }
-            }
-            for (mi, m) in messages.iter().enumerate() {
-                if let Some(blocks) = m.get("content").and_then(Value::as_array) {
-                    for (bi, b) in blocks.iter().enumerate() {
-                        if b.get("cache_control").is_some_and(Value::is_object) {
-                            locs.push(Loc::Msg(mi, bi));
-                        }
-                    }
-                }
-            }
-            locs
-        };
+        }
+        if top_level.as_ref().is_some_and(Value::is_object) {
+            locs.push(Loc::TopLevel);
+        }
+        locs
+    };
 
-    let all_locs = collect_locs(tools, system, messages);
+    let all_locs = collect_locs(tools, system, messages, top_level_cache_control);
     if all_locs.len() > 4 {
         let mut stale_msgs = Vec::new();
         let mut tool_locs = Vec::new();
@@ -3211,7 +3278,7 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
         let msg_locs: Vec<Loc> = all_locs
             .iter()
             .copied()
-            .filter(|l| matches!(l, Loc::Msg(_, _)))
+            .filter(|l| matches!(l, Loc::Msg(_, _) | Loc::TopLevel))
             .collect();
         let keep_msg_tail = 2usize.min(msg_locs.len());
         let split = msg_locs.len() - keep_msg_tail;
@@ -3221,7 +3288,7 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
             match l {
                 Loc::Tool(_) => tool_locs.push(*l),
                 Loc::System(_) => sys_locs.push(*l),
-                Loc::Msg(_, _) => {}
+                Loc::Msg(_, _) | Loc::TopLevel => {}
             }
         }
         let mut drop_order = Vec::new();
@@ -3272,12 +3339,16 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
                         obj.remove("cache_control");
                     }
                 }
+                Loc::TopLevel => {
+                    *top_level_cache_control = None;
+                }
             }
         }
     }
 
-    // Enforce monotonic TTL (`1h` -> `5m` allowed; `5m` -> `1h` forbidden).
-    let surviving = collect_locs(tools, system, messages);
+    // Enforce monotonic TTL (`1h` -> `5m` allowed; `5m` -> `1h` forbidden) across
+    // `tools -> system -> messages -> top-level`.
+    let surviving = collect_locs(tools, system, messages, top_level_cache_control);
     let mut saw_short_ttl = false;
     for loc in surviving {
         let cc_opt = match loc {
@@ -3301,19 +3372,24 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
                 .and_then(Value::as_object_mut)
                 .and_then(|o| o.get_mut("cache_control"))
                 .and_then(Value::as_object_mut),
+            Loc::TopLevel => top_level_cache_control
+                .as_mut()
+                .and_then(Value::as_object_mut),
         };
         let Some(cc) = cc_opt else {
             continue;
         };
+        let force_five_min = !allow_extended_ttl || default_ttl == CacheTtl::FiveMin;
         if cc.get("ttl").is_none() {
-            let fill = if saw_short_ttl {
+            let fill = if saw_short_ttl || force_five_min {
                 "5m"
             } else {
                 default_ttl.as_str()
             };
             cc.insert("ttl".to_owned(), Value::String(fill.to_owned()));
         }
-        if saw_short_ttl && cc.get("ttl").and_then(Value::as_str) == Some("1h") {
+        if (saw_short_ttl || force_five_min) && cc.get("ttl").and_then(Value::as_str) == Some("1h")
+        {
             cc.insert("ttl".to_owned(), Value::String("5m".to_owned()));
             cc.remove("scope");
         }
@@ -3362,7 +3438,9 @@ fn stamp_last_cacheable_block(msg: &mut Value, ttl: CacheTtl) {
 // ============================================================================
 
 fn strip_1m_model_suffix(raw_model: &str) -> (String, bool) {
-    if raw_model.len() > 4 && raw_model[raw_model.len() - 4..].eq_ignore_ascii_case("[1m]") {
+    if raw_model.len() > 4
+        && raw_model.as_bytes()[raw_model.len() - 4..].eq_ignore_ascii_case(b"[1m]")
+    {
         (raw_model[..raw_model.len() - 4].to_owned(), true)
     } else {
         (raw_model.to_owned(), false)
@@ -3371,8 +3449,8 @@ fn strip_1m_model_suffix(raw_model: &str) -> (String, bool) {
 
 fn match_leading_pasted_open(s: &str) -> Option<(usize, &str)> {
     const OPEN_PREFIX: &str = "<pasted_content";
-    if !s.is_char_boundary(OPEN_PREFIX.len())
-        || !s[..OPEN_PREFIX.len()].eq_ignore_ascii_case(OPEN_PREFIX)
+    if s.len() < OPEN_PREFIX.len()
+        || !s.as_bytes()[..OPEN_PREFIX.len()].eq_ignore_ascii_case(OPEN_PREFIX.as_bytes())
     {
         return None;
     }
@@ -3384,7 +3462,7 @@ fn match_leading_pasted_open(s: &str) -> Option<(usize, &str)> {
     if ws_trimmed.len() == after_tag.len() {
         return None;
     }
-    if !ws_trimmed.is_char_boundary(4) || !ws_trimmed[..4].eq_ignore_ascii_case("id=\"") {
+    if ws_trimmed.len() < 4 || !ws_trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"") {
         return None;
     }
     let id_and_rest = &ws_trimmed[4..];
@@ -3418,8 +3496,8 @@ fn find_pasted_content_close(haystack: &str, open_id: &str) -> Option<(usize, us
                 return Some((tag_start, tag_end));
             }
             if !open_id.is_empty()
-                && attr.is_char_boundary(4)
-                && attr[..4].eq_ignore_ascii_case("id=\"")
+                && attr.len() >= 4
+                && attr.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"")
             {
                 if let Some(val) = attr[4..].strip_suffix('"') {
                     if val.eq_ignore_ascii_case(open_id) {
@@ -3496,6 +3574,35 @@ fn first_real_user_text_from_draft(draft: &AttemptDraft) -> Option<&str> {
     draft.shared_base().first_real_user_text_for_fp3()
 }
 
+fn is_claude_5_plus(model_lower: &str) -> bool {
+    // Match Claude 5.x+ major versions (`claude-sonnet-5`, `claude-haiku-5-5`, `claude-opus-5.0`)
+    // without falsely matching `4-5` (`claude-haiku-4-5-20251001`, `claude-sonnet-4-5`, `claude-opus-4-5`)
+    // or `3-5` (`claude-3-5-sonnet`, `claude-3-5-haiku`).
+    let mut prev_was_digit = false;
+    for part in model_lower.split('-') {
+        let starts_5_to_9 = part
+            .as_bytes()
+            .first()
+            .is_some_and(|b| matches!(b, b'5'..=b'9'));
+        if starts_5_to_9 && !prev_was_digit {
+            return true;
+        }
+        prev_was_digit = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
+}
+
+fn is_claude_4_6_to_4_9(model_lower: &str) -> bool {
+    model_lower.contains("4-6")
+        || model_lower.contains("4.6")
+        || model_lower.contains("4-7")
+        || model_lower.contains("4.7")
+        || model_lower.contains("4-8")
+        || model_lower.contains("4.8")
+        || model_lower.contains("4-9")
+        || model_lower.contains("4.9")
+}
+
 fn resolve_cc_max_tokens(
     model_lower: &str,
     requested: Option<u32>,
@@ -3503,12 +3610,12 @@ fn resolve_cc_max_tokens(
 ) -> u32 {
     let model_upper = if model_lower == "auto" {
         32_000
-    } else if model_lower.contains("-5")
+    } else if is_claude_5_plus(model_lower)
         || model_lower.contains("fable")
         || model_lower.contains("mythos")
     {
         128_000
-    } else if model_lower.contains("4-6") || model_lower.contains("4.6") {
+    } else if is_claude_4_6_to_4_9(model_lower) {
         64_000
     } else {
         32_000
@@ -3602,12 +3709,10 @@ fn has_assistant_without_signed_thinking_in_open_loop(draft: &AttemptDraft) -> b
 
 fn supports_adaptive_thinking(model_lower: &str) -> bool {
     model_lower == "auto"
-        || model_lower.contains("-5")
+        || is_claude_5_plus(model_lower)
         || model_lower.contains("fable")
         || model_lower.contains("mythos")
-        || model_lower.contains("4-6")
-        || model_lower.contains("4.6")
-        || model_lower.contains("4-7")
+        || is_claude_4_6_to_4_9(model_lower)
 }
 
 fn supports_effort_by_default(model_lower: &str) -> bool {
@@ -3802,21 +3907,66 @@ fn ensure_additional_properties_false(node: &mut Value, depth: usize) {
     }
 }
 
-fn resolve_cc_session_uuid(draft: &AttemptDraft, ctx: &SlotContext) -> String {
-    if let Some(ref key) = draft.facts().session_key {
-        let trimmed = key.trim();
-        if is_uuid_v4_lower(trimmed) {
-            return trimmed.to_owned();
-        }
-        if !trimmed.is_empty() {
-            return uuid_from_seed(&format!("cc-session:{trimmed}")).to_string();
-        }
-    }
-    uuid_from_seed(&format!(
-        "cc-session-fallback:{}:{}",
-        ctx.slot_id,
-        first_real_user_text_from_draft(draft).unwrap_or("")
-    ))
+fn resolve_cc_session_uuid(
+    draft: &AttemptDraft,
+    ctx: &SlotContext,
+    opts: &CcNativeBuildOptions,
+) -> String {
+    let extra = &draft.passthrough().extra_fields;
+    let caller_session = draft
+        .facts()
+        .session_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            opts.scheduler_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            extra
+                .get("scheduler_session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("");
+    let default_epoch = format!("vm:{}:{}", ctx.slot_id, ctx.account_id);
+    let epoch = opts
+        .outbound_epoch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_epoch.as_str());
+    let mode = opts
+        .outbound_session_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("rebuild");
+    let official_client =
+        draft.facts().client_origin.is_verified_official_cc() || ctx.official_passthrough;
+    let first_user = first_real_user_text_from_draft(draft);
+    gateway_proto::resolve_outbound_session_id(&gateway_proto::OutboundSessionInput {
+        caller_session,
+        mode,
+        strict_passthrough: opts.strict_passthrough,
+        official_client,
+        slot_switched: ctx.slot_switched,
+        session_purified: ctx.slot_switched || ctx.session_purified,
+        account_id: ctx.account_id.as_str(),
+        vm_id: ctx.slot_id.as_str(),
+        bound_session_id: None,
+        bound_vm_id: None,
+        bound_account_id: None,
+        session_id_seed: opts.session_id_seed.as_deref(),
+        slot_epoch: opts.slot_epoch,
+        epoch: Some(epoch),
+        client_discriminator: opts.client_discriminator.as_deref(),
+        first_user_identity: first_user,
+    })
     .to_string()
 }
 
@@ -3853,8 +4003,8 @@ fn is_uuid_v4_lower(s: &str) -> bool {
 }
 
 fn build_cc_metadata(draft: &AttemptDraft, ctx: &SlotContext, session_uuid: &str) -> Value {
-    // Preserve valid official caller metadata when not switching accounts.
-    if !ctx.slot_switched {
+    // Preserve valid official caller metadata only when neither switching accounts nor post-switch purified.
+    if !ctx.slot_switched && !ctx.session_purified {
         if let Some(Value::Object(meta)) = &draft.passthrough().anthropic_metadata {
             if let Some(Value::String(uid)) = meta.get("user_id") {
                 if uid.starts_with('{')
@@ -6703,5 +6853,799 @@ mod tests {
             .count();
         assert_eq!(msg_cc_count, 3, "all 3 caller breakpoints must survive");
         assert!(pdf_blk.get("cache_control").is_some());
+    }
+
+    #[test]
+    fn claude_4_5_does_not_inject_adaptive_thinking_or_clear_thinking_while_4_8_and_5_x_do() {
+        // 1. Version classification guards: 4-5 / 3-5 must NEVER match Claude 5.x+.
+        for non_adaptive in [
+            "claude-haiku-4-5-20251001",
+            "claude-sonnet-4-5-20250929",
+            "claude-opus-4-5-20251101",
+            "claude-3-5-sonnet-20241022",
+            "claude-3-5-haiku-20241022",
+        ] {
+            assert!(
+                !supports_adaptive_thinking(non_adaptive),
+                "{non_adaptive} must not support adaptive thinking"
+            );
+            assert_eq!(
+                resolve_cc_max_tokens(non_adaptive, None, &ThinkingMode::Unspecified),
+                32_000,
+                "{non_adaptive} max_tokens must stay 32_000"
+            );
+        }
+
+        for adaptive in [
+            "claude-opus-4-6",
+            "claude-opus-4-8",
+            "claude-sonnet-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-opus-5",
+            "claude-fable-5-2",
+        ] {
+            assert!(
+                supports_adaptive_thinking(adaptive),
+                "{adaptive} must support adaptive thinking"
+            );
+        }
+
+        // 2. End-to-end CcNativeBuilder on claude-haiku-4-5-20251001 (no thinking requested):
+        //    must omit BOTH `thinking` AND `context_management` (`clear_thinking_20251015`).
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+        let headers = HeaderMap::new();
+        let raw_haiku = serde_json::to_vec(&json!({
+            "model": "claude-haiku-4-5-20251001",
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "Reply OK" }]
+        }))
+        .unwrap();
+        let mut parsed_haiku = AnthropicWireParser.parse(&raw_haiku, &headers).unwrap();
+        parsed_haiku.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(parsed_haiku));
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-33");
+        let out = CcNativeBuilder.fill(&draft, &ctx).unwrap();
+        assert!(
+            out.payload.thinking.is_none(),
+            "haiku-4-5 must not inject adaptive thinking: {:?}",
+            out.payload.thinking
+        );
+        assert!(
+            out.payload.context_management.is_none(),
+            "haiku-4-5 without thinking must not inject clear_thinking_20251015: {:?}",
+            out.payload.context_management
+        );
+
+        // 3. End-to-end CcNativeBuilder on claude-opus-4-8: injects adaptive thinking + clear_thinking_20251015.
+        let raw_48 = serde_json::to_vec(&json!({
+            "model": "claude-opus-4-8",
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "Reply OK" }]
+        }))
+        .unwrap();
+        let mut parsed_48 = AnthropicWireParser.parse(&raw_48, &headers).unwrap();
+        parsed_48.after_parse();
+        let draft48 = AttemptDraft::from_shared(Arc::new(parsed_48));
+        let out48 = CcNativeBuilder.fill(&draft48, &ctx).unwrap();
+        assert_eq!(
+            out48
+                .payload
+                .thinking
+                .as_ref()
+                .and_then(|v| v.get("type"))
+                .and_then(Value::as_str),
+            Some("adaptive"),
+            "opus-4-8 must inject adaptive thinking"
+        );
+        assert!(
+            out48.payload.context_management.is_some(),
+            "opus-4-8 with adaptive thinking may include clear_thinking_20251015"
+        );
+    }
+
+    #[test]
+    fn strip_1m_model_suffix_handles_multibyte_utf8_without_panicking() {
+        // `'型'` spans bytes 10..13 in `"claude-模型ab"` (len = 15 -> 15 - 4 = 11 mid-codepoint).
+        assert_eq!(
+            strip_1m_model_suffix("claude-模型ab"),
+            ("claude-模型ab".to_owned(), false)
+        );
+        assert_eq!(
+            strip_1m_model_suffix("claude-模型[1M]"),
+            ("claude-模型".to_owned(), true)
+        );
+    }
+
+    #[test]
+    fn pasted_content_helpers_handle_multibyte_utf8() {
+        assert!(match_leading_pasted_open("DE.md — 全局配置（公共层）").is_none());
+        assert!(match_leading_pasted_open("<pasted_content 中—文🎉>").is_none());
+        assert!(
+            find_pasted_content_close(
+                "body </pasted_content a—全局> rest </pasted_content id=\"deadbeef\">",
+                "deadbeef"
+            )
+            .is_some()
+        );
+        assert!(find_pasted_content_close("body </pasted_content 中—文🎉>", "deadbeef").is_none());
+    }
+
+    #[test]
+    fn cc_native_outbound_session_honors_rebuild_passthrough_seed_and_stateless_isolation() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+
+        let client_uuid = "12345678-9abc-4def-8012-3456789abcde";
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::HeaderName::from_static("x-claude-code-session-id"),
+            HeaderValue::from_static(client_uuid),
+        );
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "metadata": {
+                "user_id": format!(
+                    r#"{{"device_id":"{}","account_uuid":"","session_id":"{}"}}"#,
+                    "d".repeat(64),
+                    client_uuid
+                )
+            },
+            "messages": [{"role": "user", "content": "Explain cache hits."}]
+        }))
+        .unwrap();
+        let mut parsed = AnthropicWireParser.parse(&raw, &headers).unwrap();
+        parsed.facts.client_origin = ClientOrigin::OfficialClaudeCode {
+            tier: OfficialCcOriginTier::OfficialDirect,
+            version: None,
+        };
+        parsed.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(parsed));
+
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-10");
+        ctx.account_id = CompactString::const_new("acct-10");
+
+        // 1. Default `rebuild` mode: rewrites raw UUIDv4 to deterministic rebuilt UUID (`session_id != outbound_session_id`).
+        let rebuild_opts = CcNativeBuildOptions {
+            outbound_session_mode: Some("rebuild".to_owned()),
+            outbound_epoch: Some("vm:vm-10:acct-10".to_owned()),
+            ..CcNativeBuildOptions::default()
+        };
+        let out_rebuild = CcNativeBuilder
+            .fill_with_options(&draft, &ctx, &rebuild_opts)
+            .unwrap();
+        let rebuilt_sid = out_rebuild
+            .headers
+            .get("x-claude-code-session-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        assert_ne!(
+            rebuilt_sid, client_uuid,
+            "rebuild mode must not leak raw client UUIDv4 verbatim"
+        );
+        assert!(is_uuid_v4_lower(&rebuilt_sid));
+        let meta_uid = out_rebuild
+            .payload
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("user_id"))
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(meta_uid.contains(&rebuilt_sid));
+
+        // 2. `passthrough` mode on same slot preserves official client UUID; `slot_switched` purifies it.
+        let pt_opts = CcNativeBuildOptions {
+            outbound_session_mode: Some("passthrough".to_owned()),
+            outbound_epoch: Some("vm:vm-10:acct-10".to_owned()),
+            ..CcNativeBuildOptions::default()
+        };
+        let out_pt = CcNativeBuilder
+            .fill_with_options(&draft, &ctx, &pt_opts)
+            .unwrap();
+        assert_eq!(
+            out_pt
+                .headers
+                .get("x-claude-code-session-id")
+                .and_then(|v| v.to_str().ok()),
+            Some(client_uuid),
+        );
+        let mut switched_ctx = ctx.clone();
+        switched_ctx.slot_switched = true;
+        let out_pt_switched = CcNativeBuilder
+            .fill_with_options(&draft, &switched_ctx, &pt_opts)
+            .unwrap();
+        let switched_sid = out_pt_switched
+            .headers
+            .get("x-claude-code-session-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        assert_ne!(switched_sid.as_str(), client_uuid);
+
+        // 2b. Post-switch Turn N+1 (`slot_switched = false`, `session_purified = true`) in `passthrough`
+        //     mode MUST retain the purified outbound session UUID & rebuilt metadata rather than reverting
+        //     to the caller's original session UUID from the previous account!
+        let mut purified_followup_ctx = ctx.clone();
+        purified_followup_ctx.slot_switched = false;
+        purified_followup_ctx.session_purified = true;
+        let out_pt_t3 = CcNativeBuilder
+            .fill_with_options(&draft, &purified_followup_ctx, &pt_opts)
+            .unwrap();
+        let t3_sid = out_pt_t3
+            .headers
+            .get("x-claude-code-session-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            t3_sid, switched_sid,
+            "Turn N+1 session_purified must keep the exact purified outbound session ID instead of reverting to caller UUID"
+        );
+        assert_ne!(t3_sid.as_str(), client_uuid);
+
+        // 3. Per-slot `session_id_seed` derives slot-isolated HMAC UUIDv4 distinct across epochs.
+        let seed_opts = CcNativeBuildOptions {
+            outbound_session_mode: Some("rebuild".to_owned()),
+            session_id_seed: Some("f".repeat(64)),
+            slot_epoch: 2,
+            ..CcNativeBuildOptions::default()
+        };
+        let out_seeded = CcNativeBuilder
+            .fill_with_options(&draft, &ctx, &seed_opts)
+            .unwrap();
+        let seeded_sid = out_seeded
+            .headers
+            .get("x-claude-code-session-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_owned();
+        assert_ne!(seeded_sid, client_uuid);
+        assert_ne!(seeded_sid, rebuilt_sid);
+        assert!(is_uuid_v4_lower(&seeded_sid));
+
+        // 4. Two stateless requests with empty first user text but distinct `scheduler_session_id`
+        //    must NEVER collide onto the same outbound session ID on the same slot!
+        let raw_empty = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": [{"type": "text", "text": ""}]}]
+        }))
+        .unwrap();
+        let mut parsed_empty = AnthropicWireParser
+            .parse(&raw_empty, &HeaderMap::new())
+            .unwrap();
+        parsed_empty.after_parse();
+        let empty_draft = AttemptDraft::from_shared(Arc::new(parsed_empty));
+        let out_a = CcNativeBuilder
+            .fill_with_options(
+                &empty_draft,
+                &ctx,
+                &CcNativeBuildOptions {
+                    outbound_session_mode: Some("rebuild".to_owned()),
+                    outbound_epoch: Some("vm:vm-10:acct-10".to_owned()),
+                    scheduler_session_id: Some("aaaaaaaa-1111-4222-8333-444444444444".to_owned()),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        let out_b = CcNativeBuilder
+            .fill_with_options(
+                &empty_draft,
+                &ctx,
+                &CcNativeBuildOptions {
+                    outbound_session_mode: Some("rebuild".to_owned()),
+                    outbound_epoch: Some("vm:vm-10:acct-10".to_owned()),
+                    scheduler_session_id: Some("bbbbbbbb-1111-4222-8333-444444444444".to_owned()),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert_ne!(
+            out_a
+                .headers
+                .get("x-claude-code-session-id")
+                .and_then(|v| v.to_str().ok()),
+            out_b
+                .headers
+                .get("x-claude-code-session-id")
+                .and_then(|v| v.to_str().ok()),
+            "distinct stateless scheduler sessions must never collide even when first user text is empty"
+        );
+    }
+
+    #[test]
+    fn cc_native_strips_top_p_temperature_top_k_when_thinking_active_across_protocols() {
+        for proto in [
+            WireProtocol::Anthropic,
+            WireProtocol::Gemini,
+            WireProtocol::OpenAiResponses,
+        ] {
+            let mut req =
+                NormalizedFlatRequest::new(RoutingFacts::new(proto, "claude-sonnet-4-6", false));
+            req.items.push(FlatItem::user_text(0, "Think carefully"));
+            req.params.thinking = ThinkingMode::Enabled {
+                budget_tokens: Some(2048),
+                display: None,
+            };
+            req.params.temperature = Some(0.6);
+            req.params.top_p = Some(0.7);
+            req.params.top_k = Some(32);
+            req.after_parse();
+
+            let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-think-1");
+            let out = CcNativeBuilder
+                .fill(&AttemptDraft::from_shared(Arc::new(req)), &ctx)
+                .unwrap();
+            let body = serde_json::to_value(&out.payload).unwrap();
+            assert!(
+                body.get("thinking").is_some(),
+                "thinking must be active for {proto:?}"
+            );
+            assert!(
+                body.get("top_p").is_none(),
+                "top_p must be stripped under thinking for {proto:?}: {body}"
+            );
+            assert!(
+                body.get("temperature").is_none(),
+                "temperature must be stripped under thinking for {proto:?}: {body}"
+            );
+            assert!(
+                body.get("top_k").is_none(),
+                "top_k must be stripped under thinking for {proto:?}: {body}"
+            );
+        }
+
+        // Negative control: when thinking is explicitly disabled, sampling params are preserved.
+        let mut disabled_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Gemini,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        disabled_req
+            .items
+            .push(FlatItem::user_text(0, "No thinking"));
+        disabled_req.params.thinking = ThinkingMode::Disabled;
+        disabled_req.params.temperature = Some(0.5);
+        disabled_req.params.top_p = Some(0.7);
+        disabled_req.params.top_k = Some(20);
+        disabled_req.after_parse();
+
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "vm-think-2");
+        let disabled_out = CcNativeBuilder
+            .fill(&AttemptDraft::from_shared(Arc::new(disabled_req)), &ctx)
+            .unwrap();
+        let disabled_body = serde_json::to_value(&disabled_out.payload).unwrap();
+        assert_eq!(disabled_body["temperature"], json!(0.5));
+        assert_eq!(disabled_body["top_p"], json!(0.7));
+        assert_eq!(disabled_body["top_k"], json!(20));
+    }
+
+    #[test]
+    fn codebuddy_system_block_and_1h_breakpoint_relocated_into_messages_while_official_cc_dropped()
+    {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::anthropic::AnthropicWireParser;
+
+        let codebuddy_system = concat!(
+            "You are CodeBuddy Code.\n\n",
+            "You are an interactive CLI tool that helps users with software engineering tasks.\n\n",
+            "# Tone and style\nKeep answers brief.\n\n",
+            "# Doing tasks\nAlways verify edits.\n\n",
+            "<codebuddy_background_info>\nYou are powered by the model named eval-model.\n</codebuddy_background_info>"
+        );
+        let raw_cb = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "system": [{
+                "type": "text",
+                "text": codebuddy_system,
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }],
+            "messages": [{"role": "user", "content": "Hello CodeBuddy"}]
+        }))
+        .unwrap();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            http::header::USER_AGENT,
+            HeaderValue::from_static("claude-cli/2.1.339 (external, cli)"),
+        );
+        let parsed_cb = AnthropicWireParser
+            .parse_normalized(&raw_cb, &hdrs)
+            .unwrap();
+        let draft_cb = AttemptDraft::from_shared(Arc::new(parsed_cb));
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-cb-1");
+        ctx.persona_preset = Some(CompactString::const_new("official_full"));
+        ctx.fixed_official = true;
+
+        let out_cb = CcNativeBuilder::new()
+            .fill_with_options(&draft_cb, &ctx, &CcNativeBuildOptions::default())
+            .unwrap();
+        let msg0_blocks = out_cb.payload.messages[0]["content"]
+            .as_array()
+            .expect("messages[0].content array");
+        let relocated = msg0_blocks
+            .iter()
+            .find(|b| {
+                b.get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t.contains("You are CodeBuddy Code."))
+            })
+            .expect("CodeBuddy system[0] must be relocated into messages[0]");
+        assert_eq!(
+            relocated["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" }),
+            "CodeBuddy system[0] 1h cache_control breakpoint must survive relocation"
+        );
+
+        // Genuine official CC boilerplate is still stripped in fixed official_full mode.
+        let raw_cc = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "system": [{
+                "type": "text",
+                "text": "You are an interactive agent that helps users.\n# Tone and style\nBe concise.\n# Doing tasks\nVerify edits.",
+                "cache_control": { "type": "ephemeral", "ttl": "1h" }
+            }],
+            "messages": [{"role": "user", "content": "Hello CC"}]
+        }))
+        .unwrap();
+        let parsed_cc = AnthropicWireParser
+            .parse_normalized(&raw_cc, &HeaderMap::new())
+            .unwrap();
+        let out_cc = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(parsed_cc)),
+                &ctx,
+                &CcNativeBuildOptions::default(),
+            )
+            .unwrap();
+        let cc_msg0_text: String = out_cc.payload.messages[0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|b| b.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !cc_msg0_text.contains("# Doing tasks"),
+            "genuine official CC boilerplate must remain stripped in fixed official_full mode"
+        );
+    }
+
+    #[test]
+    fn cc_native_preserves_top_level_cache_control_budget_and_monotonic_ttl() {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::anthropic::AnthropicWireParser;
+
+        // 1) Official CC 2.1.328+ automatic caching with top-level 1h cache_control survives on wire.
+        let raw_auto = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "cache_control": { "type": "ephemeral", "ttl": "1h" },
+            "messages": [
+                {"role": "user", "content": [{"type": "text", "text": "Turn 1", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]},
+                {"role": "assistant", "content": [{"type": "text", "text": "Reply 1"}]},
+                {"role": "user", "content": [{"type": "text", "text": "Turn 2", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}
+            ]
+        }))
+        .unwrap();
+        let parsed_auto = AnthropicWireParser
+            .parse_normalized(&raw_auto, &HeaderMap::new())
+            .unwrap();
+        assert!(
+            parsed_auto.semantics.has_client_cache_marks,
+            "top-level cache_control must set has_client_cache_marks"
+        );
+
+        let mut ctx_fixed = SlotContext::new(TargetChannel::CcNativeCrag, "slot-top-1");
+        ctx_fixed.persona_preset = Some(CompactString::const_new("official_full"));
+        ctx_fixed.fixed_official = true;
+        let out_fixed = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(parsed_auto.clone())),
+                &ctx_fixed,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        let body_fixed = serde_json::to_value(&out_fixed.payload).unwrap();
+        assert_eq!(
+            body_fixed["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" }),
+            "top-level cache_control must be preserved on CcNativeMessagesPayload"
+        );
+        // 2 gateway-injected system breakpoints + 2 caller message breakpoints + 1 top-level = 5 ->
+        // evicted down to <= 4 (dropping injected system[3] first, preserving top-level).
+        let count_bps = |v: &Value| -> usize {
+            let t = v["tools"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter(|x| x.get("cache_control").is_some())
+                        .count()
+                })
+                .unwrap_or(0);
+            let s = v["system"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter(|x| x.get("cache_control").is_some())
+                        .count()
+                })
+                .unwrap_or(0);
+            let m: usize = v["messages"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|msg| {
+                            msg["content"]
+                                .as_array()
+                                .map(|bs| {
+                                    bs.iter()
+                                        .filter(|b| b.get("cache_control").is_some())
+                                        .count()
+                                })
+                                .unwrap_or(0)
+                        })
+                        .sum()
+                })
+                .unwrap_or(0);
+            let r = usize::from(v.get("cache_control").is_some_and(Value::is_object));
+            t + s + m + r
+        };
+        assert!(
+            count_bps(&body_fixed) <= 4,
+            "total breakpoints including top-level must never exceed 4: {body_fixed}"
+        );
+        assert!(
+            body_fixed["system"][3].get("cache_control").is_none(),
+            "dynamic injected system[3] should be evicted first to stay within <= 4"
+        );
+
+        // 2) Single-turn with top-level omitted TTL does NOT stamp a duplicate rolling message breakpoint,
+        //    and fills TTL from `opts.cache_ttl`.
+        let raw_omitted = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 512,
+            "cache_control": { "type": "ephemeral" },
+            "messages": [{"role": "user", "content": "Hello"}]
+        }))
+        .unwrap();
+        let parsed_omitted = AnthropicWireParser
+            .parse_normalized(&raw_omitted, &HeaderMap::new())
+            .unwrap();
+        let out_omitted = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(parsed_omitted)),
+                &ctx_fixed,
+                &CcNativeBuildOptions {
+                    cache_ttl: Some(CacheTtl::FiveMin),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out_omitted.payload.cache_control,
+            Some(json!({ "type": "ephemeral", "ttl": "5m" }))
+        );
+        let msg_bps: usize = out_omitted
+            .payload
+            .messages
+            .iter()
+            .map(|m| {
+                m["content"]
+                    .as_array()
+                    .map(|bs| {
+                        bs.iter()
+                            .filter(|b| b.get("cache_control").is_some())
+                            .count()
+                    })
+                    .unwrap_or(0)
+            })
+            .sum();
+        assert_eq!(
+            msg_bps, 0,
+            "rolling breakpoint #3 must not duplicate top-level automatic cache_control"
+        );
+
+        // 3) Sticky-rejected `extended-cache-ttl-2025-04-11` (`!allow_extended_ttl`) downgrades
+        //    top-level 1h -> 5m so upstream never 400s.
+        let mut rej_ctx = ctx_fixed.clone();
+        rej_ctx
+            .sticky_rejected_betas
+            .push("extended-cache-ttl-2025-04-11".to_owned());
+        let out_rej = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(parsed_auto)),
+                &rej_ctx,
+                &CcNativeBuildOptions {
+                    cache_ttl: Some(CacheTtl::OneHour),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out_rej.payload.cache_control,
+            Some(json!({ "type": "ephemeral", "ttl": "5m" })),
+            "sticky-rejected extended-cache-ttl beta must downgrade top-level 1h to 5m"
+        );
+        assert_eq!(
+            out_rej
+                .transport_envelope
+                .as_ref()
+                .and_then(|e| e.get("cache_ttl"))
+                .and_then(Value::as_str),
+            Some("5m")
+        );
+
+        // 4) Monotonic TTL: explicit 5m message breakpoint before top-level 1h downgrades top-level to 5m.
+        let mut mono_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        let mut msg_5m = FlatItem::user_text(0, "Earlier 5m block");
+        msg_5m.cache_ttl = Some(CacheTtl::FiveMin);
+        mono_req.items.push(msg_5m);
+        mono_req.passthrough.extra_fields.insert(
+            "cache_control".to_owned(),
+            json!({ "type": "ephemeral", "ttl": "1h" }),
+        );
+        mono_req.after_parse();
+        let out_mono = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(mono_req)),
+                &ctx_fixed,
+                &CcNativeBuildOptions {
+                    cache_ttl: Some(CacheTtl::OneHour),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            out_mono.payload.cache_control,
+            Some(json!({ "type": "ephemeral", "ttl": "5m" })),
+            "top-level 1h after 5m block must be downgraded to 5m for monotonic TTL"
+        );
+    }
+
+    #[test]
+    fn cc_native_honors_resolved_cache_ttl_five_min_across_system_messages_and_envelope() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        req.items.push(FlatItem::user_text(0, "Short cache please"));
+        req.after_parse();
+
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-ttl-5m");
+        ctx.persona_preset = Some(CompactString::const_new("official_full"));
+        ctx.fixed_official = true;
+
+        let out_5m = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(req)),
+                &ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: true,
+                    cache_ttl: Some(CacheTtl::FiveMin),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        let sys = out_5m.payload.system.as_ref().unwrap();
+        assert_eq!(
+            sys[2]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" })
+        );
+        assert_eq!(
+            sys[3]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" })
+        );
+        assert!(
+            sys[2]["cache_control"].get("scope").is_none(),
+            "5m breakpoint must never carry scope: global"
+        );
+        assert_eq!(
+            out_5m.payload.messages[0]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" })
+        );
+        assert_eq!(
+            out_5m
+                .transport_envelope
+                .as_ref()
+                .and_then(|e| e.get("cache_ttl"))
+                .and_then(Value::as_str),
+            Some("5m")
+        );
+
+        // Prod `CcNativeShm` (`emit_fixed_system_on_crag: false`, so `system_blocks` is `None`):
+        // inbound `1h` breakpoints on tools, user messages, and opaque blocks MUST ALL downgrade
+        // to `5m` (and strip `scope`) when `cache_ttl: Some(FiveMin)` so CRAG's injected `5m`
+        // system prefix never creates `system(5m) -> tools/messages(1h)` HTTP 400!
+        let mut shm_req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            false,
+        ));
+        shm_req.tools.push(FlatToolDef {
+            name: "read_file".to_owned(),
+            description: Some("Read a file".to_owned()),
+            input_schema: json!({"type": "object", "properties": {}}),
+            strict: None,
+            defer_loading: false,
+            eager_input_streaming: None,
+            cache_ttl: Some(CacheTtl::OneHour),
+            cache_scope: None,
+            server_tool_type: None,
+            raw_server_spec: None,
+        });
+        let mut user_1h = FlatItem::user_text(0, "Inspect repo");
+        user_1h.cache_ttl = Some(CacheTtl::OneHour);
+        shm_req.items.push(user_1h);
+        shm_req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: None,
+                signature: None,
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload: json!({
+                        "type": "server_tool_use",
+                        "id": "srvtoolu_5m_cap",
+                        "name": "web_search",
+                        "input": { "query": "cache" },
+                        "cache_control": { "type": "ephemeral", "ttl": "1h", "scope": "global" }
+                    }),
+                }),
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: true,
+        });
+        shm_req.after_parse();
+
+        let mut shm_ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-shm-5m");
+        shm_ctx.persona_preset = Some(CompactString::const_new("official_full"));
+        shm_ctx.fixed_official = true;
+
+        let out_shm = CcNativeBuilder::new()
+            .fill_with_options(
+                &AttemptDraft::from_shared(Arc::new(shm_req)),
+                &shm_ctx,
+                &CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: false,
+                    cache_ttl: Some(CacheTtl::FiveMin),
+                    ..CcNativeBuildOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(out_shm.payload.system.is_none());
+        assert_eq!(
+            out_shm.payload.tools.as_ref().unwrap()[0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" })
+        );
+        assert_eq!(
+            out_shm.payload.messages[0]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "5m" })
+        );
+        let opaque_cc = &out_shm.payload.messages[1]["content"][0]["cache_control"];
+        assert_eq!(opaque_cc, &json!({ "type": "ephemeral", "ttl": "5m" }));
+        assert!(opaque_cc.get("scope").is_none());
+        assert_eq!(
+            out_shm
+                .transport_envelope
+                .as_ref()
+                .and_then(|e| e.get("cache_ttl"))
+                .and_then(Value::as_str),
+            Some("5m")
+        );
     }
 }

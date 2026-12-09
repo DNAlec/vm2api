@@ -55,6 +55,7 @@ import {
 } from '../protocol/codex-route.mjs'
 import { normalizeToolResultPruneCacheMib } from '../protocol/tool-result-prune-cache.mjs'
 import { mergeGeminiRouting, normalizeGeminiRouting, validateGeminiRoutingPatch } from '../gemini/routing-config.mjs'
+import { normalizeCragGeminiSystemPlacement, validateCragGeminiInboundSystemConfig } from '../gemini/system-prompt.mjs'
 import {
   mergeAnthropicRouting,
   normalizeAnthropicRouting,
@@ -404,6 +405,8 @@ export function createRoutingRuntime(ctx) {
     const hasNextGoogle = next.google && typeof next.google === 'object'
     const hasNextReal = next.real && typeof next.real === 'object'
     const hasNextGemini = next.gemini && typeof next.gemini === 'object'
+    const hasNextCacheDefault = next.cache_default && typeof next.cache_default === 'object'
+    const hasRealtimeProbeKey = Object.prototype.hasOwnProperty.call(next, 'realtime_probe')
 
     const nextAnthropic = { ...prev.anthropic, ...(hasNextAnthropic ? next.anthropic : {}) }
     const nextOpenai = { ...prev.openai, ...(hasNextOpenai ? next.openai : {}) }
@@ -424,7 +427,13 @@ export function createRoutingRuntime(ctx) {
           if (Object.prototype.hasOwnProperty.call(next.real, k)) nextAnthropic[k] = next.real[k]
         }
       }
-      if (!hasNextOpenai && !hasNextGoogle && Object.prototype.hasOwnProperty.call(next, 'enabled')) {
+      if (
+        !hasNextOpenai &&
+        !hasNextGoogle &&
+        !hasNextCacheDefault &&
+        !hasRealtimeProbeKey &&
+        Object.prototype.hasOwnProperty.call(next, 'enabled')
+      ) {
         nextAnthropic.enabled = next.enabled
       }
     }
@@ -452,9 +461,29 @@ export function createRoutingRuntime(ctx) {
       }
     }
 
+    const nextCacheDefault = hasNextCacheDefault
+      ? {
+          ...(prev.cache_default || {}),
+          ...next.cache_default,
+          usage: {
+            ...(prev.cache_default?.usage || {}),
+            ...(next.cache_default.usage && typeof next.cache_default.usage === 'object'
+              ? next.cache_default.usage
+              : {}),
+          },
+          model_fallback: {
+            ...(prev.cache_default?.model_fallback || {}),
+            ...(next.cache_default.model_fallback && typeof next.cache_default.model_fallback === 'object'
+              ? next.cache_default.model_fallback
+              : {}),
+          },
+        }
+      : prev.cache_default
+
     routingConfig.health_probe = normalizeHealthProbeConfig({
       ...prev,
       ...next,
+      cache_default: nextCacheDefault,
       anthropic: nextAnthropic,
       openai: nextOpenai,
       google: nextGoogle,
@@ -676,6 +705,15 @@ export function createRoutingRuntime(ctx) {
     validateAnthropicRoutingPatch(body)
     validateQuotaRoutingPatch(body, currentRouting.quota)
     validateLoggingRoutingPatch(body, currentRouting.logging)
+    if (body.compatibility) {
+      const compatProblems = validateCragGeminiInboundSystemConfig(body.compatibility)
+      if (compatProblems.length > 0) {
+        throw Object.assign(new TypeError(compatProblems.join('; ')), {
+          code: 'invalid_persona_template',
+          status: 400,
+        })
+      }
+    }
     const nextRedaction = body.redaction !== undefined ? normalizeRedaction(body.redaction, { strict: true }) : null
 
     // Pre-normalize all fields on an isolated clone so failed validation, redaction
@@ -697,7 +735,20 @@ export function createRoutingRuntime(ctx) {
     const prevDefaultEnabled = telemetryDefaultEnabled(currentRouting)
     const prevDisableNonessential = telemetryDisableNonessentialTraffic(currentRouting)
 
-    if (body.sticky) draft.sticky = { ...(draft.sticky || {}), ...body.sticky }
+    if (body.sticky) {
+      const patchSticky = body.sticky && typeof body.sticky === 'object' ? body.sticky : {}
+      const nextSticky = { ...(draft.sticky || {}), ...patchSticky }
+      if (Object.hasOwn(patchSticky, 'session_ttl_seconds') && !Object.hasOwn(patchSticky, 'ttl_seconds')) {
+        nextSticky.ttl_seconds = patchSticky.session_ttl_seconds
+      } else if (
+        Object.hasOwn(patchSticky, 'ttl_seconds') &&
+        !Object.hasOwn(patchSticky, 'session_ttl_seconds') &&
+        Object.hasOwn(nextSticky, 'session_ttl_seconds')
+      ) {
+        nextSticky.session_ttl_seconds = patchSticky.ttl_seconds
+      }
+      draft.sticky = nextSticky
+    }
     if (body.quota) {
       const nextDailyGate = Object.prototype.hasOwnProperty.call(body.quota, 'daily_session_gate')
         ? mergeDailySessionGate(prevDailySessionGate, body.quota.daily_session_gate)
@@ -774,6 +825,15 @@ export function createRoutingRuntime(ctx) {
       if (Object.prototype.hasOwnProperty.call(body.compatibility, 'tool_result_prune_cache_mib')) {
         draft.compatibility.tool_result_prune_cache_mib = normalizeToolResultPruneCacheMib(
           draft.compatibility.tool_result_prune_cache_mib,
+        )
+      }
+      if (
+        Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_system_placement') ||
+        draft.compatibility.craggemini_system_placement == null ||
+        String(draft.compatibility.craggemini_system_placement).trim() === ''
+      ) {
+        draft.compatibility.craggemini_system_placement = normalizeCragGeminiSystemPlacement(
+          draft.compatibility.craggemini_system_placement,
         )
       }
     }
@@ -1009,6 +1069,19 @@ export function createRoutingRuntime(ctx) {
       if (!hasOpenAIQuota) migrateLegacyOpenAIPolicies(doc)
       if (doc.batch_group != null) doc.batch_group = mergeBatchGroupConfig(doc.batch_group)
       if (doc.redaction != null) doc.redaction = normalizeRedaction(doc.redaction)
+      if (
+        doc.compatibility &&
+        typeof doc.compatibility === 'object' &&
+        !Array.isArray(doc.compatibility) &&
+        Object.prototype.hasOwnProperty.call(doc.compatibility, 'craggemini_system_placement')
+      ) {
+        doc.compatibility = {
+          ...doc.compatibility,
+          craggemini_system_placement: normalizeCragGeminiSystemPlacement(
+            doc.compatibility.craggemini_system_placement,
+          ),
+        }
+      }
       return doc
     } catch (error) {
       throw new Error(`Routing config '${ctx.routingConfigPath}' has invalid JSON: ${error?.message || error}`, {

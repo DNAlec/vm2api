@@ -229,7 +229,7 @@ function attemptDiagnostics(result, { includeError = true, policy = null } = {})
           explicitCode: result?.body?.error?.code,
           upstreamType: errFields?.upstream_type,
           subCategory: errFields?.error_details?.sub_category,
-          fallbackCode: result?.status === 503 ? policy?.reason : null,
+          fallbackCode: result?.status === 503 || policy?.reason === 'runtime_queue_timeout' ? policy?.reason : null,
         })
       : null
   return {
@@ -402,10 +402,36 @@ function attemptUpstreamStatus(result) {
   return result?.providerResult?.http_status ?? result?.upstreamStatus ?? result?.status ?? null
 }
 
-function buildRustFailureReport(result, policy, error = null, { selected = null, proxyPool = null } = {}) {
+function isZeroExecutionSlotBusyReason(reason) {
+  return reason === 'slot_busy' || reason === 'runtime_queue_full' || reason === 'runtime_queue_timeout'
+}
+
+// Only a Fable-window 429 (`7d_oi` rejected while 5h/7d are still allowed) is scoped below the
+// whole node: it must cool just the Fable family, not Opus/Sonnet/Haiku on the same slot (#3626).
+// Every other failure keeps the scheduler's default scope.
+function resolvePolicyCooldownScope(policy) {
+  return policy?.reason === 'fable_rate_limited' ? 'group:fable' : null
+}
+
+// `withRetryAfter: false` keeps the two release points that never reported `retry_after_sec`
+// (empty-hop retry and the first-attempt failure) exactly as they were.
+function failureToReleasePayload(report, { outcome = null, withRetryAfter = true } = {}) {
+  return {
+    outcome: outcome || (report.error_class === 'timeout' ? 'timeout' : 'error'),
+    http_status: report.http_status || undefined,
+    error_class: report.error_class,
+    error_signature: report.error_signature,
+    error_message: report.error_message,
+    ...(withRetryAfter ? { retry_after_sec: report.retry_after_sec } : {}),
+    ...(report.cooldown_scope ? { cooldown_scope: report.cooldown_scope } : {}),
+    ...(report.exit_id ? { exit_id: report.exit_id } : {}),
+  }
+}
+
+export function buildRustFailureReport(result, policy, error = null, { selected = null, proxyPool = null } = {}) {
   const httpStatus = Number(result?.status ?? error?.status ?? 0) || 0
-  const sub503 =
-    httpStatus === 503
+  const rawSub503 =
+    httpStatus === 503 || httpStatus === 504
       ? classify503Subcategory({
           status: httpStatus,
           body: result?.body,
@@ -416,6 +442,7 @@ function buildRustFailureReport(result, policy, error = null, { selected = null,
           policyReason: policy?.reason,
         })
       : null
+  const sub503 = httpStatus === 503 || rawSub503?.source === 'local_kernel_queue' ? rawSub503 : null
   const rawCode = String(sub503?.subCategory || result?.body?.error?.code || policy?.reason || error?.code || '').trim()
   const rawMsg = String(sub503?.rootCause || result?.body?.error?.message || error?.message || '').trim()
   const isCommittedTailTimeout =
@@ -475,12 +502,14 @@ function buildRustFailureReport(result, policy, error = null, { selected = null,
         proxyPool,
       })
     : null
+  const cooldownScope = resolvePolicyCooldownScope(policy)
   return {
     http_status: httpStatus,
     error_class: errorClass,
     ...(rawCode ? { error_signature: rawCode.slice(0, 128) } : {}),
     ...(rawMsg ? { error_message: rawMsg.slice(0, 300) } : {}),
     ...(retryAfterSec != null ? { retry_after_sec: retryAfterSec } : {}),
+    ...(cooldownScope ? { cooldown_scope: cooldownScope } : {}),
     ...(exitId ? { exit_id: exitId } : {}),
   }
 }
@@ -1190,6 +1219,7 @@ export class FailoverRunner {
       protocol: protocol || 'anthropic.messages',
       machineId: resolvedMachineId,
       sessionId: resolvedSessionId,
+      legacySessionId: inboundIdentity?.legacySessionId || null,
       sessionIdSource: inboundIdentity?.sessionSource || null,
       parentSessionId: inboundIdentity?.parentSessionId || rootSessionId || null,
       // 238 batchMember: sticky to its member key and counted as a session,
@@ -1355,19 +1385,11 @@ export class FailoverRunner {
         budget.hops < maxTotalAttempts &&
         Date.now() < deadline
 
-      const failedRelease = () => ({
-        outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
-        http_status: failureReport.http_status || undefined,
-        error_class: failureReport.error_class,
-        error_signature: failureReport.error_signature,
-        error_message: failureReport.error_message,
-        retry_after_sec: failureReport.retry_after_sec,
-        ...(failureReport.exit_id ? { exit_id: failureReport.exit_id } : {}),
-      })
+      const failedRelease = () => failureToReleasePayload(failureReport)
 
       // keep_session_home: the home never hands the transcript to another node.
       if (!committedNow && isHome(selected)) {
-        if (policy?.reason === 'slot_busy') {
+        if (isZeroExecutionSlotBusyReason(policy?.reason)) {
           // Nothing ran: wait for the home kernel instead of spilling.
           const maxWait = Number(this.config.home_slot_busy_max_wait_ms) || 0
           const waitedOut = maxWait > 0 && Date.now() - startedAt >= maxWait
@@ -1435,15 +1457,7 @@ export class FailoverRunner {
         budget.unitSwitches < maxUnitSwitches &&
         Date.now() < deadline
       if (!canSwitch) {
-        await releaseActiveLeaseNow({
-          outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
-          http_status: failureReport.http_status || undefined,
-          error_class: failureReport.error_class,
-          error_signature: failureReport.error_signature,
-          error_message: failureReport.error_message,
-          retry_after_sec: failureReport.retry_after_sec,
-          ...(failureReport.exit_id ? { exit_id: failureReport.exit_id } : {}),
-        })
+        await releaseActiveLeaseNow(failureToReleasePayload(failureReport))
         return {
           done: true,
           result: preferLastResult(lastResult, lastPolicy, null, {
@@ -1550,7 +1564,7 @@ export class FailoverRunner {
       }
 
       excludedNodeKeys.add(currentNodeKey)
-      budget.noteSwitch(selected.accountId, selected.vmId, { spill: policy?.reason === 'slot_busy' })
+      budget.noteSwitch(selected.accountId, selected.vmId, { spill: isZeroExecutionSlotBusyReason(policy?.reason) })
       activeLeaseId = switched.lease_id
       activeSelected = this.#resolveSelected(switched, { model, quotaRequest })
       activeCommitted = false
@@ -1997,15 +2011,7 @@ export class FailoverRunner {
               selected,
               proxyPool: this.scheduler?.proxyPool || null,
             })
-            await releaseActiveLeaseNow({
-              outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
-              http_status: failureReport.http_status || undefined,
-              error_class: failureReport.error_class,
-              error_signature: failureReport.error_signature,
-              error_message: failureReport.error_message,
-              retry_after_sec: failureReport.retry_after_sec,
-              ...(failureReport.exit_id ? { exit_id: failureReport.exit_id } : {}),
-            })
+            await releaseActiveLeaseNow(failureToReleasePayload(failureReport))
             return { ...result, ...attribution(), finalState: result?.terminalState || 'rejected', policy }
           }
 
@@ -2027,15 +2033,7 @@ export class FailoverRunner {
               selected,
               proxyPool: this.scheduler?.proxyPool || null,
             })
-            await releaseActiveLeaseNow({
-              outcome: failureReport.error_class === 'timeout' ? 'timeout' : 'error',
-              http_status: failureReport.http_status || undefined,
-              error_class: failureReport.error_class,
-              error_signature: failureReport.error_signature,
-              error_message: failureReport.error_message,
-              retry_after_sec: failureReport.retry_after_sec,
-              ...(failureReport.exit_id ? { exit_id: failureReport.exit_id } : {}),
-            })
+            await releaseActiveLeaseNow(failureToReleasePayload(failureReport))
             return { ...result, ...attribution(), finalState: result?.terminalState || 'rejected', policy }
           }
 
@@ -2051,14 +2049,9 @@ export class FailoverRunner {
           if (isRetryableEmptyHop(policy)) {
             if (!emptyHopReleased(result) || pinVmId) {
               commitLocalFailureSideEffects({ selected, policy, result })
-              await releaseActiveLeaseNow({
-                outcome: 'error',
-                http_status: nextFailureReport.http_status || undefined,
-                error_class: nextFailureReport.error_class,
-                error_signature: nextFailureReport.error_signature,
-                error_message: nextFailureReport.error_message,
-                ...(nextFailureReport.exit_id ? { exit_id: nextFailureReport.exit_id } : {}),
-              })
+              await releaseActiveLeaseNow(
+                failureToReleasePayload(nextFailureReport, { outcome: 'error', withRetryAfter: false }),
+              )
               return incompleteHopResult(result, policy, attribution())
             }
             this.retireOutboundSession(selected, stickyKey || resolvedSessionId)
@@ -2221,14 +2214,7 @@ export class FailoverRunner {
             proxyPool: this.scheduler?.proxyPool || null,
           })
           if (committed || !shouldContinue(policy)) {
-            await releaseActiveLeaseNow({
-              outcome: initialFailureReport.error_class === 'timeout' ? 'timeout' : 'error',
-              http_status: initialFailureReport.http_status || undefined,
-              error_class: initialFailureReport.error_class,
-              error_signature: initialFailureReport.error_signature,
-              error_message: initialFailureReport.error_message,
-              ...(initialFailureReport.exit_id ? { exit_id: initialFailureReport.exit_id } : {}),
-            })
+            await releaseActiveLeaseNow(failureToReleasePayload(initialFailureReport, { withRetryAfter: false }))
             return { ...result, ...attribution(), finalState: result.terminalState, policy }
           }
           try {

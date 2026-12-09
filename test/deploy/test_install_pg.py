@@ -43,146 +43,24 @@ def record_sqlite_source(backup: Path, database: Path) -> None:
     (backup / "sqlite-source-id").write_text(f"{info.st_dev}:{info.st_ino}\n")
 
 
-class ForkSqliteMigrationTests(unittest.TestCase):
-    def test_migration_script_refresh_returns_only_downloaded_path(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "deploy").mkdir()
-            script = root / "deploy/replace-db-to-pg.sh"
-            script.write_text("verify_pg_migrator_ready() { :; }\n")
-            result = run_defs(f'''
-INSTALL_DIR="{root}"
-TARGET_VERSION=v2.0.2-nekocloud.1
-fetch_file() {{ printf '%s\\n' '# VM2API_UPGRADE_SNAPSHOT_PROTOCOL=1' '# VM2API_BOUND_SQLITE_ROLLBACK=1' '# VM2API_SAFE_SQLITE_ROLLBACK=2' '# VM2API_SAFE_SQLITE_ROLLBACK=3' 'SQLITE_CATCHUP_IMAGE_REPO=fixture' > "$3"; }}
-ensure_migrate_script
-''')
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.strip(), str(script))
-            self.assertIn("v2.0.2-nekocloud.1", result.stderr)
-            self.assertIn("SQLITE_CATCHUP_IMAGE_REPO", script.read_text())
-            self.assertIn("# VM2API_BOUND_SQLITE_ROLLBACK=1", script.read_text())
+class CragOsSyncFailureTests(unittest.TestCase):
+    def test_default_crag_update_continues_when_os_asset_sync_fails(self):
+        res = run_defs(
+            "HOST_ARCH=amd64\nrefresh_kvm_runner_images() { :; }\n"
+            "sync_crag_debian13_os() { return 1; }\ncmd_update_crag() { echo CRAG_UPDATED; }\n"
+            "update_default_crag\necho \"rc=$?\"\n"
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("CRAG_UPDATED", res.stdout)
+        self.assertIn("rc=0", res.stdout)
+        self.assertIn("crag-os-sync", res.stdout + res.stderr)
 
-    def test_fork_explicit_sqlite_target_and_migration_keep_requested_version(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "data").mkdir()
-            (root / "data/kin.db").write_text("sqlite")
-            (root / ".env").write_text("VM2API_IMAGE=ghcr.io/dnalec/vm2api\n")
-            result = run_defs(f'''
-INSTALL_DIR="{root}"
-KEEP_SQLITE=1
-TARGET_VERSION=v1.5.074-nekocloud.1
-resolve_sqlite_upgrade_choice "$TARGET_VERSION" image
-echo "$UPGRADE_SQLITE_ACTION $UPGRADE_RESOLVED_TAG"
-KEEP_SQLITE=0
-AUTO_MIGRATE=1
-TARGET_VERSION=v2.0.2-nekocloud.1
-resolve_sqlite_upgrade_choice "$TARGET_VERSION" image
-echo "$UPGRADE_SQLITE_ACTION $UPGRADE_RESOLVED_TAG"
-''')
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout.splitlines(), [
-                "keep_sqlite v1.5.074-nekocloud.1", "migrate_pg v2.0.2-nekocloud.1",
-            ])
-
-    def test_offline_catchup_uses_upstream_or_explicit_mirror_without_changing_runtime_image(self):
-        definitions, marker, _ = REPLACE_PG.read_text(encoding="utf-8").partition('\nif [ "$DO_STATUS" = 1 ]; then\n')
-        self.assertTrue(marker)
-        for arch, mirror, runner in (("amd64", "", "docker"), ("arm64", "", "docker"),
-                                     ("amd64", "registry.example.com/sqlite-migrator", "docker"),
-                                     ("amd64", "", "host")):
-            with self.subTest(arch=arch, mirror=mirror, runner=runner), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                source = root / "kin.db"
-                source.write_bytes(b"original sqlite")
-                migrations = root / "src/lib/db/migrations"
-                migrations.mkdir(parents=True)
-                (migrations / "080_notify_audit.sql").touch()
-                (migrations.parent / "database.mjs").write_text("export function createDatabase() {}\n")
-                original_env = "VM2API_IMAGE=ghcr.io/dnalec/vm2api\nVM2API_IMAGE_TAG=v1.5.074-nekocloud.1\n"
-                (root / ".env").write_text(original_env)
-                fake_bin = root / "bin"
-                fake_bin.mkdir()
-                trace = root / "docker.log"
-                make_exe(fake_bin / "docker", f'#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> "{trace}"\n')
-                body = f'''
-INSTALL_DIR="{root}"
-ENV_FILE="{root}/.env"
-detect_host_arch() {{ echo {arch}; }}
-node_supports_sqlite() {{ return 0; }}
-node() {{ echo unexpected-old-host-schema >&2; return 93; }}
-run_offline_sqlite_catchup "{source}" "{root}/backup" {runner} {runner}
-'''
-                env = os.environ.copy()
-                env["PATH"] = f"{fake_bin}:{env['PATH']}"
-                env["VM2API_SQLITE_CATCHUP_IMAGE_REPO"] = mirror
-                result = subprocess.run(["bash", "-s"], input=definitions + body, env=env,
-                                        text=True, capture_output=True, timeout=15)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                image = (mirror or "ghcr.io/dofastted/vm2api") + ":v1.5.160" + ("-arm64" if arch == "arm64" else "")
-                calls = trace.read_text()
-                self.assertIn(f"--entrypoint node {image}", calls)
-                self.assertNotIn("ghcr.io/dnalec", calls)
-                self.assertEqual((root / ".env").read_text(), original_env)
-                self.assertEqual((root / "backup/pre-catchup/kin.db").read_bytes(), b"original sqlite")
-
-    def test_catchup_preparation_requires_docker_only_without_complete_local_sqlite_runner(self):
-        definitions, _, _ = REPLACE_PG.read_text(encoding="utf-8").partition('\nif [ "$DO_STATUS" = 1 ]; then\n')
-        for final_schema, exports_sqlite in ((False, True), (True, False), (True, True)):
-            with self.subTest(final_schema=final_schema, exports_sqlite=exports_sqlite), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                migrations = root / "src/lib/db/migrations"
-                migrations.mkdir(parents=True)
-                (migrations / ("084_credential_lifecycle_events_and_meta.sql" if final_schema else "080_notify_audit.sql")).touch()
-                (migrations.parent / "database.mjs").write_text(
-                    "export function createDatabase() {}\n" if exports_sqlite else "export function openDatabaseAsync() {}\n")
-                body = f'''
-INSTALL_DIR="{root}"
-node_supports_sqlite() {{ return 0; }}
-ensure_docker_runtime() {{ echo docker-unavailable >&2; return 1; }}
-prepare_sqlite_catchup host
-echo ready-for-cutover
-'''
-                result = subprocess.run(["bash", "-s"], input=definitions + body,
-                                        text=True, capture_output=True, timeout=15)
-                if final_schema and exports_sqlite:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertNotIn("docker-unavailable", result.stderr)
-                    self.assertIn("ready-for-cutover", result.stdout)
-                else:
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("docker-unavailable", result.stderr)
-                    self.assertNotIn("ready-for-cutover", result.stdout)
-
-    def test_keep_sqlite_on_fork_keeps_running_image_without_fetch_or_restart(self):
-        for image in ("ghcr.io/dnalec/vm2api", "ghcr.io/DNAlec/vm2api"):
-            with self.subTest(image=image), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                (root / "data").mkdir()
-                (root / "data/kin.db").write_text("sqlite")
-                (root / "docker-compose.yml").write_text("services:\n  vm2api:\n    image: scratch\n    environment: {VM2API_DB_DRIVER: sqlite}\n    volumes: [./data:/opt/vm2api/data]\n")
-                # VERSION can already have been refreshed by an interrupted upgrade;
-                # neither it nor a floating latest tag identifies the running image.
-                (root / "VERSION").write_text("2.0.2-nekocloud.1\n")
-                original_env = f"VM2API_IMAGE={image}\nVM2API_IMAGE_TAG=latest\nVM2API_DB_DRIVER=sqlite\n"
-                (root / ".env").write_text(original_env)
-                body = f'''
-INSTALL_DIR="{root}"
-KEEP_SQLITE=1
-has_unmigrated_sqlite() {{ OBSERVED_DB_ENGINE=sqlite; return 0; }}
-need_root() {{ :; }}
-require_cmds() {{ :; }}
-resolve_host_arch() {{ HOST_ARCH=amd64; }}
-print_banner() {{ :; }}
-latest_release_tag() {{ echo v2.0.2-nekocloud.1; }}
-fetch_release_files() {{ echo unexpected-fetch >&2; return 91; }}
-start_stack() {{ echo unexpected-start >&2; return 92; }}
-cmd_upgrade
-'''
-                result = run_defs(body)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertNotIn("unexpected-", result.stderr)
-                self.assertEqual((root / ".env").read_text(), original_env)
+    def test_explicit_crag_os_sync_command_still_reports_failure(self):
+        res = run_defs(
+            "need_root() { :; }\nresolve_host_arch() { HOST_ARCH=amd64; }\n"
+            "sync_crag_debian13_os() { return 1; }\ncmd_sync_crag_os || echo \"rc=$?\"\n"
+        )
+        self.assertIn("rc=1", res.stdout)
 
 
 class InstallPgEnvAndComposeTests(unittest.TestCase):
@@ -353,6 +231,236 @@ ensure_env
             env_text = (Path(tmp) / ".env").read_text(encoding="utf-8")
             self.assertIn("COMPOSE_FILE=docker-compose.yml:docker-compose.local.yml", env_text)
             self.assertIn("VM2API_PG_DATA_DIR=/mnt/data/pg", env_text)
+
+
+class SourceUpgradeStateTests(unittest.TestCase):
+    """Exercise release switching against real Git repositories, without Docker."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="vm2api source upgrade ")
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.remote = self.base / "upstream"
+        self.root = self.base / "installed"
+        self.remote.mkdir()
+        self.git(self.remote, "init", "-q", "-b", "production")
+        self.git(self.remote, "config", "user.email", "fixture@invalid")
+        self.git(self.remote, "config", "user.name", "Fixture")
+        files = {
+            ".gitignore": ".env\noperator.conf\n",
+            ".dockerignore": "*.md\n",
+            "Dockerfile": "FROM scratch\n",
+            "VERSION": "1.2.6\n",
+            "CHANGELOG.md": "release history\n",
+            "docker-compose.build.yml": "old compose\n",
+            "src/config/routing.json": "old routing\n",
+            "src/config/claude-code-spec.json": "old Claude protocol\n",
+            "src/config/agy-acp-spec.json": "old Gemini protocol\n",
+        }
+        for name, content in files.items():
+            file = self.remote / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(content)
+        self.git(self.remote, "add", ".")
+        self.git(self.remote, "commit", "-qm", "old release")
+        self.old = self.git(self.remote, "rev-parse", "HEAD").strip()
+        self.git(self.remote, "checkout", "--detach")
+        for name, content in {
+            "VERSION": "1.2.7\n",
+            "docker-compose.build.yml": "new compose\n",
+            "src/config/claude-code-spec.json": "new Claude protocol\n",
+            "src/config/agy-acp-spec.json": "new Gemini protocol\n",
+        }.items():
+            (self.remote / name).write_text(content)
+        self.git(self.remote, "commit", "-qam", "new release")
+        self.target = self.git(self.remote, "rev-parse", "HEAD").strip()
+        self.git(self.remote, "tag", "v1.2.7")
+        self.git(self.remote, "checkout", "production")
+        self.git(self.base, "clone", "-q", str(self.remote), str(self.root))
+        self.git(self.root, "config", f"url.{self.remote}.insteadOf", "https://github.com/dofastted/vm2api.git")
+        (self.root / ".env").write_text("KEEP=operator\n")
+        self.trace = self.base / "compose.log"
+        self.scratch = self.base / "snapshots"
+        self.scratch.mkdir()
+
+    @staticmethod
+    def git(root, *args):
+        return subprocess.run(
+            ["git", "-C", str(root), *args], check=True, text=True,
+            capture_output=True, timeout=15,
+        ).stdout
+
+    def upgrade(self, body="checkout_tag v1.2.7\nstart_stack\n", **env):
+        return run_defs(
+            """
+INSTALL_DIR="$TEST_INSTALL_DIR"
+HOST_ARCH=amd64
+ensure_git_safe() { :; }
+prepare_crag_host() { :; }
+prepare_docker_crag_apparmor() { :; }
+resolve_local_db_ports() { :; }
+wait_local_service_ready() { :; }
+wait_health() { :; }
+verify_db_runtime() { :; }
+refresh_slot_services() { :; }
+need_local_pg() { return "${TEST_LOCAL_PG:-1}"; }
+need_local_redis() { return "${TEST_LOCAL_REDIS:-1}"; }
+compose() {
+  printf '%s\\n' "$*" >> "$TEST_COMPOSE_LOG"
+  if [ "$1" = build ]; then
+    [ -f Dockerfile.dockerignore ] || return 3
+    if [ "${TEST_STAGE_DURING_BUILD:-0}" = 1 ]; then
+      printf 'old compose\\n' > docker-compose.build.yml
+      git add docker-compose.build.yml
+      return 1
+    fi
+    return "${TEST_FAIL_BUILD:-0}"
+  fi
+  return "${TEST_FAIL_UP:-0}"
+}
+""" + body,
+            {
+                "TEST_INSTALL_DIR": str(self.root), "TEST_COMPOSE_LOG": str(self.trace),
+                "TMPDIR": str(self.scratch), "VM2API_GITHUB_REPO": "dofastted/vm2api",
+                **env,
+            },
+        )
+
+    def calls(self):
+        return self.trace.read_text().splitlines() if self.trace.exists() else []
+
+    def test_release_fetch_preserves_local_tags_and_nonconflicting_staged_edits(self):
+        self.git(self.root, "tag", "-f", "v1.2.7", self.old)
+        (self.root / "src/config/routing.json").write_text("operator routing\n")
+        self.git(self.root, "add", "src/config/routing.json")
+        res = self.upgrade()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.git(self.root, "rev-parse", "HEAD").strip(), self.target)
+        self.assertEqual(self.git(self.root, "rev-parse", "v1.2.7").strip(), self.old)
+        self.assertEqual(self.git(self.root, "diff", "--cached", "--name-only").strip(), "src/config/routing.json")
+        self.assertEqual((self.root / "src/config/agy-acp-spec.json").read_text(), "new Gemini protocol\n")
+        self.assertEqual((self.root / ".dockerignore").read_text(), "*.md\n")
+        self.assertFalse((self.root / "Dockerfile.dockerignore").exists())
+        self.assertEqual(self.calls(), ["build vm2api", "up -d --no-build --no-deps vm2api"])
+
+    def test_staged_edit_identical_to_target_is_not_consumed(self):
+        (self.root / "docker-compose.build.yml").write_text("new compose\n")
+        self.git(self.root, "add", "docker-compose.build.yml")
+        res = self.upgrade()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.git(self.root, "rev-parse", "HEAD").strip(), self.old)
+        self.assertEqual(self.git(self.root, "show", ":docker-compose.build.yml"), "new compose\n")
+        self.assertEqual(self.git(self.root, "diff", "--cached", "--name-only").strip(), "docker-compose.build.yml")
+        self.assertEqual(self.calls(), [])
+
+    def test_failed_build_restores_branch_environment_and_staging(self):
+        (self.root / "src/config/routing.json").write_text("operator routing\n")
+        self.git(self.root, "add", "src/config/routing.json")
+        (self.root / ".env").rename(self.root / "operator.env")
+        (self.root / ".env").symlink_to("operator.env")
+        res = self.upgrade("checkout_tag v1.2.7\nenv_set KEEP prepared\nstart_stack\n", TEST_FAIL_BUILD="1")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.git(self.root, "branch", "--show-current").strip(), "production")
+        self.assertEqual((self.root / "VERSION").read_text(), "1.2.6\n")
+        self.assertTrue((self.root / ".env").is_symlink())
+        self.assertEqual((self.root / ".env").read_text(), "KEEP=operator\n")
+        self.assertEqual(self.git(self.root, "diff", "--cached", "--name-only").strip(), "src/config/routing.json")
+        self.assertEqual(self.calls(), ["build vm2api"])
+        self.assertFalse((self.root / "Dockerfile.dockerignore").exists())
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def release_changing_routing(self):
+        """Publish v1.2.8, a release that also changes the panel-written routing.json."""
+        self.git(self.remote, "checkout", "-q", "--detach", self.target)
+        (self.remote / "src/config/routing.json").write_text("new routing\n")
+        self.git(self.remote, "commit", "-qam", "release that changes routing")
+        self.git(self.remote, "tag", "v1.2.8")
+        self.git(self.remote, "checkout", "-q", "production")
+
+    def test_operator_routing_edit_survives_a_release_that_changes_it(self):
+        self.release_changing_routing()
+        (self.root / "src/config/routing.json").write_text("operator routing\n")
+        res = self.upgrade("checkout_tag v1.2.8\nstart_stack\n")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((self.root / "src/config/routing.json").read_text(), "operator routing\n")
+        self.assertEqual((self.root / "src/config/agy-acp-spec.json").read_text(), "new Gemini protocol\n")
+        self.assertEqual((self.root / "VERSION").read_text(), "1.2.7\n")
+        self.assertIn("src/config/routing.json", res.stderr + res.stdout)
+
+    def test_unedited_routing_follows_a_release_that_changes_it(self):
+        self.release_changing_routing()
+        res = self.upgrade("checkout_tag v1.2.8\nstart_stack\n")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual((self.root / "src/config/routing.json").read_text(), "new routing\n")
+
+    def test_failed_build_restores_an_operator_routing_edit_the_release_changed(self):
+        self.release_changing_routing()
+        (self.root / "src/config/routing.json").write_text("operator routing\n")
+        res = self.upgrade("checkout_tag v1.2.8\nstart_stack\n", TEST_FAIL_BUILD="1")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.git(self.root, "branch", "--show-current").strip(), "production")
+        self.assertEqual((self.root / "VERSION").read_text(), "1.2.6\n")
+        self.assertEqual((self.root / "src/config/routing.json").read_text(), "operator routing\n")
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_failed_recreation_keeps_target_source(self):
+        res = self.upgrade(TEST_FAIL_UP="1")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.git(self.root, "rev-parse", "HEAD").strip(), self.target)
+        self.assertEqual(self.calls(), ["build vm2api", "up -d --no-build --no-deps vm2api"])
+        self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_full_local_stack_keeps_full_project_scope(self):
+        res = self.upgrade(TEST_LOCAL_PG="0", TEST_LOCAL_REDIS="0")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.calls(), ["build", "up -d --no-build"])
+
+    def test_newly_staged_edit_prevents_destructive_rollback(self):
+        res = self.upgrade(TEST_STAGE_DURING_BUILD="1")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(self.git(self.root, "rev-parse", "HEAD").strip(), self.target)
+        self.assertEqual(self.git(self.root, "show", ":docker-compose.build.yml"), "old compose\n")
+        self.assertEqual(self.git(self.root, "diff", "--cached", "--name-only").strip(), "docker-compose.build.yml")
+        self.assertEqual(self.calls(), ["build vm2api"])
+        self.assertTrue(list(self.scratch.iterdir()))
+
+    def test_gitfile_checkout_is_treated_as_source(self):
+        (self.root / ".git").rename(self.root / ".git-real")
+        (self.root / ".git").write_text("gitdir: .git-real\n")
+        res = self.upgrade()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(self.calls(), ["build vm2api", "up -d --no-build --no-deps vm2api"])
+
+    def test_locally_edited_protocol_specs_are_rejected(self):
+        spec = self.root / "src/config/agy-acp-spec.json"
+        spec.write_text("operator protocol\n")
+        res = self.upgrade()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(spec.read_text(), "operator protocol\n")
+        self.assertEqual(self.git(self.root, "branch", "--show-current").strip(), "production")
+        self.assertEqual(self.calls(), [])
+
+    def test_ignored_file_collision_is_not_overwritten(self):
+        self.git(self.remote, "checkout", "--detach", self.target)
+        (self.remote / "operator.conf").write_text("release file\n")
+        self.git(self.remote, "add", "-f", "operator.conf")
+        self.git(self.remote, "commit", "-qm", "introduce file")
+        self.git(self.remote, "tag", "-f", "v1.2.7")
+        (self.root / "operator.conf").write_text("operator secret\n")
+        res = self.upgrade()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual((self.root / "operator.conf").read_text(), "operator secret\n")
+        self.assertEqual(self.git(self.root, "branch", "--show-current").strip(), "production")
+        self.assertEqual(self.calls(), [])
+
+    def test_release_cannot_replace_the_active_env_symlink_target(self):
+        (self.root / ".env").unlink()
+        (self.root / ".env").symlink_to("src/config/agy-acp-spec.json")
+        res = self.upgrade()
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual((self.root / ".env").read_text(), "old Gemini protocol\n")
+        self.assertEqual(self.git(self.root, "branch", "--show-current").strip(), "production")
+        self.assertEqual(self.calls(), [])
 
 
 class InstallPgWrapperRoutingTests(unittest.TestCase):

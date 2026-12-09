@@ -22,6 +22,7 @@ import { createSendCachedJson, deriveEtag } from '../http/respond.mjs'
 import { normalizeGeminiRouting } from '../gemini/routing-config.mjs'
 import { DEFAULT_GEMINI_WEIGHT, GEMINI_SLOT_PREFS_KEY } from '../gemini/slot-prefs.mjs'
 import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
+import { toPercentUsed } from '../pool/quota-window.mjs'
 import { resetSlotSessionState } from '../protocol/issued-tool-replay.mjs'
 import {
   SchedulerApiError,
@@ -338,9 +339,36 @@ export function evaluatePoolMemberConflicts({ targetPool, members, allPools, vmB
   return warnings
 }
 
-function validateAndNormalizePoolInput(body, { existing = null } = {}) {
+function clampDefaultInt(raw, min, max, fallback) {
+  if (raw === undefined || raw === null || raw === '' || typeof raw === 'boolean') return fallback
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.trunc(n)))
+}
+
+/** 新建分组池的 TTL 缺省值取全局 routing.sticky（#2793）；开关不拷贝，避免全局关闭后每个新池都被静默关掉。 */
+function resolveGlobalStickyPoolDefaults(routing) {
+  const sticky = routing?.sticky && typeof routing.sticky === 'object' ? routing.sticky : {}
+  return {
+    machine_ttl_seconds: clampDefaultInt(
+      sticky.machine_ttl_seconds ?? sticky.device_ttl_seconds,
+      60,
+      2_592_000,
+      SCHEDULER_POOL_DEFAULTS.machine_ttl_seconds,
+    ),
+    session_ttl_seconds: clampDefaultInt(
+      sticky.session_ttl_seconds ?? sticky.ttl_seconds,
+      60,
+      604_800,
+      SCHEDULER_POOL_DEFAULTS.session_ttl_seconds,
+    ),
+  }
+}
+
+function validateAndNormalizePoolInput(body, { existing = null, routing = null } = {}) {
   const raw = body && typeof body === 'object' ? body : {}
   const isCreate = !existing
+  const stickyDefaults = existing ? SCHEDULER_POOL_DEFAULTS : resolveGlobalStickyPoolDefaults(routing)
 
   const name = raw.name !== undefined ? String(raw.name || '').trim() : existing ? existing.name : ''
   if (!name || name.length > NAME_MAX) {
@@ -435,11 +463,11 @@ function validateAndNormalizePoolInput(body, { existing = null } = {}) {
   const machine_ttl_seconds =
     raw.machine_ttl_seconds !== undefined
       ? parseIntInRange(raw.machine_ttl_seconds, 60, 2_592_000, 'machine_ttl_seconds')
-      : (existing?.machine_ttl_seconds ?? SCHEDULER_POOL_DEFAULTS.machine_ttl_seconds)
+      : (existing?.machine_ttl_seconds ?? stickyDefaults.machine_ttl_seconds)
   const session_ttl_seconds =
     raw.session_ttl_seconds !== undefined
       ? parseIntInRange(raw.session_ttl_seconds, 60, 604_800, 'session_ttl_seconds')
-      : (existing?.session_ttl_seconds ?? SCHEDULER_POOL_DEFAULTS.session_ttl_seconds)
+      : (existing?.session_ttl_seconds ?? stickyDefaults.session_ttl_seconds)
   const session_queue_max =
     raw.session_queue_max !== undefined
       ? parseIntInRange(raw.session_queue_max, 1, 128, 'session_queue_max')
@@ -812,8 +840,8 @@ function buildEnrichedMember(
       max_concurrency,
       active_sessions,
       max_sessions,
-      quota_util_5h_pct: unified['5h']?.utilization != null ? Number(unified['5h'].utilization) : null,
-      quota_util_7d_pct: unified['7d']?.utilization != null ? Number(unified['7d'].utilization) : null,
+      quota_util_5h_pct: toPercentUsed(unified['5h']?.utilization),
+      quota_util_7d_pct: toPercentUsed(unified['7d']?.utilization),
       healthy,
       schedulable,
       availability_state: twoState.availability_state,
@@ -1457,7 +1485,7 @@ export function createSchedulerPoolsHandler({
     if (req.method === 'POST' && p === '/api/panel/pools') {
       const body = await readBody(req, 128 * 1024).catch(() => ({}))
       try {
-        const normalized = validateAndNormalizePoolInput(body, { existing: null })
+        const normalized = validateAndNormalizePoolInput(body, { existing: null, routing: resolveRouting() })
         const allPools = repo.list()
         const warnings = []
         if (normalized.fallback_pool_id) {
@@ -1977,14 +2005,28 @@ export function createSchedulerPoolsHandler({
               stood_in: Boolean(rustExplain.stood_in),
             }
           : null
+        const memberRoleByKey = new Map(
+          (Array.isArray(resolvedPool?.members) ? resolvedPool.members : []).map((m) => [
+            `${m.node_type}:${m.node_id}`,
+            m.member_role || 'active',
+          ]),
+        )
         const order = (exp.order || []).map((o) => {
           const parsed = parseNodeKey(o.node)
           const meta = nodeMetaOf(o.node)
           const maxConc = Number(o.max_conc) || 0
           const inFlight = Number(o.in_flight) || 0
+          const live = liveCtx.liveNodesByKey?.get?.(String(o.node)) || null
           return {
             node_key: o.node,
             node: o.node,
+            member_role: o.member_role || memberRoleByKey.get(String(o.node)) || 'active',
+            restricted: Boolean(o.restricted ?? live?.restricted),
+            restrict_reasons: Array.isArray(o.restrict_reasons)
+              ? o.restrict_reasons
+              : Array.isArray(live?.restrict_reasons)
+                ? live.restrict_reasons
+                : [],
             node_type: parsed?.node_type,
             node_id: parsed?.node_id,
             name: meta.name,
@@ -2009,6 +2051,7 @@ export function createSchedulerPoolsHandler({
         const excluded = (exp.excluded || []).map((ex) => ({
           node_key: ex.node,
           node: ex.node,
+          name: nodeMetaOf(ex.node).name,
           pool_id: ex.pool_id,
           reason: ex.reason,
           detail: ex.detail || '',

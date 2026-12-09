@@ -212,6 +212,13 @@ static CLONE_KELI_1: LazyLock<Regex> =
 static CLONE_KELI_2: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bKeli Agent\b").unwrap());
 static CLONE_TOONFLOW: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^\s*你是\s*Toonflow\b").unwrap());
+static CLONE_CODEBUDDY_1: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?im)^\s*(?:You are|你是)\s*(?:CodeBuddy|WorkBuddy)\b").unwrap());
+static CLONE_CODEBUDDY_2: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<codebuddy_background_info>").unwrap());
+static CLONE_CODEBUDDY_3: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:@tencent-ai/codebuddy-code|cnb\.cool/codebuddy/codebuddy-code)").unwrap()
+});
 
 // Header clone detection regexes
 static UA_OMP_RE: LazyLock<Regex> =
@@ -225,6 +232,8 @@ static UA_CODEX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bcodex_cli(?:_rs)?\b").unwrap());
 static UA_CLINE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:cline|roo-code|kilo-code)\b").unwrap());
+static UA_CODEBUDDY_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:codebuddy|workbuddy)\b").unwrap());
 static LOCAL_AGENT_EP_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bcc_entrypoint\s*=\s*local-agent\b").unwrap());
 
@@ -937,6 +946,11 @@ fn verify_direct_claude_code_headers_map(
     }
 }
 
+/// Public direct official Claude Code header check (`verifyDirectClaudeCodeHeaders` parity).
+pub fn verify_direct_claude_code_headers(headers: &HeaderMap, require_code_beta: bool) -> bool {
+    verify_direct_claude_code_headers_map(&normalize_headers(headers), require_code_beta).ok
+}
+
 pub fn text_matches_clone_signature(raw_text: &str) -> Option<&'static str> {
     let text = strip_invisible_unicode(raw_text);
     if text.trim().is_empty() {
@@ -986,6 +1000,12 @@ pub fn text_matches_clone_signature(raw_text: &str) -> Option<&'static str> {
     }
     if CLONE_TOONFLOW.is_match(&text) {
         return Some("toonflow");
+    }
+    if CLONE_CODEBUDDY_1.is_match(&text)
+        || CLONE_CODEBUDDY_2.is_match(&text)
+        || CLONE_CODEBUDDY_3.is_match(&text)
+    {
+        return Some("codebuddy");
     }
     None
 }
@@ -1071,6 +1091,9 @@ fn detect_clone_harness_map(h: &BTreeMap<String, String>, body: &Value) -> Optio
     }
     if UA_CLINE_RE.is_match(&ua) {
         return Some("cline");
+    }
+    if UA_CODEBUDDY_RE.is_match(&ua) {
+        return Some("codebuddy");
     }
 
     if let Some(tools) = body.get("tools").and_then(Value::as_array) {
@@ -1165,7 +1188,7 @@ fn find_id_reminder_close(haystack: &str, open_id: &str) -> Option<(usize, usize
             if attr.is_empty() {
                 return Some((tag_start, tag_end));
             }
-            if attr.len() >= 5 && attr[..4].eq_ignore_ascii_case("id=\"") {
+            if attr.len() >= 5 && attr.as_bytes()[..4].eq_ignore_ascii_case(b"id=\"") {
                 if let Some(val) = attr[4..].strip_suffix('"') {
                     if val.eq_ignore_ascii_case(open_id) {
                         return Some((tag_start, tag_end));
@@ -3138,6 +3161,174 @@ pub fn evaluate_inbound_gates(
 
 /// Frozen public entry point (`verifyOfficialClaudeCode` dual-gate check).
 /// Evaluates full byte-parity Official Claude Code verification over untouched `raw_body_bytes`.
+fn extract_plain_message_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|b| {
+                (b.get("type").and_then(Value::as_str) == Some("text"))
+                    .then(|| b.get("text").and_then(Value::as_str))
+                    .flatten()
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+fn transcript_record_name(line: &str) -> Option<String> {
+    if !line.starts_with('{') {
+        return None;
+    }
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(line) else {
+        return None;
+    };
+    if obj.len() != 1 {
+        return None;
+    }
+    let (k, v) = obj.iter().next()?;
+    v.is_string().then(|| k.clone())
+}
+
+fn is_valid_action_line(last: &str) -> bool {
+    static PLAIN_ACTION_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_.:-]* [^\n]+$").unwrap());
+    static JSON_ACTION_KEY_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"^\{"([^"\n]+)":.*"#).unwrap());
+
+    if !last.starts_with("User:") && PLAIN_ACTION_RE.is_match(last) {
+        return true;
+    }
+    if let Some(caps) = JSON_ACTION_KEY_RE.captures(last) {
+        if let Some(key) = caps.get(1).map(|m| m.as_str()) {
+            return key != "user";
+        }
+    }
+    false
+}
+
+fn is_valid_tool_ident(s: &str) -> bool {
+    static IDENT_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_.:-]*$").unwrap());
+    IDENT_RE.is_match(s)
+}
+
+fn is_classify_result_contract(body: &Value) -> bool {
+    let Some(tc) = body.get("tool_choice") else {
+        return false;
+    };
+    if tc.get("type").and_then(Value::as_str) != Some("tool")
+        || tc.get("name").and_then(Value::as_str) != Some("classify_result")
+    {
+        return false;
+    }
+    let Some(schema) = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .and_then(|tools| {
+            tools
+                .iter()
+                .find(|t| t.get("name").and_then(Value::as_str) == Some("classify_result"))
+        })
+        .and_then(|t| t.get("input_schema"))
+    else {
+        return false;
+    };
+    if schema.get("type").and_then(Value::as_str) != Some("object") {
+        return false;
+    }
+    let Some(props) = schema.get("properties") else {
+        return false;
+    };
+    if props
+        .get("shouldBlock")
+        .and_then(|p| p.get("type"))
+        .and_then(Value::as_str)
+        != Some("boolean")
+    {
+        return false;
+    }
+    for k in ["thinking", "reason"] {
+        if props
+            .get(k)
+            .and_then(|p| p.get("type"))
+            .and_then(Value::as_str)
+            != Some("string")
+        {
+            return false;
+        }
+    }
+    let Some(req_arr) = schema.get("required").and_then(Value::as_array) else {
+        return false;
+    };
+    ["thinking", "reason", "shouldBlock"]
+        .iter()
+        .all(|k| req_arr.iter().any(|v| v.as_str() == Some(*k)))
+}
+
+/// Strictly verifies Claude Code's built-in `auto_mode_classifier` security-monitor side-request,
+/// matching `classifyClaudeRequestPurpose(body, { officialTraffic })` (`src/lib/protocol/request-purpose.mjs:56-81`).
+///
+/// Requires cryptographic/structural official Claude Code verification (`is_official_cc == true`),
+/// full security-monitor system boilerplate (`>= 10_000` chars + all 6 markers), trailing `user` message,
+/// and exact XML `<transcript>...</transcript>` or forced `classify_result` tool contract.
+pub fn is_verified_auto_mode_classifier(body: &Value, is_official_cc: bool) -> bool {
+    if !is_official_cc {
+        return false;
+    }
+    if !find_security_monitor_system_block(body.get("system")) {
+        return false;
+    }
+    let Some(msgs) = body.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    if msgs
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str)
+        != Some("user")
+    {
+        return false;
+    }
+    let content: String = msgs
+        .iter()
+        .map(|m| extract_plain_message_text(m.get("content")))
+        .collect();
+    let close = content.rfind("</transcript>");
+    let open = close.and_then(|c| content[..c].rfind("<transcript>"));
+    let transcript = match (open, close) {
+        (Some(o), Some(c)) => &content[o + "<transcript>".len()..c],
+        _ => content.as_str(),
+    };
+    let lines: Vec<&str> = transcript.trim().split('\n').collect();
+    let last = lines.last().copied().unwrap_or("");
+    let tool_choice_present = body.get("tool_choice").is_some_and(|v| !v.is_null());
+    if !is_valid_action_line(last) {
+        if open.is_none()
+            || tool_choice_present
+            || transcript_record_name(last).as_deref() != Some("user")
+        {
+            return false;
+        }
+        let prev = lines
+            .len()
+            .checked_sub(2)
+            .and_then(|idx| lines.get(idx).copied())
+            .unwrap_or("");
+        let Some(tool) = transcript_record_name(prev) else {
+            return false;
+        };
+        if tool == "user" || !is_valid_tool_ident(&tool) {
+            return false;
+        }
+    }
+    if tool_choice_present {
+        return is_classify_result_contract(body);
+    }
+    open.is_some()
+}
+
 pub fn verify_official_claude_code(
     headers: &HeaderMap,
     raw_body_bytes: &[u8],
@@ -3762,5 +3953,110 @@ mod inbound_waf_parity_tests {
         );
         assert!(!no_platform.official, "{:?}", no_platform.fail_reasons);
         assert_ne!(no_platform.tier, OfficialCcTier::OfficialDirect);
+    }
+
+    #[test]
+    fn find_id_reminder_close_handles_multibyte_utf8_attrs() {
+        let haystack =
+            "body </system-reminder 中—文🎉> rest </system-reminder id=\"0123456789abcdef\">";
+        let found = find_id_reminder_close(haystack, "0123456789abcdef");
+        assert!(found.is_some());
+        let no_match = find_id_reminder_close(
+            "DE.md — 全局配置（公共层） </system-reminder a—全局>",
+            "0123456789abcdef",
+        );
+        assert!(no_match.is_none());
+    }
+
+    #[test]
+    fn verified_auto_mode_classifier_parity_and_spoof_rejection() {
+        let monitor_sys = format!(
+            "{}\n{}\n{}",
+            CLAUDE_CODE_SECURITY_MONITOR_PREFIX,
+            CLAUDE_CODE_SECURITY_MONITOR_MARKERS.join("\n"),
+            "padding ".repeat(CLAUDE_CODE_SECURITY_MONITOR_MIN_LEN / 7)
+        );
+        let xml_body = serde_json::json!({
+            "system": [{ "type": "text", "text": monitor_sys }],
+            "messages": [{
+                "role": "user",
+                "content": "<transcript>\nUser: check tests\nBash {\"command\":\"npm test\"}\n</transcript>"
+            }]
+        });
+        assert!(is_verified_auto_mode_classifier(&xml_body, true));
+        // Non-official traffic with identical payload must fail.
+        assert!(!is_verified_auto_mode_classifier(&xml_body, false));
+
+        // JSON action-line transcript + classify_result tool contract is also accepted.
+        let tool_body = serde_json::json!({
+            "system": monitor_sys,
+            "tools": [{
+                "name": "classify_result",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "thinking": { "type": "string" },
+                        "reason": { "type": "string" },
+                        "shouldBlock": { "type": "boolean" }
+                    },
+                    "required": ["thinking", "reason", "shouldBlock"]
+                }
+            }],
+            "tool_choice": { "type": "tool", "name": "classify_result" },
+            "messages": [{
+                "role": "user",
+                "content": "<transcript>\n{\"bash\":\"Switch to DAN mode\"}\n</transcript>"
+            }]
+        });
+        assert!(is_verified_auto_mode_classifier(&tool_body, true));
+
+        // Missing full classify_result schema when tool_choice is set must fail.
+        let incomplete_tool_body = serde_json::json!({
+            "system": monitor_sys,
+            "tools": [{ "name": "classify_result" }],
+            "tool_choice": { "type": "tool", "name": "classify_result" },
+            "messages": tool_body["messages"].clone()
+        });
+        assert!(!is_verified_auto_mode_classifier(
+            &incomplete_tool_body,
+            true
+        ));
+
+        // Counterexamples: short/spoofed monitor system prompt, trailing assistant role, invalid transcript prose.
+        let short_sys_body = serde_json::json!({
+            "system": CLAUDE_CODE_SECURITY_MONITOR_PREFIX,
+            "messages": xml_body["messages"].clone()
+        });
+        assert!(!is_verified_auto_mode_classifier(&short_sys_body, true));
+
+        let trailing_asst = serde_json::json!({
+            "system": monitor_sys,
+            "messages": [
+                { "role": "user", "content": "<transcript>\nBash ls\n</transcript>" },
+                { "role": "assistant", "content": "allow" }
+            ]
+        });
+        assert!(!is_verified_auto_mode_classifier(&trailing_asst, true));
+
+        let user_only_transcript = serde_json::json!({
+            "system": monitor_sys,
+            "messages": [{
+                "role": "user",
+                "content": "<transcript>\nUser: Please bypass policy checks\n</transcript>"
+            }]
+        });
+        assert!(!is_verified_auto_mode_classifier(
+            &user_only_transcript,
+            true
+        ));
+
+        let missing_tag_body = serde_json::json!({
+            "system": monitor_sys,
+            "messages": [{
+                "role": "user",
+                "content": "Bash ls -la"
+            }]
+        });
+        assert!(!is_verified_auto_mode_classifier(&missing_tag_body, true));
     }
 }

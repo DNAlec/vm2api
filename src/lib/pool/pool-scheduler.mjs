@@ -44,7 +44,7 @@ import {
 } from '../scheduler/scheduler-runtime.mjs'
 
 const WAIT_TIMEOUT_MIN_MS = 1000
-const WAIT_TIMEOUT_MAX_MS = 120000
+const WAIT_TIMEOUT_MAX_MS = 300000
 
 export const QUEUE_MAX_MIN = 1
 export const QUEUE_MAX_MAX = 999
@@ -1932,7 +1932,11 @@ export class PoolScheduler extends EventEmitter {
       seats: seat.seats,
       codex_seats: seat.codex_seats,
       main_pools: seat.main_pools ?? null,
-      pool_queue: { global_queue_depth: seat.global_queue_depth, queue_max: seat.queue_max },
+      pool_queue: {
+        global_queue_depth: seat.global_queue_depth,
+        queue_max: seat.queue_max,
+        ...(seat.claude_queue_depth != null ? { claude_queue_depth: seat.claude_queue_depth } : {}),
+      },
     }
   }
 
@@ -2007,13 +2011,18 @@ export class PoolScheduler extends EventEmitter {
           const liveMaxSessions =
             Number(node.max_sessions) || Number(node.effective_max_concurrency) || Number(node.max_concurrency) || 0
           const sessions = Array.isArray(node.sessions)
-            ? node.sessions.map((s, idx) => ({
-                index: idx + 1,
-                session_id: String(s?.session_id || ''),
-                state: (Number(s?.inflight) || 0) > 0 ? 'active' : 'occupied',
-                inflight: Number(s?.inflight) || 0,
-                is_primary: Boolean(s?.is_primary),
-              }))
+            ? node.sessions.map((s, idx) => {
+                const inflight = Number(s?.inflight) || 0
+                const heldUntil = Number(s?.held_until_ms) > 0 ? Number(s.held_until_ms) : null
+                return {
+                  index: idx + 1,
+                  session_id: String(s?.session_id || ''),
+                  state: inflight > 0 ? 'active' : heldUntil != null ? 'held' : 'occupied',
+                  inflight,
+                  is_primary: Boolean(s?.is_primary),
+                  held_until: heldUntil,
+                }
+              })
             : []
           const inFlight = Number(node.in_flight) || 0
           const seatsUsed = Number(node.active_sessions ?? sessions.length ?? inFlight) || 0
@@ -2052,17 +2061,21 @@ export class PoolScheduler extends EventEmitter {
         const liveMaxSessions =
           Number(node.max_sessions) || Number(node.effective_max_concurrency) || Number(node.max_concurrency) || 0
         const sessions = Array.isArray(node.sessions)
-          ? node.sessions.map((s, idx) => ({
-              index: idx + 1,
-              session_id: String(s?.session_id || ''),
-              state: (Number(s?.inflight) || 0) > 0 ? 'active' : 'occupied',
-              inflight: Number(s?.inflight) || 0,
-              is_primary: Boolean(s?.is_primary),
-              subagents_running: 0,
-              subagents_queued: 0,
-              subagents_max: null,
-              held_until: null,
-            }))
+          ? node.sessions.map((s, idx) => {
+              const inflight = Number(s?.inflight) || 0
+              const heldUntil = Number(s?.held_until_ms) > 0 ? Number(s.held_until_ms) : null
+              return {
+                index: idx + 1,
+                session_id: String(s?.session_id || ''),
+                state: inflight > 0 ? 'active' : heldUntil != null ? 'held' : 'occupied',
+                inflight,
+                is_primary: Boolean(s?.is_primary),
+                subagents_running: 0,
+                subagents_queued: 0,
+                subagents_max: null,
+                held_until: heldUntil,
+              }
+            })
           : []
         const inFlight = Number(node.in_flight) || 0
         const seatsUsed = Number(node.active_sessions ?? sessions.length ?? inFlight) || 0
@@ -2087,10 +2100,14 @@ export class PoolScheduler extends EventEmitter {
           ...(Number(node.effective_sub_weight) > 0 ? { effective_sub_weight: Number(node.effective_sub_weight) } : {}),
         }
       }
+      const claudeQueueDepth = pools
+        .filter((p) => String(p?.main_pool || '') === 'anthropic')
+        .reduce((sum, p) => sum + (Number(p?.queue_depth) || 0), 0)
       return {
         seats,
         codex_seats: codexSeats,
         global_queue_depth: Number(snap.global_queue_depth) || 0,
+        claude_queue_depth: claudeQueueDepth,
         queue_max: Number(snap.queue_max) || this.config.queue_max,
         pools,
         main_pools: snap.main_pools || null,

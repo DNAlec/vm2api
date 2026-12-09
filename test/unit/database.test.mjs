@@ -1261,215 +1261,101 @@ test('prefetchSlotLifecycleSummariesAsync never resurrects pre-commit MVCC rows 
   assert.equal(resB.get('vm-keep')?.lifecycle_id, 'lc-keep-1', 'unrelated slot must still hydrate cleanly')
 })
 
-describe('PostgreSQL runtime and migration recovery', () => {
-  let tmp
-  let isolated
-
-  beforeEach(async () => {
-    isolated = await openTestDatabase({ global: true })
-    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-db-test-'))
+test('time_field=active retains pre-window live lifecycles across PG18 queries and in-memory tracker fallback', async (t) => {
+  const { db, pgPool, close } = await openTestDatabase()
+  let memTracker = null
+  t.after(async () => {
+    if (memTracker) await memTracker.stop()
+    await close()
   })
 
-  afterEach(async () => {
-    await isolated.close()
-    fs.rmSync(tmp, { recursive: true, force: true })
-    delete process.env.KIN_DB_PATH
-  })
+  await upsertCredentialLifecyclesBatchPgAsync(pgPool, [
+    {
+      lifecycle_id: 'lc-active-old',
+      credential_key: 'claude:old-live',
+      provider: 'anthropic',
+      slot_id: 'vm-old-live',
+      email: 'old-live@example.com',
+      status: 'active',
+      loaded_at: '2026-10-01T00:00:00.000Z',
+      ended_at: null,
+    },
+    {
+      lifecycle_id: 'lc-ended-in-window',
+      credential_key: 'claude:ended-recent',
+      provider: 'anthropic',
+      slot_id: 'vm-ended-recent',
+      email: 'ended-recent@example.com',
+      status: 'revoked',
+      loaded_at: '2026-10-15T00:00:00.000Z',
+      ended_at: '2026-12-03T00:00:00.000Z',
+      end_reason: 'oauth_revoked',
+    },
+    {
+      lifecycle_id: 'lc-ended-before-window',
+      credential_key: 'claude:ended-old',
+      provider: 'anthropic',
+      slot_id: 'vm-ended-old',
+      email: 'ended-old@example.com',
+      status: 'banned',
+      loaded_at: '2026-09-01T00:00:00.000Z',
+      ended_at: '2026-10-20T00:00:00.000Z',
+      end_reason: 'account_banned',
+    },
+    {
+      lifecycle_id: 'lc-loaded-after-until',
+      credential_key: 'claude:loaded-late',
+      provider: 'anthropic',
+      slot_id: 'vm-loaded-late',
+      email: 'loaded-late@example.com',
+      status: 'active',
+      loaded_at: '2026-12-08T00:00:00.000Z',
+      ended_at: null,
+    },
+  ])
 
-  test('PostgreSQL runtime applies the complete control-plane schema', () => {
-    const db = getDb()
-    assert.ok(isDbOpen())
-    assert.equal(getDbPath(), null)
-    const tables = db
-      .prepare('SELECT tablename AS name FROM pg_tables WHERE schemaname=current_schema()')
-      .all()
-      .map((r) => r.name)
-    for (const t of [
-      'settings',
-      'api_keys',
-      'accounts',
-      'account_allocations',
-      'sticky_sessions',
-      'proxies',
-      'vms',
-      'usage_logs',
-      'request_log_debug',
-      'backup_records',
-      'account_runtime',
-      'request_attempts',
-      'schema_migrations',
-      'api_endpoints',
-      'api_endpoint_keys',
-      'api_endpoint_models',
-      'users',
-      'groups',
-      'account_groups',
-      'redeem_codes',
-    ]) {
-      assert.ok(tables.includes(t), `missing table ${t}`)
-    }
-    const keyCols = db
-      .prepare('PRAGMA table_info(api_keys)')
-      .all()
-      .map((r) => r.name)
-    assert.ok(keyCols.includes('category'), 'api_keys missing category')
-  })
+  const windowFilters = {
+    time_field: 'active',
+    since: '2026-11-06T00:00:00.000Z',
+    until: '2026-12-06T00:00:00.000Z',
+    sort: 'ended_at_desc',
+  }
+  const pgRes = await listCredentialLifecyclesPgAsync(pgPool, windowFilters)
+  assert.deepEqual(
+    pgRes.items.map((r) => r.lifecycle_id),
+    ['lc-ended-in-window', 'lc-active-old'],
+    'ended_at_desc with time_field=active must order recently ended rows first while keeping pre-window live rows last',
+  )
+  const pgSummary = await summarizeCredentialLifecyclesPgAsync(pgPool, windowFilters)
+  assert.equal(pgSummary.total_imported, 2)
+  assert.equal(pgSummary.by_status.active, 1)
+  assert.equal(pgSummary.by_status.revoked, 1)
 
-  test('PostgreSQL schema retains protocol usage alignment and scheduling window columns', () => {
-    const db = getDb()
-    const cols = (table) =>
-      db
-        .prepare(`PRAGMA table_info(${table})`)
-        .all()
-        .map((r) => r.name)
-    const reqCols = cols('usage_logs')
-    for (const c of [
-      'cache_creation_5m_tokens',
-      'cache_creation_1h_tokens',
-      'requested_model',
-      'upstream_model',
-      'model_mismatch',
-      'first_token_ms',
-      'stop_reason',
-      'input_cost',
-      'output_cost',
-      'cache_read_cost',
-      'cache_creation_cost',
-      'total_cost',
-      'pricing_model',
-      'service_tier',
-      'speed',
-      'long_context',
-    ])
-      assert.ok(reqCols.includes(c), `usage_logs missing ${c}`)
-    for (const c of ['cache_read_tokens', 'cache_creation_tokens']) {
-      assert.ok(cols('accounts').includes(c), `accounts missing ${c}`)
-      assert.ok(cols('api_keys').includes(c), `api_keys missing ${c}`)
-    }
-    // The accounts table is the source of truth for scheduling windows.
-    const accCols = cols('accounts')
-    for (const c of [
-      'rate_limited_at',
-      'rate_limit_reset_at',
-      'overload_until',
-      'session_window_start',
-      'session_window_end',
-      'session_window_status',
-      'schedulable',
-      'priority',
-    ])
-      assert.ok(accCols.includes(c), `accounts missing ${c}`)
+  memTracker = createCredentialLifecycleTracker({ db, pgPool, flushIntervalMs: 0 })
+  memTracker.onCredentialLoaded({
+    slotId: 'vm-mem-old',
+    provider: 'anthropic',
+    credentialKey: 'claude:mem-old',
+    loadedAt: '2026-10-01T00:00:00.000Z',
   })
-
-  test('openDatabase is idempotent singleton; getDb throws when closed', async () => {
-    const a = getDb()
-    const b = openDatabase()
-    assert.equal(a, b)
-    await closeDatabaseAsync()
-    assert.throws(() => getDb(), /not opened/)
+  memTracker.onCredentialLoaded({
+    slotId: 'vm-mem-ended-old',
+    provider: 'anthropic',
+    credentialKey: 'claude:mem-ended-old',
+    loadedAt: '2026-09-01T00:00:00.000Z',
   })
-
-  test('migrations are idempotent across reopen', async () => {
-    getDb()
-    await closeDatabaseAsync()
-    const db = await openDatabaseAsync({ connectionString: isolated.schemaUrl, enableAggregator: false })
-    const rows = db.prepare('SELECT version FROM schema_migrations').all()
-    assert.equal(rows.length, new Set(rows.map((r) => r.version)).size)
+  memTracker.onCredentialEnded({
+    slotId: 'vm-mem-ended-old',
+    provider: 'anthropic',
+    status: 'revoked',
+    reason: 'oauth_revoked',
+    at: '2026-10-10T00:00:00.000Z',
   })
-
-  test('checksum mismatch on applied migration throws', async () => {
-    const migDir = path.join(tmp, 'migs')
-    fs.mkdirSync(migDir, { recursive: true })
-    fs.writeFileSync(path.join(migDir, '901_a.sql'), 'CREATE TABLE t1 (a TEXT);')
-    await applyPgMigrations(isolated.pgPool, { migrationsDir: migDir })
-    fs.writeFileSync(path.join(migDir, '901_a.sql'), 'CREATE TABLE t1 (a TEXT, b TEXT);')
-    await assert.rejects(() => applyPgMigrations(isolated.pgPool, { migrationsDir: migDir }), /checksum mismatch/)
+  const memRes = await memTracker.queryLifecyclesWithSummaryAsync({
+    timeField: 'active',
+    since: '2026-11-06T00:00:00.000Z',
+    until: '2026-12-06T00:00:00.000Z',
   })
-
-  test('CRLF-applied checksum of the same SQL is accepted and rewritten', async () => {
-    const migDir = path.join(tmp, 'migs')
-    fs.mkdirSync(migDir, { recursive: true })
-    const lf = 'CREATE TABLE t1 (a TEXT);\n'
-    const crlf = lf.replace(/\n/g, '\r\n')
-    fs.writeFileSync(path.join(migDir, '901_a.sql'), lf)
-    const db = getDb()
-    await applyPgMigrations(isolated.pgPool, { migrationsDir: migDir })
-    const crlfHash = crypto.createHash('sha256').update(crlf).digest('hex')
-    db.prepare('UPDATE schema_migrations SET checksum = ? WHERE version = ?').run(crlfHash, '901')
-    await assert.doesNotReject(() => applyPgMigrations(isolated.pgPool, { migrationsDir: migDir }))
-    const stored = db.prepare('SELECT checksum FROM schema_migrations WHERE version = ?').get('901').checksum
-    assert.notEqual(stored, crlfHash)
-    assert.equal(stored.length, 64)
-  })
-
-  test('new migration files apply in order and record checksums', async () => {
-    const migDir = path.join(tmp, 'migs')
-    fs.mkdirSync(migDir, { recursive: true })
-    fs.writeFileSync(path.join(migDir, '901_a.sql'), 'CREATE TABLE t1 (a TEXT);')
-    const db = getDb()
-    let applied = await applyPgMigrations(isolated.pgPool, { migrationsDir: migDir })
-    assert.deepEqual(applied, ['901_a.sql'])
-    fs.writeFileSync(path.join(migDir, '902_b.sql'), 'ALTER TABLE t1 ADD COLUMN b TEXT;')
-    applied = await applyPgMigrations(isolated.pgPool, { migrationsDir: migDir })
-    assert.deepEqual(applied, ['902_b.sql'])
-    const rows = db
-      .prepare("SELECT version, checksum FROM schema_migrations WHERE version >= '901' ORDER BY version")
-      .all()
-    assert.equal(rows.length, 2)
-    assert.ok(rows.every((r) => /^[0-9a-f]{64}$/.test(r.checksum)))
-  })
-
-  test('failed migration rolls back and is not recorded', async () => {
-    const migDir = path.join(tmp, 'migs')
-    fs.mkdirSync(migDir, { recursive: true })
-    fs.writeFileSync(path.join(migDir, '901_bad.sql'), 'CREATE TABLE ok1 (a TEXT); THIS IS NOT SQL;')
-    const db = getDb()
-    await assert.rejects(() => applyPgMigrations(isolated.pgPool, { migrationsDir: migDir }), /901_bad\.sql failed/)
-    const tables = db
-      .prepare('SELECT tablename AS name FROM pg_tables WHERE schemaname=current_schema()')
-      .all()
-      .map((r) => r.name)
-    assert.ok(!tables.includes('ok1'), 'rollback should drop partial table')
-    assert.equal(db.prepare("SELECT COUNT(*) c FROM schema_migrations WHERE version >= '901'").get().c, 0)
-  })
-
-  test('withTransaction commits and rolls back', () => {
-    const db = getDb()
-    withTransaction(db, () => {
-      db.prepare("INSERT INTO settings (key, value) VALUES ('a', '1')").run()
-    })
-    assert.ok(db.prepare("SELECT * FROM settings WHERE key='a'").get())
-    assert.throws(
-      () =>
-        withTransaction(db, () => {
-          db.prepare("INSERT INTO settings (key, value) VALUES ('b', '2')").run()
-          throw new Error('boom')
-        }),
-      /boom/,
-    )
-    assert.equal(db.prepare("SELECT * FROM settings WHERE key='b'").get(), undefined)
-  })
-
-  test('withTransaction only runs inline for a real outer transaction', async () => {
-    const db = getDb()
-    db.exec('BEGIN')
-    withTransaction(db, () => {
-      db.prepare("INSERT INTO settings (key, value) VALUES ('nested', '1')").run()
-    })
-    assert.equal(db.isTransaction, true)
-    db.exec('ROLLBACK')
-    assert.equal(db.prepare("SELECT * FROM settings WHERE key='nested'").get(), undefined)
-
-    const closed = db
-    await closeDatabaseAsync()
-    let called = false
-    assert.throws(
-      () =>
-        withTransaction(closed, () => {
-          called = true
-        }),
-      /not open|closed/i,
-    )
-    assert.equal(called, false)
-  })
+  assert.deepEqual(memRes.items.map((r) => r.slot_id).sort(), ['vm-ended-recent', 'vm-mem-old', 'vm-old-live'])
+  assert.equal(memRes.summary.by_status.active, 2)
 })

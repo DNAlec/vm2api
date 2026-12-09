@@ -31,10 +31,13 @@ use gateway_store::{
 use gateway_upstream::{
     AGENT_SESSION_DEFAULT_TIMEOUT_MS, AgentSessionClient, AgentSessionDispatchRequest,
     AgentSessionDispatchResult, AgentSessionStreamEvent, AgentSessionTerminalUsage,
-    ClusterDirectDialer, EnabledTargetPlatforms, FailoverRunner, GatewayError, InboundEndpointKind,
-    LeaseGuard, PriceCatalog, PricingChannelContext, UnifiedExecutionOutcome, UnifiedPricingInput,
-    UnifiedRequestContext, derive_scoped_kernel_session_id, emit_sideband_observability,
-    format_utc_rfc3339_ms, has_valid_agent_prompt, resolve_agent_tenant_principal,
+    ClusterDirectDialer, DebugOutboundCapture, DebugRecordInput, DebugResponseCapture,
+    EnabledTargetPlatforms, FailoverRunner, GatewayError, InboundEndpointKind, LeaseGuard,
+    PriceCatalog, PricingChannelContext, ResolvedRequestLog, UnifiedExecutionOutcome,
+    UnifiedPricingInput, UnifiedRequestContext, api_key_kind_for_log, build_request_debug_row,
+    compute_model_mismatch, derive_scoped_kernel_session_id, emit_sideband_observability,
+    extract_upstream_error_type, format_utc_rfc3339_ms, group_id_for_log, has_valid_agent_prompt,
+    resolve_agent_tenant_principal, resolve_anthropic_logged_reasoning_effort, resolve_request_log,
     should_force_sync_flush, summarize_schedule_error,
 };
 use http_body_util::BodyExt;
@@ -511,27 +514,52 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
     if method == Method::GET {
         if let Some(dp) = state.dataplane.as_ref() {
             if path == "/v1/me/quota" {
-                return crate::p2_routes::handle_me_quota(&state, dp, req.headers(), req.uri())
-                    .await;
+                let req_id = resolve_request_id(req.headers());
+                let resp =
+                    crate::p2_routes::handle_me_quota(&state, dp, req.headers(), req.uri()).await;
+                return stamp_dataplane_response(
+                    resp,
+                    Some(WireProtocol::OpenAiChat),
+                    req_id.as_str(),
+                )
+                .await;
             }
             if path == "/v1/me/usage" {
-                return crate::p2_routes::handle_me_usage(&state, dp, req.headers(), req.uri())
-                    .await;
+                let req_id = resolve_request_id(req.headers());
+                let resp =
+                    crate::p2_routes::handle_me_usage(&state, dp, req.headers(), req.uri()).await;
+                return stamp_dataplane_response(
+                    resp,
+                    Some(WireProtocol::OpenAiChat),
+                    req_id.as_str(),
+                )
+                .await;
             }
             if state.dataplane_platforms.any_enabled() {
                 if path == "/v1/usage" {
-                    return crate::p2_routes::handle_user_usage(
-                        &state,
-                        dp,
-                        req.headers(),
-                        req.uri(),
+                    let req_id = resolve_request_id(req.headers());
+                    let resp =
+                        crate::p2_routes::handle_user_usage(&state, dp, req.headers(), req.uri())
+                            .await;
+                    return stamp_dataplane_response(
+                        resp,
+                        Some(WireProtocol::OpenAiChat),
+                        req_id.as_str(),
                     )
                     .await;
                 }
                 if let Some((models_route, single_model)) =
                     crate::p2_routes::parse_models_route(&path)
                 {
-                    return crate::p2_routes::handle_models_route(
+                    let req_id = resolve_request_id(req.headers());
+                    let wire_proto = match &models_route {
+                        crate::p2_routes::ModelsEndpointRoute::ListGeminiV1Beta
+                        | crate::p2_routes::ModelsEndpointRoute::Single { v1beta: true } => {
+                            WireProtocol::Gemini
+                        }
+                        _ => WireProtocol::OpenAiChat,
+                    };
+                    let resp = crate::p2_routes::handle_models_route(
                         &state,
                         dp,
                         models_route,
@@ -540,6 +568,7 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
                         req.uri(),
                     )
                     .await;
+                    return stamp_dataplane_response(resp, Some(wire_proto), req_id.as_str()).await;
                 }
             }
         }
@@ -951,7 +980,16 @@ fn handle_leader_health(state: &GatewayHttpState) -> Response {
             "capabilities": gateway_capabilities_json(),
             "limitations": gateway_limitations_json(),
             "stats": stats_json,
-            "health_probe": serde_json::Value::Null,
+            "health_probe": state.dataplane.as_ref().map_or(serde_json::Value::Null, |dp| {
+                let hp = gateway_proto::health_probe::HealthProbeConfig::from_routing_json(
+                    &dp.fleet_store.routing().raw,
+                );
+                json!({
+                    "enabled": hp.enabled,
+                    "realtime_probe": hp.realtime_probe,
+                    "cache_default_enabled": hp.cache_default.enabled,
+                })
+            }),
             "api_kernel": {
                 "bin": api_kernel_bin,
                 "socket": api_kernel_socket,
@@ -1169,6 +1207,119 @@ pub(crate) fn localized_error_response(
     rendered_to_axum_response(write_error_as(proto, &canonical))
 }
 
+/// Response extension set on anything streamed back from hosted Node: Node already owns that
+/// response's `x-request-id` header and `error.request_id`, so [`stamp_dataplane_response`] leaves
+/// it untouched (a Rust-generated id would disagree with Node's header).
+#[derive(Clone, Copy)]
+struct NodeProxiedResponse;
+
+pub(crate) fn mark_node_proxied(mut resp: Response) -> Response {
+    resp.extensions_mut().insert(NodeProxiedResponse);
+    resp
+}
+
+/// Resolve per-request correlation ID matching Node `newRequestId` SSOT (`src/lib/admin/request-log.mjs`):
+/// adopt trimmed inbound `x-request-id` when non-empty, visible ASCII and `<= 128` bytes (Node counts
+/// UTF-16 units, identical for ASCII); otherwise generate a canonical lowercase RFC 4122 UUID v4.
+pub fn resolve_request_id(headers: &http::HeaderMap) -> CompactString {
+    if let Some(incoming) = headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 128)
+    {
+        return CompactString::from(incoming);
+    }
+    CompactString::from(uuid::Uuid::new_v4().to_string())
+}
+
+/// Largest error body [`stamp_dataplane_response`] will buffer to backfill `error.request_id`.
+const STAMP_MAX_ERROR_BODY_BYTES: u64 = 65_536;
+
+/// Stamp `x-request-id` on Rust dataplane HTTP responses (`src/lib/http/respond.mjs` SSOT),
+/// and backfill `error.request_id` on non-Gemini 4xx/5xx JSON error envelopes (`src/lib/core/errors.mjs` SSOT).
+///
+/// This is the single place the id is attached: handlers render errors without knowing the
+/// request id, and the entry wrappers call this once on the way out. Responses proxied from hosted
+/// Node ([`mark_node_proxied`]) are left as Node produced them. Only bodies whose size is known up
+/// front and `<= 64 KiB` are buffered; streamed or larger bodies keep the header but are never read.
+pub(crate) async fn stamp_dataplane_response(
+    mut resp: Response,
+    proto: Option<WireProtocol>,
+    req_id: &str,
+) -> Response {
+    use axum::body::HttpBody;
+
+    if resp.extensions().get::<NodeProxiedResponse>().is_some() {
+        return resp;
+    }
+    let rid = req_id.trim();
+    if rid.is_empty() {
+        return resp;
+    }
+    if !resp.headers().contains_key("x-request-id") {
+        if let Ok(hv) = HeaderValue::from_str(rid) {
+            resp.headers_mut()
+                .insert(HeaderName::from_static("x-request-id"), hv);
+        }
+    }
+    if resp.status().as_u16() < 400 || matches!(proto, Some(WireProtocol::Gemini)) {
+        return resp;
+    }
+    if resp.headers().contains_key(header::CONTENT_ENCODING) {
+        return resp;
+    }
+    let is_json = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+    if !is_json {
+        return resp;
+    }
+
+    if resp
+        .body()
+        .size_hint()
+        .exact()
+        .is_none_or(|n| n > STAMP_MAX_ERROR_BODY_BYTES)
+    {
+        return resp;
+    }
+
+    let (mut parts, body) = resp.into_parts();
+    let Ok(collected) = body.collect().await else {
+        // The body is already consumed and cannot be restored; do not leave a stale length behind.
+        parts.headers.remove(header::CONTENT_LENGTH);
+        return Response::from_parts(parts, Body::empty());
+    };
+    let bytes = collected.to_bytes();
+    let rewritten = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|mut val| {
+            let err_obj = val
+                .get_mut("error")
+                .and_then(serde_json::Value::as_object_mut)?;
+            if err_obj.contains_key("request_id") {
+                return None;
+            }
+            err_obj.insert(
+                "request_id".to_owned(),
+                serde_json::Value::String(rid.to_owned()),
+            );
+            serde_json::to_vec(&val).ok()
+        });
+    let Some(rewritten) = rewritten else {
+        return Response::from_parts(parts, Body::from(bytes));
+    };
+    if parts.headers.contains_key(header::CONTENT_LENGTH) {
+        if let Ok(cl) = HeaderValue::from_str(&rewritten.len().to_string()) {
+            parts.headers.insert(header::CONTENT_LENGTH, cl);
+        }
+    }
+    Response::from_parts(parts, Body::from(rewritten))
+}
+
 pub(crate) fn current_time_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1275,11 +1426,11 @@ async fn handle_anthropic_shadow(
                 }
             };
             let gate = evaluate_inbound_gates(&headers, &inbound, &routing.raw, false);
-            let (gate_label, strict_passthrough, device_id) = match &gate {
-                InboundGateOutcome::BlockedClient(m) => (m.id, false, None),
-                InboundGateOutcome::ClaudeDesktopProbe => ("desktop_probe", false, None),
+            let (gate_label, strict_passthrough, device_id, is_official_cc) = match &gate {
+                InboundGateOutcome::BlockedClient(m) => (m.id, false, None, false),
+                InboundGateOutcome::ClaudeDesktopProbe => ("desktop_probe", false, None, false),
                 InboundGateOutcome::ClaudeCodeOnlyRejected { .. } => {
-                    ("claude_code_only_rejected", false, None)
+                    ("claude_code_only_rejected", false, None, false)
                 }
                 InboundGateOutcome::Allowed {
                     verdict,
@@ -1289,6 +1440,7 @@ async fn handle_anthropic_shadow(
                     "allowed",
                     *strict_passthrough,
                     extract_device_id(&headers, verdict.user_id.as_ref()),
+                    verdict.official,
                 ),
             };
             let raw_sse = evaluate_raw_sse_gate(&RawSseGateInput {
@@ -1335,6 +1487,11 @@ async fn handle_anthropic_shadow(
                     client_ip: extract_client_ip(&headers),
                     headers: flatten_headers_lowercase(&headers),
                     messages_tail_text: shadow_tail_text,
+                    is_auto_mode_classifier:
+                        gateway_proto::inbound::is_verified_auto_mode_classifier(
+                            &inbound.body_json,
+                            is_official_cc,
+                        ),
                 };
                 match dp.pre_dispatch.evaluate(&input).await {
                     Ok(PreDispatchDecision::Allow) => "allow",
@@ -1367,6 +1524,31 @@ pub(crate) async fn authenticate_and_check_quota(
     uri: &Uri,
     proto: WireProtocol,
 ) -> Result<ApiKeyAuthRecord, Response> {
+    authenticate_and_gate_quota(dp, rate_limiter, headers, uri, proto, true)
+        .await
+        .map(|(rec, _)| rec)
+}
+
+pub(crate) async fn authenticate_and_peek_quota(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+) -> Result<ApiKeyAuthRecord, Response> {
+    authenticate_and_gate_quota(dp, rate_limiter, headers, uri, proto, false)
+        .await
+        .map(|(rec, _)| rec)
+}
+
+async fn authenticate_and_gate_quota(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+    consume_rpm: bool,
+) -> Result<(ApiKeyAuthRecord, Option<u64>), Response> {
     let Some(raw_key) = extract_api_key_token_with_uri(headers, Some(uri)) else {
         return Err(localized_error_response(
             proto,
@@ -1467,13 +1649,23 @@ pub(crate) async fn authenticate_and_check_quota(
     }
 
     let rpm_limit = api_key.effective_rpm();
+    let mut rpm_reset_at_ms = None;
     if rpm_limit > 0 {
-        match dp
-            .auth_store
-            .check_and_incr_rpm(api_key.id.as_str(), rpm_limit, now_ms)
-            .await
-        {
-            Ok(res) if res.allowed => {}
+        let rpm_check = if consume_rpm {
+            dp.auth_store
+                .check_and_incr_rpm(api_key.id.as_str(), rpm_limit, now_ms)
+                .await
+        } else {
+            dp.auth_store
+                .check_rpm_peek(api_key.id.as_str(), rpm_limit, now_ms)
+                .await
+        };
+        match rpm_check {
+            Ok(res) if res.allowed => {
+                if consume_rpm {
+                    rpm_reset_at_ms = Some(res.reset_at_ms);
+                }
+            }
             Ok(res) => {
                 let retry_after = res.retry_after_sec.max(1);
                 let mut resp = localized_error_response(
@@ -1499,7 +1691,7 @@ pub(crate) async fn authenticate_and_check_quota(
         }
     }
 
-    Ok(api_key)
+    Ok((api_key, rpm_reset_at_ms))
 }
 
 pub(crate) async fn acquire_key_and_user_conc_or_429(
@@ -1559,7 +1751,20 @@ async fn handle_unified_http(
     inflight: InflightGuard,
 ) -> Response {
     let proto = endpoint_kind.wire_protocol();
+    let req_id = resolve_request_id(req.headers());
+    let resp =
+        handle_unified_http_inner(state, endpoint_kind, proto, req_id.clone(), req, inflight).await;
+    stamp_dataplane_response(resp, Some(proto), req_id.as_str()).await
+}
 
+async fn handle_unified_http_inner(
+    state: &GatewayHttpState,
+    endpoint_kind: InboundEndpointKind,
+    proto: WireProtocol,
+    req_id: CompactString,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
     // Fast pre-body check: if a Gemini wire endpoint arrives and none of `gemini`, `api`, or the
     // URL model's target family (`#70 B2`, e.g. `/v1beta/models/claude-sonnet-4-6:generateContent`)
     // is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`, stream-proxy straight to hosted Node!
@@ -1573,7 +1778,7 @@ async fn handle_unified_http(
             || gateway_upstream::classify_model_family_and_virtual_pool(&endpoint_kind, &url_model)
                 .is_some_and(|(fam, _)| enabled.allows_family_or_api(fam, enabled.api));
         if !can_handle {
-            return proxy_http_streaming(state, req, inflight).await;
+            return mark_node_proxied(proxy_http_streaming(state, req, inflight).await);
         }
     }
 
@@ -1676,38 +1881,28 @@ async fn handle_unified_http(
                 }
                 if !gemini_key_override {
                     let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-                    return proxy_http_streaming(state, rebuilt, inflight).await;
+                    return mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight).await);
                 }
             }
         }
     }
 
-    let api_key = match authenticate_and_check_quota(
+    let consume_rpm = !endpoint_kind.is_count_tokens();
+    let (api_key, rpm_reset_at_ms) = match authenticate_and_gate_quota(
         dp,
         state.rate_limiter.as_ref(),
         &parts.headers,
         &parts.uri,
         proto,
+        consume_rpm,
     )
     .await
     {
-        Ok(rec) => rec,
+        Ok(res) => res,
         Err(resp) => return resp,
     };
 
-    let req_id = parts
-        .headers
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .filter(|s| !s.is_empty())
-        .map(CompactString::from)
-        .unwrap_or_else(|| {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            CompactString::from(format!("gw_{now:x}"))
-        });
+    // `req_id` is resolved once at `handle_unified_http` entry (RFC 4122 UUID v4 fallback).
 
     // Inbound dual-gates (`BlockedClient`, `ClaudeDesktopProbe`, `claude_code_only`, and `#3141`
     // `panelDiagnostics` bypass across `/v1/messages` AND `/v1/messages/count_tokens`) are enforced
@@ -1717,12 +1912,20 @@ async fn handle_unified_http(
     // Enforce API key & user concurrency limit; hold RAII permit until streaming response completes.
     let conc_permit = match acquire_key_and_user_conc_or_429(dp, &api_key, proto).await {
         Ok(permit) => permit,
-        Err(resp) => return resp,
+        Err(resp) => {
+            if let Some(reset_ms) = rpm_reset_at_ms {
+                dp.auth_store
+                    .rollback_rpm(api_key.id.as_str(), reset_ms)
+                    .await;
+            }
+            return resp;
+        }
     };
 
+    let api_key_id = api_key.id.clone();
     let client_ip = extract_client_ip(&parts.headers);
     let u_ctx = UnifiedRequestContext {
-        request_id: req_id,
+        request_id: req_id.clone(),
         endpoint_kind,
         method: parts.method.as_str().to_owned(),
         path: parts.uri.path().to_owned(),
@@ -1737,8 +1940,13 @@ async fn handle_unified_http(
     match dp.failover.execute_unified(u_ctx).await {
         Ok(UnifiedExecutionOutcome::FallbackToNode) => {
             drop(conc_permit);
+            if let Some(reset_ms) = rpm_reset_at_ms {
+                dp.auth_store
+                    .rollback_rpm(api_key_id.as_str(), reset_ms)
+                    .await;
+            }
             let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
-            proxy_http_streaming(state, rebuilt, inflight).await
+            mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight).await)
         }
         Ok(UnifiedExecutionOutcome::Immediate(rendered)) => rendered_to_axum_response(rendered),
         Ok(UnifiedExecutionOutcome::Stream(stream_resp)) => {
@@ -1812,6 +2020,9 @@ struct AgentSessionBillingCtx {
     client_ip: Option<String>,
     user_agent: Option<String>,
     inbound_body: serde_json::Value,
+    inbound_headers: http::HeaderMap,
+    outbound_body: Option<serde_json::Value>,
+    log_cfg: ResolvedRequestLog,
     started_at: Instant,
 }
 
@@ -1822,6 +2033,7 @@ impl AgentSessionBillingCtx {
         usage: Option<&AgentSessionTerminalUsage>,
         error_code: Option<&str>,
         error_message: Option<&str>,
+        response_capture: Option<DebugResponseCapture>,
     ) {
         let now_ms = current_time_ms();
         let duration_ms = self.started_at.elapsed().as_millis() as i64;
@@ -1905,16 +2117,34 @@ impl AgentSessionBillingCtx {
                 .await;
         }
 
+        if self.log_cfg.is_off() {
+            return;
+        }
         let final_state = if is_err || status >= 400 {
             "error"
         } else {
-            "completed"
+            "verified"
         };
+        let upstream_type = if is_err || status >= 400 {
+            error_message.and_then(extract_upstream_error_type)
+        } else {
+            None
+        };
+        let routing_snap = self.dp.fleet_store.routing();
+        let reasoning_effort = resolve_anthropic_logged_reasoning_effort(
+            None,
+            None,
+            None,
+            Some(&self.inbound_body),
+            resolved_model,
+            Some(&routing_snap.raw),
+        );
+        drop(routing_snap);
         let row = UsageLogRow {
             id: self.request_id.to_string(),
             request_id: self.request_id.to_string(),
             created_at: format_utc_rfc3339_ms(now_ms),
-            log_mode: Some("rust_dataplane".to_owned()),
+            log_mode: Some(self.log_cfg.as_str().to_owned()),
             method: Some("POST".to_owned()),
             path: Some("/v1/agent/sessions".to_owned()),
             protocol: Some("anthropic.agent_sessions".to_owned()),
@@ -1922,7 +2152,7 @@ impl AgentSessionBillingCtx {
             stream: Some(i32::from(self.stream)),
             status: Some(status as i32),
             duration_ms: Some(duration_ms),
-            api_key_kind: Some("managed".to_owned()),
+            api_key_kind: Some(api_key_kind_for_log(&self.api_key).to_owned()),
             api_key_id: Some(self.api_key.id.to_string()),
             vm_id: Some(self.vm_id.clone()),
             account_id: self.account_id.clone(),
@@ -1938,6 +2168,9 @@ impl AgentSessionBillingCtx {
             requested_model: (!self.requested_model.is_empty())
                 .then(|| self.requested_model.clone()),
             upstream_model: Some(resolved_model.to_owned()),
+            model_mismatch: (!self.requested_model.is_empty())
+                .then(|| compute_model_mismatch(self.requested_model.as_str(), resolved_model))
+                .flatten(),
             stop_reason,
             attempt_count: Some(1),
             final_state: Some(final_state.to_owned()),
@@ -1962,11 +2195,36 @@ impl AgentSessionBillingCtx {
             session_id: Some(self.public_session_id.clone()),
             outbound_session_id: Some(self.kernel_session_id.clone()),
             scheduler_session_id: Some(self.kernel_session_id.clone()),
+            reasoning_effort,
+            vm_owner_user_id: self
+                .dp
+                .engine
+                .resolve_vm_owner_user_id(Some(self.vm_id.as_str())),
+            group_id: group_id_for_log(&self.api_key),
             upstream_status: Some(status as i32),
-            upstream_type: Some("crag-uds".to_owned()),
+            upstream_type,
             ..UsageLogRow::default()
         };
 
+        if self.log_cfg.is_debug() {
+            let outbound = self.log_cfg.capture_outbound.then(|| DebugOutboundCapture {
+                body: self.outbound_body.clone(),
+                body_source: Some("gateway"),
+                headers: None,
+                cli_final_headers: None,
+            });
+            self.dp.log_sink.enqueue_debug(build_request_debug_row(
+                &row,
+                DebugRecordInput {
+                    log_cfg: self.log_cfg,
+                    inbound_headers: &self.inbound_headers,
+                    inbound_body: Some(&self.inbound_body),
+                    outbound,
+                    response: response_capture,
+                    hop_meta: None,
+                },
+            ));
+        }
         if let Some(obs) = self.dp.observability.as_ref() {
             emit_sideband_observability(obs, &row, now_ms, Some(&self.inbound_body));
         }
@@ -1993,6 +2251,17 @@ pub(crate) fn is_model_allowed_by_key(allowed_models: &[CompactString], requeste
 
 async fn handle_agent_sessions_http(
     state: &GatewayHttpState,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let req_id = resolve_request_id(req.headers());
+    let resp = handle_agent_sessions_http_inner(state, req_id.clone(), req, inflight).await;
+    stamp_dataplane_response(resp, Some(WireProtocol::Anthropic), req_id.as_str()).await
+}
+
+async fn handle_agent_sessions_http_inner(
+    state: &GatewayHttpState,
+    req_id: CompactString,
     req: Request,
     inflight: InflightGuard,
 ) -> Response {
@@ -2138,14 +2407,7 @@ async fn handle_agent_sessions_http(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let req_id = parts
-        .headers
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(CompactString::from)
-        .unwrap_or_else(|| CompactString::from(format!("ags_{now_ns:x}")));
+    // `req_id` is resolved once at `handle_agent_sessions_http` entry (RFC 4122 UUID v4 fallback).
 
     let public_session_id = body_json
         .get("session_id")
@@ -2270,6 +2532,7 @@ async fn handle_agent_sessions_http(
         protocol: CompactString::const_new("anthropic.agent_sessions"),
         machine_id: extract_device_id(&parts.headers, None),
         session_id: CompactString::from(kernel_session_id.as_str()),
+        legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("agent_sessions")),
         parent_session_id: parent_session_id.clone(),
         is_ephemeral_probe: false,
@@ -2293,6 +2556,7 @@ async fn handle_agent_sessions_http(
     let acquired = match dp.engine.acquire(acq_req).await {
         Ok(acq) => acq,
         Err(sched_err) => {
+            let log_cfg = resolve_request_log(&routing, &parts.headers);
             let status = sched_err.http_status_code();
             let code_str = sched_err.code().as_str();
             let (excluded_summary, details_json) = summarize_schedule_error(&sched_err);
@@ -2307,45 +2571,77 @@ async fn handle_agent_sessions_http(
                 excluded_summary = %excluded_summary,
                 "scheduler rejected agent session request"
             );
-            let now_ms = current_time_ms();
-            let row = UsageLogRow {
-                id: req_id.to_string(),
-                request_id: req_id.to_string(),
-                created_at: format_utc_rfc3339_ms(now_ms),
-                log_mode: Some("rust_dataplane".to_owned()),
-                method: Some("POST".to_owned()),
-                path: Some("/v1/agent/sessions".to_owned()),
-                protocol: Some("anthropic.agent_sessions".to_owned()),
-                model: Some(sched_model.to_string()),
-                requested_model: (!requested_model.is_empty()).then(|| requested_model.clone()),
-                stream: Some(i32::from(stream_flag)),
-                status: Some(status as i32),
-                duration_ms: Some(started_at.elapsed().as_millis() as i64),
-                api_key_kind: Some("managed".to_owned()),
-                api_key_id: Some(api_key.id.to_string()),
-                user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
-                rate_multiplier: Some(api_key.rate_multiplier),
-                via: Some("rust-scheduler".to_owned()),
-                upstream_type: Some("rust-scheduler".to_owned()),
-                attempt_count: Some(0),
-                final_state: Some("rejected".to_owned()),
-                error_code: Some(code_str.to_owned()),
-                error_message: Some(sched_err.to_string()),
-                error_details: details_json,
-                session_id: Some(public_session_id.clone()),
-                scheduler_session_id: Some(kernel_session_id.clone()),
-                ip_address: extract_client_ip(&parts.headers).map(|s| s.to_string()),
-                user_agent: parts
-                    .headers
-                    .get(header::USER_AGENT)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned),
-                ..UsageLogRow::default()
-            };
-            if let Some(obs) = dp.observability.as_ref() {
-                emit_sideband_observability(obs, &row, now_ms, None);
+            if !log_cfg.is_off() {
+                let now_ms = current_time_ms();
+                let row = UsageLogRow {
+                    id: req_id.to_string(),
+                    request_id: req_id.to_string(),
+                    created_at: format_utc_rfc3339_ms(now_ms),
+                    log_mode: Some(log_cfg.as_str().to_owned()),
+                    method: Some("POST".to_owned()),
+                    path: Some("/v1/agent/sessions".to_owned()),
+                    protocol: Some("anthropic.agent_sessions".to_owned()),
+                    model: Some(sched_model.to_string()),
+                    requested_model: (!requested_model.is_empty()).then(|| requested_model.clone()),
+                    stream: Some(i32::from(stream_flag)),
+                    status: Some(status as i32),
+                    duration_ms: Some(started_at.elapsed().as_millis() as i64),
+                    api_key_kind: Some(api_key_kind_for_log(&api_key).to_owned()),
+                    api_key_id: Some(api_key.id.to_string()),
+                    user_id: api_key.owner_id.as_ref().map(|s| s.to_string()),
+                    rate_multiplier: Some(api_key.rate_multiplier),
+                    group_id: group_id_for_log(&api_key),
+                    via: Some("rust-scheduler".to_owned()),
+                    upstream_type: None,
+                    attempt_count: Some(0),
+                    final_state: Some("rejected".to_owned()),
+                    error_code: Some(code_str.to_owned()),
+                    error_message: Some(sched_err.to_string()),
+                    error_details: details_json,
+                    session_id: Some(public_session_id.clone()),
+                    scheduler_session_id: Some(kernel_session_id.clone()),
+                    ip_address: extract_client_ip(&parts.headers).map(|s| s.to_string()),
+                    user_agent: parts
+                        .headers
+                        .get(header::USER_AGENT)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned),
+                    ..UsageLogRow::default()
+                };
+                if log_cfg.is_debug() {
+                    let rendered = write_error_as(
+                        proto,
+                        &CanonicalStreamError {
+                            code: CompactString::const_new(code_str),
+                            message: sched_err.to_string(),
+                            status,
+                            retryable: matches!(status, 429 | 502 | 503 | 504),
+                            is_context_length_exceeded: false,
+                        },
+                    );
+                    let resp_cap = DebugResponseCapture::from_bytes(
+                        rendered.status.as_u16(),
+                        &rendered.headers,
+                        &rendered.body,
+                        log_cfg.max_debug_body_chars,
+                    );
+                    dp.log_sink.enqueue_debug(build_request_debug_row(
+                        &row,
+                        DebugRecordInput {
+                            log_cfg,
+                            inbound_headers: &parts.headers,
+                            inbound_body: Some(&body_json),
+                            outbound: None,
+                            response: Some(resp_cap),
+                            hop_meta: None,
+                        },
+                    ));
+                }
+                if let Some(obs) = dp.observability.as_ref() {
+                    emit_sideband_observability(obs, &row, now_ms, None);
+                }
+                dp.log_sink.enqueue_usage(row);
             }
-            dp.log_sink.enqueue_usage(row);
 
             let mut resp = localized_error_response(proto, status, code_str, sched_err.to_string());
             if let Some(sec) = sched_err.retry_after_sec() {
@@ -2384,6 +2680,17 @@ async fn handle_agent_sessions_http(
         .get(header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
+    let log_cfg = resolve_request_log(&routing, &parts.headers);
+    let mut outbound_body = body_json.clone();
+    if let (Some(scoped_parent), Some(obj)) =
+        (parent_session_id.as_ref(), outbound_body.as_object_mut())
+    {
+        obj.insert(
+            "parent_session_id".to_owned(),
+            serde_json::Value::String(scoped_parent.to_string()),
+        );
+    }
+
     let billing_ctx = AgentSessionBillingCtx {
         dp: dp.clone(),
         request_id: req_id.clone(),
@@ -2397,18 +2704,11 @@ async fn handle_agent_sessions_http(
         client_ip,
         user_agent,
         inbound_body: body_json.clone(),
+        inbound_headers: parts.headers.clone(),
+        outbound_body: log_cfg.capture_outbound.then(|| outbound_body.clone()),
+        log_cfg,
         started_at,
     };
-
-    let mut outbound_body = body_json.clone();
-    if let (Some(scoped_parent), Some(obj)) =
-        (parent_session_id.as_ref(), outbound_body.as_object_mut())
-    {
-        obj.insert(
-            "parent_session_id".to_owned(),
-            serde_json::Value::String(scoped_parent.to_string()),
-        );
-    }
 
     let dispatch_req = AgentSessionDispatchRequest {
         request_id: req_id,
@@ -2460,17 +2760,26 @@ async fn handle_agent_sessions_http(
                 });
                 let _ = guard.release_ok(Some(ttft_ms), total_tok, None);
             }
+            let body_bytes =
+                serde_json::to_vec(&non_stream.body).unwrap_or_else(|_| b"{}".to_vec());
+            let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
+                DebugResponseCapture::from_bytes(
+                    non_stream.status,
+                    &non_stream.headers,
+                    &body_bytes,
+                    billing_ctx.log_cfg.max_debug_body_chars,
+                )
+            });
             billing_ctx
                 .record_outcome(
                     non_stream.status,
                     non_stream.terminal_usage.as_ref(),
                     is_err.then_some("agent_session_error"),
                     None,
+                    resp_cap,
                 )
                 .await;
 
-            let body_bytes =
-                serde_json::to_vec(&non_stream.body).unwrap_or_else(|_| b"{}".to_vec());
             let mut builder = Response::builder()
                 .status(non_stream.status)
                 .header(header::CONTENT_TYPE, "application/json; charset=utf-8");
@@ -2505,11 +2814,19 @@ async fn handle_agent_sessions_http(
                 _inflight: InflightGuard,
                 _conc_permit: gateway_store::ConcurrencyPermit,
                 billing: AgentSessionBillingCtx,
+                debug_resp_tap: Option<DebugResponseCapture>,
                 status: u16,
                 billed: bool,
                 finished: bool,
             }
 
+            let debug_resp_tap = billing_ctx.log_cfg.is_debug().then(|| {
+                DebugResponseCapture::new(
+                    status,
+                    &resp_headers,
+                    billing_ctx.log_cfg.max_debug_body_chars,
+                )
+            });
             let init_state = AgentStreamState {
                 rx: stream_resp.rx,
                 guard: Some(guard),
@@ -2517,6 +2834,7 @@ async fn handle_agent_sessions_http(
                 _inflight: inflight,
                 _conc_permit: conc_permit,
                 billing: billing_ctx,
+                debug_resp_tap,
                 status,
                 billed: false,
                 finished: false,
@@ -2529,6 +2847,9 @@ async fn handle_agent_sessions_http(
                 loop {
                     match st.rx.recv().await {
                         Some(AgentSessionStreamEvent::Chunk(bytes)) => {
+                            if let Some(tap) = st.debug_resp_tap.as_mut() {
+                                tap.push_bytes(&bytes);
+                            }
                             return Some((Ok::<Bytes, Infallible>(bytes), st));
                         }
                         Some(AgentSessionStreamEvent::TerminalUsage(usage)) => {
@@ -2567,6 +2888,7 @@ async fn handle_agent_sessions_http(
                                         Some(&usage),
                                         usage.is_error.then_some("agent_session_error"),
                                         None,
+                                        st.debug_resp_tap.take(),
                                     )
                                     .await;
                             }
@@ -2577,6 +2899,17 @@ async fn handle_agent_sessions_http(
                             message,
                         }) => {
                             st.finished = true;
+                            let frame = format!(
+                                "{}\n",
+                                json!({
+                                    "type": "error",
+                                    "error": { "code": code, "message": message }
+                                })
+                            );
+                            if let Some(tap) = st.debug_resp_tap.as_mut() {
+                                tap.status = err_status;
+                                tap.push_bytes(frame.as_bytes());
+                            }
                             if !st.billed {
                                 st.billed = true;
                                 if let Some(g) = st.guard.take() {
@@ -2601,16 +2934,10 @@ async fn handle_agent_sessions_http(
                                         None,
                                         Some(code.as_str()),
                                         Some(message.as_str()),
+                                        st.debug_resp_tap.take(),
                                     )
                                     .await;
                             }
-                            let frame = format!(
-                                "{}\n",
-                                json!({
-                                    "type": "error",
-                                    "error": { "code": code, "message": message }
-                                })
-                            );
                             return Some((Ok::<Bytes, Infallible>(Bytes::from(frame)), st));
                         }
                         None => {
@@ -2624,7 +2951,15 @@ async fn handle_agent_sessions_http(
                             }
                             if !st.billed {
                                 st.billed = true;
-                                st.billing.record_outcome(st.status, None, None, None).await;
+                                st.billing
+                                    .record_outcome(
+                                        st.status,
+                                        None,
+                                        None,
+                                        None,
+                                        st.debug_resp_tap.take(),
+                                    )
+                                    .await;
                             }
                             return None;
                         }
@@ -2674,22 +3009,32 @@ async fn handle_agent_sessions_http(
                 },
                 None,
             );
+            let canonical = CanonicalStreamError {
+                code: code.clone(),
+                message: message.clone(),
+                status: http_status,
+                retryable: false,
+                is_context_length_exceeded: false,
+            };
+            let rendered = write_error_as(proto, &canonical);
+            let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
+                DebugResponseCapture::from_bytes(
+                    rendered.status.as_u16(),
+                    &rendered.headers,
+                    &rendered.body,
+                    billing_ctx.log_cfg.max_debug_body_chars,
+                )
+            });
             billing_ctx
                 .record_outcome(
                     http_status,
                     None,
                     Some(code.as_str()),
                     Some(message.as_str()),
+                    resp_cap,
                 )
                 .await;
-            let canonical = CanonicalStreamError {
-                code,
-                message,
-                status: http_status,
-                retryable: false,
-                is_context_length_exceeded: false,
-            };
-            rendered_to_axum_response(write_error_as(proto, &canonical))
+            rendered_to_axum_response(rendered)
         }
         Err(e) => {
             let msg = e.to_string();
@@ -2707,11 +3052,33 @@ async fn handle_agent_sessions_http(
                 },
                 None,
             );
+            let canonical = CanonicalStreamError {
+                code: CompactString::const_new("upstream_error"),
+                message: msg.clone(),
+                status: 502,
+                retryable: true,
+                is_context_length_exceeded: false,
+            };
+            let rendered = write_error_as(proto, &canonical);
+            let resp_cap = billing_ctx.log_cfg.is_debug().then(|| {
+                DebugResponseCapture::from_bytes(
+                    rendered.status.as_u16(),
+                    &rendered.headers,
+                    &rendered.body,
+                    billing_ctx.log_cfg.max_debug_body_chars,
+                )
+            });
             billing_ctx
-                .record_outcome(502, None, Some("upstream_error"), Some(msg.as_str()))
+                .record_outcome(
+                    502,
+                    None,
+                    Some("upstream_error"),
+                    Some(msg.as_str()),
+                    resp_cap,
+                )
                 .await;
             warn!(error = %msg, "agent session dispatch error");
-            localized_error_response(proto, 502, "upstream_error", msg)
+            rendered_to_axum_response(rendered)
         }
     }
 }
@@ -3252,9 +3619,15 @@ pub(crate) async fn proxy_http_streaming(
         }
     };
 
+    let incoming_host = req.headers().get(header::HOST).cloned().or_else(|| {
+        req.uri()
+            .authority()
+            .and_then(|a| HeaderValue::from_str(a.as_str()).ok())
+    });
+
     *req.uri_mut() = target_uri;
     strip_hop_by_hop_headers(req.headers_mut(), false);
-    if let Ok(host_val) = HeaderValue::from_str(&state.node_addr) {
+    if let Some(host_val) = incoming_host.or_else(|| HeaderValue::from_str(&state.node_addr).ok()) {
         req.headers_mut().insert(header::HOST, host_val);
     }
 
@@ -3326,13 +3699,16 @@ async fn proxy_websocket_upgrade(
     let mut up_req_builder = http::Request::builder()
         .method(req.method().clone())
         .uri(path_and_query);
+    let mut has_host = false;
     for (k, v) in req.headers() {
         if k == header::HOST {
-            continue;
+            has_host = true;
         }
         up_req_builder = up_req_builder.header(k, v);
     }
-    up_req_builder = up_req_builder.header(header::HOST, state.node_addr.as_str());
+    if !has_host {
+        up_req_builder = up_req_builder.header(header::HOST, state.node_addr.as_str());
+    }
 
     let up_req = match up_req_builder.body(Body::empty()) {
         Ok(r) => r,

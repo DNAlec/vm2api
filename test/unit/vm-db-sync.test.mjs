@@ -1,10 +1,11 @@
 import { test, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { getDb } from '../../src/lib/db/database.mjs'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
-import { closeDatabaseAsync, getDb } from '../../src/lib/db/database.mjs'
 import { VmsRepo } from '../../src/lib/db/repos/vms-repo.mjs'
 import { UsersRepo } from '../../src/lib/db/repos/users-repo.mjs'
 import { VmPoolsRepo } from '../../src/lib/db/repos/vm-pools-repo.mjs'
@@ -28,6 +29,7 @@ import { clearScheduleHold, setVmSchedulable, setActiveVm } from '../../src/lib/
 
 let fixture
 let project
+let closeTestDb = null
 
 function seedVmFile(id = 'vm-t1', extra = {}) {
   const dir = path.join(project, 'vms')
@@ -54,7 +56,8 @@ function seedVmFile(id = 'vm-t1', extra = {}) {
 
 beforeEach(async () => {
   project = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vmsync-'))
-  fixture = await openTestDatabase({ global: true })
+  const opened = await openTestDatabase({ global: true })
+  closeTestDb = opened.close
 })
 
 afterEach(async () => {
@@ -62,7 +65,10 @@ afterEach(async () => {
   setVmWriteHook(null)
   setVmDbSyncPgPool(null)
   resetVmDbSyncState()
-  await fixture.close()
+  if (closeTestDb) {
+    await closeTestDb()
+    closeTestDb = null
+  }
   fs.rmSync(project, { recursive: true, force: true })
   delete process.env.KIN_DB_SECRET
 })
@@ -274,7 +280,10 @@ test('secure round-trip + tamper detection', () => {
 
 test('syncVmFile no-ops safely when DB is closed', async () => {
   seedVmFile('vm-t7')
-  await closeDatabaseAsync()
+  if (closeTestDb) {
+    await closeTestDb()
+    closeTestDb = null
+  }
   assert.equal(syncVmFile(path.join(project, 'vms', 'vm-t7.json')), false)
   assert.equal(removeVmFromDb('vm-t7'), false)
   // atomicWriteJson still works without a hook/DB
@@ -462,6 +471,7 @@ test('atomicWriteJson hook passes object to syncVmFile without re-reading disk a
     return origReadFileSync.call(this, p, ...rest)
   })
   atomicWriteJson(targetFile, { id: 'vm-bulk-1', name: 'direct-pass', status: 'running', claude: { has_access: true } })
+  await flushVmDbSyncAsync()
   assert.equal(readTargetCount, 0, 'write-through syncVmFile must skip re-reading vm.json when object is passed')
   await flushVmDbSyncAsync()
   assert.equal(new VmsRepo(getDb()).get('vm-bulk-1').name, 'direct-pass')
@@ -569,4 +579,21 @@ test('PG mode removeVmFromDb re-queues failed DELETE and succeeds once PG recove
   assert.equal(r5.upserted, 1)
   assert.equal(r5.deleted, 0)
   assert.equal(pgRows.has('vm-del-recreate'), true, 'recreated VM must survive stale failed DELETE')
+})
+
+test('decryptString enforces 3-part enc:v1 format, 12-byte IV, and 16-byte GCM auth tag against truncation', () => {
+  const secret = 'unit-secret-key-gcm'
+  const cipher = encryptString('top-secret-token', secret)
+  assert.equal(decryptString(cipher, secret), 'top-secret-token')
+
+  assert.throws(() => decryptString('enc:v1:onlyone', secret), /invalid encrypted payload format/)
+  assert.throws(() => decryptString('enc:v1:a:b:c:d', secret), /invalid encrypted payload format/)
+
+  const [ivB64, , ctB64] = cipher.slice('enc:v1:'.length).split(':')
+  const shortTagB64 = crypto.randomBytes(4).toString('base64')
+  assert.throws(() => decryptString(`enc:v1:${ivB64}:${shortTagB64}:${ctB64}`, secret), /auth tag length/)
+
+  const shortIvB64 = crypto.randomBytes(8).toString('base64')
+  const validTagB64 = crypto.randomBytes(16).toString('base64')
+  assert.throws(() => decryptString(`enc:v1:${shortIvB64}:${validTagB64}:${ctB64}`, secret), /IV length/)
 })

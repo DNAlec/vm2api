@@ -81,6 +81,7 @@ fn base_req(
         protocol: CompactString::const_new("anthropic"),
         machine_id: mid.map(CompactString::from),
         session_id: CompactString::from(sid),
+        legacy_session_id: None,
         session_id_source: Some(CompactString::const_new("caller")),
         parent_session_id: None,
         is_ephemeral_probe: false,
@@ -983,6 +984,7 @@ async fn scenario_b_machine_home_full_spills_immediately_and_preserves_home_bind
             pools: vec![PoolConfig {
                 id: CompactString::const_new("pool_1"),
                 intra_tier_strategy: IntraTierStrategy::CacheFirst,
+                unbound_idle_first_window_seconds: 0,
                 members: vec![
                     member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 1),
                     member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 2),
@@ -1210,14 +1212,15 @@ async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_and_preserv
     release_ok(&eng, &r1_turn2.lease_id);
     release_ok(&eng, &ro.lease_id);
 
-    // Session stick updated to vm2 (generation=2), while machine home stays vm1!
+    // Transient busy spill acts as a temporary stand-in (preserving home pin vm1 & machine home vm1)!
     let ss = eng.query_sticky(&StickyQuery {
         scope_kind: Some(StickyScopeKind::Session),
         session_id: Some(CompactString::const_new("s1")),
         ..Default::default()
     });
-    assert_eq!(ss.bindings[0].node_key, "claude_vm:vm2");
-    assert_eq!(ss.bindings[0].generation, 2);
+    assert_eq!(ss.bindings[0].node_key, "claude_vm:vm1");
+    assert_eq!(ss.bindings[0].generation, 1);
+    assert!(r1_turn2.keep_session_pin);
 
     let ms = eng.query_sticky(&StickyQuery {
         scope_kind: Some(StickyScopeKind::Machine),
@@ -1225,6 +1228,22 @@ async fn scenario_c_default_d2_spill_immediately_skips_machine_stage_and_preserv
         ..Default::default()
     });
     assert_eq!(ms.bindings[0].node_key, "claude_vm:vm1");
+
+    // Once vm1 is free, S1 returns directly to its home node vm1!
+    let r1_turn3 = eng
+        .acquire(base_req(
+            "r1_t3",
+            "pool_1",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s1",
+            Some("m1"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r1_turn3.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(r1_turn3.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    release_ok(&eng, &r1_turn3.lease_id);
 }
 
 #[tokio::test]
@@ -3419,18 +3438,34 @@ async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
     assert_eq!(r3.selected_node.node_key, "claude_vm:vm1");
     release_ok(&eng, &r3.lease_id);
 
-    // 2. session_affinity_first = true (default) -> commit on spillover node vm2 moves pin to vm2.
-    let mut hold_req2 = base_req(
-        "r-hold2",
+    // 2. session_affinity_first = true (default) -> commit on spillover node vm2 moves pin to vm2
+    //    when home node vm1 is temporarily unavailable (e.g. rate-limit cooldown), whereas transient
+    //    busy spill always preserves the home pin as a temporary stand-in.
+    let mut cd_req = base_req(
+        "r-cd-trigger",
         "pool_1",
         "claude-opus-4-6",
         ModelFamily::Claude,
-        "s-other2",
+        "s-cd-trigger",
         None,
     );
-    hold_req2.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
-    let holder2 = eng.acquire(hold_req2).await.unwrap();
-    assert_eq!(holder2.selected_node.node_key, "claude_vm:vm1");
+    cd_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let cd_lease = eng.acquire(cd_req).await.unwrap();
+    assert_eq!(cd_lease.selected_node.node_key, "claude_vm:vm1");
+    eng.release(ReleaseRequest {
+        lease_id: cd_lease.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        error_signature: None,
+        error_message: Some("rate limited".to_owned()),
+        retry_after_sec: Some(60),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+        exit_id: None,
+    });
 
     let r4 = eng
         .acquire(base_req(
@@ -3448,7 +3483,11 @@ async fn session_affinity_first_false_preserves_pin_after_stood_in_spill() {
         lease_id: r4.lease_id.clone(),
     });
     release_ok(&eng, &r4.lease_id);
-    release_ok(&eng, &holder2.lease_id);
+    eng.unrest(UnrestRequest {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        model_scope: None,
+        permanent_only: false,
+    });
 
     let r5 = eng
         .acquire(base_req(
@@ -4431,19 +4470,32 @@ async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_and_clears_o
     );
     release_ok(&eng, &t5_verify.lease_id);
 
-    // Turn 6: ungated capacity spill off vm1 & vm3 onto vm2 re-pins s_home to vm2 and clears stand_in_node (was vm3)
-    let hold_vm1 = eng
-        .acquire(base_req(
-            "hold_vm1",
-            "pool_standin",
-            "claude-sonnet-4",
-            ModelFamily::Claude,
-            "s_occupy_vm1",
-            None,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(hold_vm1.selected_node.node_key, "claude_vm:vm1");
+    // Turn 6: ungated spill due to home node cooldown migrates pinned_node to vm2 and clears stand_in_node (was vm3)
+    let mut cd_vm1_req = base_req(
+        "cd_vm1",
+        "pool_standin",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_cd_vm1",
+        None,
+    );
+    cd_vm1_req.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let cd_vm1 = eng.acquire(cd_vm1_req).await.unwrap();
+    assert_eq!(cd_vm1.selected_node.node_key, "claude_vm:vm1");
+    eng.release(ReleaseRequest {
+        lease_id: cd_vm1.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        error_signature: None,
+        error_message: Some("rate limited".to_owned()),
+        retry_after_sec: Some(60),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+        exit_id: None,
+    });
     let mut hold_vm3_t6_req = base_req(
         "hold_vm3_t6",
         "pool_standin",
@@ -4473,7 +4525,11 @@ async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_and_clears_o
         lease_id: t6.lease_id.clone(),
     });
     release_ok(&eng, &t6.lease_id);
-    release_ok(&eng, &hold_vm1.lease_id);
+    eng.unrest(UnrestRequest {
+        node_key: CompactString::const_new("claude_vm:vm1"),
+        model_scope: None,
+        permanent_only: false,
+    });
     release_ok(&eng, &hold_vm3_t6.lease_id);
 
     let sticks_after_t6 = eng.query_sticky(&StickyQuery {
@@ -4964,4 +5020,710 @@ async fn stand_in_node_counts_as_occupied_for_unbound_idle_first_while_exempting
         Some(AffinityWhy::TierRanked)
     );
     release_ok(&eng, &u_after_ttl.lease_id);
+}
+
+#[tokio::test]
+async fn sticky_session_disconnects_when_node_becomes_unschedulable_disabled_or_fallback_dies() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let primary_pool = PoolConfig {
+        id: CompactString::const_new("pool_primary"),
+        intra_tier_strategy: IntraTierStrategy::CacheFirst,
+        session_sticky_enabled: true,
+        machine_sticky_enabled: true,
+        fallback_pool_id: Some(CompactString::const_new("pool_fallback")),
+        members: vec![
+            member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0),
+            member_cfg("claude_vm:vm2", NodeType::ClaudeVm, "vm2", 1),
+        ],
+        ..Default::default()
+    };
+    let fallback_pool = PoolConfig {
+        id: CompactString::const_new("pool_fallback"),
+        intra_tier_strategy: IntraTierStrategy::CacheFirst,
+        session_sticky_enabled: true,
+        machine_sticky_enabled: true,
+        members: vec![member_cfg("claude_vm:fb1", NodeType::ClaudeVm, "fb1", 0)],
+        ..Default::default()
+    };
+    let base_nodes = vec![
+        node_cfg(
+            "claude_vm:vm1",
+            NodeType::ClaudeVm,
+            "vm1",
+            Provider::Anthropic,
+            9,
+            2,
+            4,
+        ),
+        node_cfg(
+            "claude_vm:vm2",
+            NodeType::ClaudeVm,
+            "vm2",
+            Provider::Anthropic,
+            8,
+            2,
+            4,
+        ),
+        node_cfg(
+            "claude_vm:fb1",
+            NodeType::ClaudeVm,
+            "fb1",
+            Provider::Anthropic,
+            7,
+            2,
+            4,
+        ),
+    ];
+
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![primary_pool.clone(), fallback_pool.clone()],
+            nodes: base_nodes.clone(),
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![StickyBindingDto {
+            scope_kind: StickyScopeKind::Session,
+            pool_id: CompactString::const_new("pool_primary"),
+            model_family: ModelFamily::Claude,
+            identity_id: CompactString::const_new("s_hydrated_dead"),
+            node_key: CompactString::const_new("claude_vm:vm2"),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::const_new("vm2"),
+            machine_id: None,
+            stood_in: false,
+            bound_at_ms: scheduler_core::now_ms(),
+            last_seen_ms: scheduler_core::now_ms(),
+            expires_at_ms: scheduler_core::now_ms() + 60_000,
+            hits: 1,
+            generation: 1,
+        }],
+        active_penalties: vec![],
+        initial_telemetry: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm2"),
+            schedulable: Some(false),
+            unschedulable_reason: Some(Some(CompactString::const_new("bootstrap_unschedulable"))),
+            ..Default::default()
+        }],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+
+    // 0. Bootstrap immediately evicts hydrated sticky pointing to an already-unschedulable node.
+    assert_eq!(
+        eng.query_sticky(&StickyQuery {
+            session_id: Some(CompactString::const_new("s_hydrated_dead")),
+            record_reset: Some(false),
+            ..Default::default()
+        })
+        .total,
+        0,
+        "hydrated sticky targeting unschedulable node must be evicted on bootstrap"
+    );
+
+    // Restore vm2 to schedulable for Scenarios A-D.
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm2"),
+            schedulable: Some(true),
+            unschedulable_reason: Some(None),
+            ..Default::default()
+        }],
+    });
+
+    // 1. Bind session s1 + machine m1 to tier-9 vm1.
+    let mut r1 = base_req(
+        "r1",
+        "pool_primary",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s1",
+        Some("m1"),
+    );
+    r1.session_affinity_first = false;
+    r1.api_key_scope.allowed_pool_ids = vec![
+        CompactString::const_new("pool_primary"),
+        CompactString::const_new("pool_fallback"),
+    ];
+    let l1 = eng.acquire(r1).await.unwrap();
+    assert_eq!(l1.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: l1.lease_id.clone(),
+    });
+    release_ok(&eng, &l1.lease_id);
+
+    // 2. Telemetry marks vm1 unschedulable -> sticky session & machine home disconnect immediately.
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            schedulable: Some(false),
+            unschedulable_reason: Some(Some(CompactString::const_new("manual_off"))),
+            ..Default::default()
+        }],
+    });
+    assert_eq!(
+        eng.query_sticky(&StickyQuery {
+            node_key: Some(CompactString::const_new("claude_vm:vm1")),
+            record_reset: Some(false),
+            ..Default::default()
+        })
+        .total,
+        0,
+        "telemetry schedulable=false must evict all session & machine sticks on vm1"
+    );
+
+    // Next turn (even with session_affinity_first=false!) must re-pin to vm2, not keep dead vm1.
+    let mut r2 = base_req(
+        "r2",
+        "pool_primary",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s1",
+        Some("m1"),
+    );
+    r2.session_affinity_first = false;
+    let l2 = eng.acquire(r2).await.unwrap();
+    assert_eq!(l2.selected_node.node_key, "claude_vm:vm2");
+    assert!(!l2.keep_session_pin);
+    eng.commit(CommitRequest {
+        lease_id: l2.lease_id.clone(),
+    });
+    release_ok(&eng, &l2.lease_id);
+
+    // Even if vm1 recovers later, s1 is now cleanly bound to vm2.
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            schedulable: Some(true),
+            unschedulable_reason: Some(None),
+            ..Default::default()
+        }],
+    });
+    let sticks_s1 = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s1")),
+        record_reset: Some(false),
+        ..Default::default()
+    });
+    assert_eq!(sticks_s1.bindings.len(), 1);
+    assert_eq!(sticks_s1.bindings[0].node_key, "claude_vm:vm2");
+
+    // 3. sync_config disables vm2 -> sticky binding on vm2 is evicted immediately.
+    let mut nodes_v2 = base_nodes.clone();
+    nodes_v2[1].enabled = false;
+    eng.sync_config(ConfigSyncRequest {
+        config_version: 2,
+        config_snapshot: ConfigSnapshot {
+            config_version: 2,
+            pools: vec![primary_pool.clone(), fallback_pool.clone()],
+            nodes: nodes_v2,
+            ..Default::default()
+        },
+    });
+    assert_eq!(
+        eng.query_sticky(&StickyQuery {
+            node_key: Some(CompactString::const_new("claude_vm:vm2")),
+            record_reset: Some(false),
+            ..Default::default()
+        })
+        .total,
+        0,
+        "sync_config node.enabled=false must evict sticky bindings on vm2"
+    );
+
+    // Re-enable vm2 for stand-in & fallback tests.
+    eng.sync_config(ConfigSyncRequest {
+        config_version: 3,
+        config_snapshot: ConfigSnapshot {
+            config_version: 3,
+            pools: vec![primary_pool.clone(), fallback_pool.clone()],
+            nodes: base_nodes.clone(),
+            ..Default::default()
+        },
+    });
+
+    // 4. Stand-in node going unschedulable clears stand_in_node WITHOUT disconnecting healthy home pin.
+    let l_si1 = eng
+        .acquire(base_req(
+            "si1",
+            "pool_primary",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_si",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(l_si1.selected_node.node_key, "claude_vm:vm1");
+    eng.commit(CommitRequest {
+        lease_id: l_si1.lease_id.clone(),
+    });
+    release_ok(&eng, &l_si1.lease_id);
+
+    let mut r_si2 = base_req(
+        "si2",
+        "pool_primary",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_si",
+        None,
+    );
+    r_si2.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm2")];
+    r_si2.keep_pin_on_model_gate = true;
+    r_si2.model_gated_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let l_si2 = eng.acquire(r_si2).await.unwrap();
+    assert_eq!(l_si2.selected_node.node_key, "claude_vm:vm2");
+    eng.commit(CommitRequest {
+        lease_id: l_si2.lease_id.clone(),
+    });
+    release_ok(&eng, &l_si2.lease_id);
+
+    // Mark stand-in vm2 unschedulable: s_si home pin on vm1 MUST remain intact while stand_in is cleared.
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm2"),
+            schedulable: Some(false),
+            unschedulable_reason: Some(Some(CompactString::const_new("standin_off"))),
+            ..Default::default()
+        }],
+    });
+    let si_sticks = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("s_si")),
+        record_reset: Some(false),
+        ..Default::default()
+    });
+    assert_eq!(si_sticks.bindings.len(), 1);
+    assert_eq!(si_sticks.bindings[0].node_key, "claude_vm:vm1");
+    // Re-enabling vm2 proves stand_in_node was cleared (model-gated pick uses TierRanked, not SessionStandInHit).
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm2"),
+            schedulable: Some(true),
+            unschedulable_reason: Some(None),
+            ..Default::default()
+        }],
+    });
+    let mut r_si3 = base_req(
+        "si3",
+        "pool_primary",
+        "claude-opus-4-6",
+        ModelFamily::Claude,
+        "s_si",
+        None,
+    );
+    r_si3.api_key_scope.allowed_node_keys = vec![CompactString::const_new("claude_vm:vm2")];
+    r_si3.keep_pin_on_model_gate = true;
+    r_si3.model_gated_node_keys = vec![CompactString::const_new("claude_vm:vm1")];
+    let l_si3 = eng.acquire(r_si3).await.unwrap();
+    assert_eq!(l_si3.selected_node.node_key, "claude_vm:vm2");
+    assert_eq!(l_si3.explain.affinity.why, Some(AffinityWhy::TierRanked));
+    release_ok(&eng, &l_si3.lease_id);
+    // Mark vm2 unschedulable again for fallback scenario below.
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm2"),
+            schedulable: Some(false),
+            ..Default::default()
+        }],
+    });
+
+    // 5. Fallback pool sticky disconnects and returns to healthy start_pool when fallback node goes unschedulable.
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            schedulable: Some(false),
+            ..Default::default()
+        }],
+    });
+    let mut r_fb1 = base_req(
+        "fb1",
+        "pool_primary",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_fb",
+        None,
+    );
+    r_fb1.api_key_scope.allowed_pool_ids = vec![
+        CompactString::const_new("pool_primary"),
+        CompactString::const_new("pool_fallback"),
+    ];
+    let l_fb1 = eng.acquire(r_fb1).await.unwrap();
+    assert_eq!(l_fb1.resolved_pool_id, "pool_fallback");
+    assert_eq!(l_fb1.selected_node.node_key, "claude_vm:fb1");
+    eng.commit(CommitRequest {
+        lease_id: l_fb1.lease_id.clone(),
+    });
+    release_ok(&eng, &l_fb1.lease_id);
+
+    // Primary vm1 recovers; fallback fb1 becomes unschedulable -> s_fb must return to pool_primary (vm1).
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm1"),
+                schedulable: Some(true),
+                unschedulable_reason: Some(None),
+                ..Default::default()
+            },
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:fb1"),
+                schedulable: Some(false),
+                unschedulable_reason: Some(Some(CompactString::const_new("fb_off"))),
+                ..Default::default()
+            },
+        ],
+    });
+    let mut r_fb2 = base_req(
+        "fb2",
+        "pool_primary",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_fb",
+        None,
+    );
+    r_fb2.api_key_scope.allowed_pool_ids = vec![
+        CompactString::const_new("pool_primary"),
+        CompactString::const_new("pool_fallback"),
+    ];
+    let l_fb2 = eng.acquire(r_fb2).await.unwrap();
+    assert_eq!(l_fb2.resolved_pool_id, "pool_primary");
+    assert_eq!(l_fb2.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &l_fb2.lease_id);
+}
+
+#[tokio::test]
+async fn legacy_session_id_dual_read_migrates_sticky_to_v2_and_derived_skip_gate_keeps_cache_first_l1()
+ {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let pool = PoolConfig {
+        id: CompactString::const_new("pool_gem"),
+        intra_tier_strategy: IntraTierStrategy::CacheFirst,
+        session_sticky_enabled: true,
+        unbound_idle_first_window_seconds: 60,
+        members: vec![
+            member_cfg("gemini_env:g1", NodeType::GeminiEnv, "g1", 1),
+            member_cfg("gemini_env:g2", NodeType::GeminiEnv, "g2", 2),
+        ],
+        ..Default::default()
+    };
+    let nodes = vec![
+        node_cfg(
+            "gemini_env:g1",
+            NodeType::GeminiEnv,
+            "g1",
+            Provider::Google,
+            8,
+            4,
+            8,
+        ),
+        node_cfg(
+            "gemini_env:g2",
+            NodeType::GeminiEnv,
+            "g2",
+            Provider::Google,
+            8,
+            4,
+            8,
+        ),
+    ];
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![pool],
+            nodes,
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+
+    // 1. Seed a v1 sticky binding on g2 (order 2, whereas g1 is order 1).
+    let mut r_v1 = base_req(
+        "req-v1",
+        "pool_gem",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-v1-legacy",
+        None,
+    );
+    r_v1.protocol = CompactString::const_new("gemini");
+    r_v1.exclude_nodes = vec![CompactString::const_new("gemini_env:g1")];
+    r_v1.session_id_source = Some(CompactString::const_new("derived_multi_turn"));
+    let l_v1 = eng.acquire(r_v1).await.unwrap();
+    assert_eq!(l_v1.selected_node.node_key, "gemini_env:g2");
+    eng.commit(CommitRequest {
+        lease_id: l_v1.lease_id.clone(),
+    });
+    release_ok(&eng, &l_v1.lease_id);
+
+    // 2. Upgraded v2 request passes `legacy_session_id = Some("sess-v1-legacy")` without pin:
+    //    must read-fallback onto g2 (not cold-start on g1) and migrate sticky to `sess-v2-new`.
+    let mut r_v2 = base_req(
+        "req-v2",
+        "pool_gem",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-v2-new",
+        None,
+    );
+    r_v2.protocol = CompactString::const_new("gemini");
+    r_v2.legacy_session_id = Some(CompactString::const_new("sess-v1-legacy"));
+    r_v2.session_id_source = Some(CompactString::const_new("derived_multi_turn"));
+    r_v2.skip_session_gate = true;
+    let l_v2 = eng.acquire(r_v2).await.unwrap();
+    assert_eq!(
+        l_v2.selected_node.node_key, "gemini_env:g2",
+        "v2 request must inherit existing v1 sticky node via legacy_session_id fallback"
+    );
+    assert_eq!(
+        l_v2.prior_node_key.as_deref(),
+        Some("gemini_env:g2"),
+        "v1->v2 migration must preserve prior_node_key"
+    );
+    assert!(!l_v2.stood_in);
+    assert!(l_v2.sticky_generation >= l_v1.sticky_generation);
+    eng.commit(CommitRequest {
+        lease_id: l_v2.lease_id.clone(),
+    });
+    release_ok(&eng, &l_v2.lease_id);
+
+    let v2_sticks = eng.query_sticky(&StickyQuery {
+        scope_kind: Some(StickyScopeKind::Session),
+        session_id: Some(CompactString::const_new("sess-v2-new")),
+        record_reset: Some(false),
+        ..Default::default()
+    });
+    assert_eq!(v2_sticks.bindings.len(), 1);
+    assert_eq!(v2_sticks.bindings[0].node_key, "gemini_env:g2");
+
+    // 3. Occupy g2 with a foreign session within `unbound_idle_first_window_seconds` while g1 stays idle.
+    let mut r_foreign = base_req(
+        "req-foreign",
+        "pool_gem",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-foreign-other",
+        None,
+    );
+    r_foreign.protocol = CompactString::const_new("gemini");
+    r_foreign.exclude_nodes = vec![CompactString::const_new("gemini_env:g1")];
+    let l_foreign = eng.acquire(r_foreign).await.unwrap();
+    assert_eq!(l_foreign.selected_node.node_key, "gemini_env:g2");
+    eng.commit(CommitRequest {
+        lease_id: l_foreign.lease_id.clone(),
+    });
+
+    // 4. Two concurrent `derived_multi_turn` requests for `sess-v2-new` with `skip_session_gate = true`
+    //    must BOTH hit Stage 1 L1 sticky on g2 (NOT UnboundSkipOccupied to idle g1) AND run concurrently
+    //    without blocking on SessionGate FIFO.
+    let mut r_conc_a = base_req(
+        "req-conc-a",
+        "pool_gem",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-v2-new",
+        None,
+    );
+    r_conc_a.protocol = CompactString::const_new("gemini");
+    r_conc_a.session_id_source = Some(CompactString::const_new("derived_multi_turn"));
+    r_conc_a.skip_session_gate = true;
+    let l_conc_a = eng.acquire(r_conc_a).await.unwrap();
+    assert_eq!(
+        l_conc_a.selected_node.node_key, "gemini_env:g2",
+        "derived skip_session_gate must preserve Stage 1 L1 sticky under CacheFirst occupancy"
+    );
+
+    let mut r_conc_b = base_req(
+        "req-conc-b",
+        "pool_gem",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-v2-new",
+        None,
+    );
+    r_conc_b.protocol = CompactString::const_new("gemini");
+    r_conc_b.session_id_source = Some(CompactString::const_new("derived_multi_turn"));
+    r_conc_b.skip_session_gate = true;
+    let l_conc_b = tokio::time::timeout(Duration::from_millis(500), eng.acquire(r_conc_b))
+        .await
+        .expect("derived skip_session_gate must not block behind FIFO SessionGate")
+        .unwrap();
+    assert_eq!(l_conc_b.selected_node.node_key, "gemini_env:g2");
+
+    release_ok(&eng, &l_conc_b.lease_id);
+    release_ok(&eng, &l_conc_a.lease_id);
+    release_ok(&eng, &l_foreign.lease_id);
+}
+
+#[tokio::test]
+async fn builtin_virtual_pool_empty_members_returns_retryable_503_and_recovers_after_sync() {
+    let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let mk_virtual_gemini = |members: Vec<PoolMemberConfig>| PoolConfig {
+        id: CompactString::const_new("__virtual_gemini__"),
+        name: "Virtual Legacy Gemini".into(),
+        provider_scope: ProviderScope::Google,
+        enabled: true,
+        queue_wait_ms: 500,
+        queue_max: 8,
+        session_sticky_enabled: true,
+        session_ttl_seconds: 1800,
+        system_prompt_mode: SystemPromptMode::Passthrough,
+        members,
+        ..Default::default()
+    };
+    let custom_empty_pool = PoolConfig {
+        id: CompactString::const_new("pool_custom_empty"),
+        members: vec![],
+        ..Default::default()
+    };
+
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            pools: vec![mk_virtual_gemini(vec![]), custom_empty_pool.clone()],
+            nodes: vec![],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+    });
+
+    // 1. Authorized request to empty built-in __virtual_gemini__ returns retryable 503 PoolExhausted
+    //    (NOT non-retryable 403 PoolUnavailable) and fails fast without blocking in PoolAdmissionQueue.
+    let mut r_virt = base_req(
+        "req-virt-empty",
+        "__virtual_gemini__",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-virt-1",
+        None,
+    );
+    r_virt.protocol = CompactString::const_new("google");
+    let t0 = std::time::Instant::now();
+    let err = eng.acquire(r_virt).await.err().unwrap();
+    assert_eq!(err.code(), ErrorCode::PoolExhausted);
+    assert_eq!(err.http_status_code(), 503);
+    assert!(err.retry_after_sec().unwrap_or(0) >= 1);
+    assert!(
+        t0.elapsed() < Duration::from_millis(250),
+        "empty virtual pool must fail fast with 503 instead of stalling in PoolAdmissionQueue"
+    );
+
+    // 2. Unauthorized StrictPool caller hitting empty __virtual_gemini__ still gets 403 PoolForbidden.
+    let mut r_unauth = base_req(
+        "req-virt-unauth",
+        "__virtual_gemini__",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-virt-unauth",
+        None,
+    );
+    r_unauth.protocol = CompactString::const_new("google");
+    r_unauth.api_key_scope.default_pool_id = None;
+    r_unauth.api_key_scope.allowed_pool_ids = vec![CompactString::const_new("other_pool")];
+    let err_unauth = eng.acquire(r_unauth).await.err().unwrap();
+    assert_eq!(err_unauth.code(), ErrorCode::PoolForbidden);
+    assert_eq!(err_unauth.http_status_code(), 403);
+
+    // 3. Explicit custom empty pool preserves 403 PoolUnavailable contract.
+    let err_custom = eng
+        .acquire(base_req(
+            "req-custom-empty",
+            "pool_custom_empty",
+            "m",
+            ModelFamily::Claude,
+            "sess-c1",
+            None,
+        ))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err_custom.code(), ErrorCode::PoolUnavailable);
+    assert_eq!(err_custom.http_status_code(), 403);
+
+    // 4. After sync_config populates an enabled gemini_env member, scheduling and PoolAdmissionQueue both work.
+    let g1 = node_cfg(
+        "gemini_env:g1",
+        NodeType::GeminiEnv,
+        "g1",
+        Provider::Google,
+        5,
+        1,
+        1,
+    );
+    eng.sync_config(ConfigSyncRequest {
+        config_version: 2,
+        config_snapshot: ConfigSnapshot {
+            config_version: 2,
+            pools: vec![
+                mk_virtual_gemini(vec![member_cfg(
+                    "gemini_env:g1",
+                    NodeType::GeminiEnv,
+                    "g1",
+                    0,
+                )]),
+                custom_empty_pool,
+            ],
+            nodes: vec![g1],
+            ..Default::default()
+        },
+    });
+
+    let mut r_ok1 = base_req(
+        "req-virt-ok1",
+        "__virtual_gemini__",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-q1",
+        None,
+    );
+    r_ok1.protocol = CompactString::const_new("google");
+    let l1 = eng.acquire(r_ok1).await.unwrap();
+    assert_eq!(l1.selected_node.node_key, "gemini_env:g1");
+
+    // Second concurrent request queues in PoolAdmissionQueue and wakes when l1 releases.
+    let eng2 = Arc::clone(&eng);
+    let mut r_ok2 = base_req(
+        "req-virt-ok2",
+        "__virtual_gemini__",
+        "gemini-2.5-pro",
+        ModelFamily::Gemini,
+        "sess-q2",
+        None,
+    );
+    r_ok2.protocol = CompactString::const_new("google");
+    let waiter = tokio::spawn(async move { eng2.acquire(r_ok2).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    release_ok(&eng, &l1.lease_id);
+
+    let l2 = tokio::time::timeout(Duration::from_millis(500), waiter)
+        .await
+        .expect("queued request must wake from PoolAdmissionQueue")
+        .unwrap()
+        .unwrap();
+    assert_eq!(l2.selected_node.node_key, "gemini_env:g1");
+    release_ok(&eng, &l2.lease_id);
 }

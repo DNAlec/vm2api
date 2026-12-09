@@ -27,6 +27,7 @@ NL='
 '
 ROOT_REAL=$(pwd -P)
 COMPOSE_ARGS=''
+COMPOSE_FILE_LIST=''
 ENV_DEST="$ROOT/.env"
 EXPLICIT_ENV_FILES=''
 PRIOR_ENV_ARGS=''
@@ -63,6 +64,7 @@ HAS_BUILD=no
 for file do
   case "$file" in *"$NL"*) exit 1 ;; esac
   COMPOSE_ARGS="$COMPOSE_ARGS${NL}-f${NL}$file"
+  COMPOSE_FILE_LIST="${COMPOSE_FILE_LIST:+$COMPOSE_FILE_LIST:}$file"
   case "$file" in
     "$ROOT/docker-compose.arm64.yml"|docker-compose.arm64.yml) HAS_ARM64=yes ;;
     "$ROOT/docker-compose.build.yml"|docker-compose.build.yml) HAS_BUILD=yes ;;
@@ -475,6 +477,126 @@ probe() {
   ' "$@"
 }
 
+source_staged_checkout_safe() (
+  staged=$(mktemp) || return 1
+  trap 'rm -f "$staged"' EXIT
+  git diff --cached --name-only --no-renames -z "$1" -- > "$staged" || return 1
+  [ ! -s "$staged" ] || xargs -0 git --literal-pathspecs diff --quiet "$1" "$2" -- < "$staged"
+)
+
+source_environment_checkout_safe() (
+  # Check every link, including links in directory targets, before checkout.
+  # The helper can only replay paths available through its project mount.
+  dir=$(pwd -P); base=$dir; rest=.env; hops=0
+  while [ -n "$rest" ]; do
+    part=${rest%%/*}
+    if [ "$part" = "$rest" ]; then rest=''; else rest=${rest#*/}; fi
+    case "$part" in
+      ''|.) continue ;;
+      ..) [ "$dir" != "$base" ] || return 1; dir=${dir%/*}; continue ;;
+    esac
+    entry="$dir/$part"
+    if [ -L "$entry" ]; then
+      git --literal-pathspecs diff --quiet "$1" "$2" -- "$entry" || return 1
+      hops=$((hops+1)); [ "$hops" -le 40 ] || return 1
+      link=$(readlink -- "$entry" && printf '.') || return 1
+      link=${link%?}
+      link=${link%?}
+      case "$link" in
+        "$base"/*) dir=$base; link=${link#"$base"/} ;;
+        "$base") dir=$base; link=. ;;
+        /*) return 1 ;;
+      esac
+      rest="$link${rest:+/$rest}"
+    elif [ -n "$rest" ]; then
+      target=$(git --literal-pathspecs ls-tree "$2" -- "$entry") || return 1
+      case "$target" in ''|'040000 '*) ;; *) return 1 ;; esac
+      dir=$entry
+    else
+      git --literal-pathspecs diff --quiet "$1" "$2" -- "$entry" || return 1
+    fi
+  done
+)
+
+# Tracked defaults that the panel rewrites at runtime. A plain checkout refuses to switch when the
+# operator edited one of them and the release changed it too, so set the edit aside, let the checkout
+# take the release version, then put the edit back (the loader merges new defaults over it).
+OPERATOR_CONFIG_FILES='src/config/routing.json src/config/intercept-rules.json src/config/distill-rules.json'
+
+operator_config_set_aside() {
+  for f in $OPERATOR_CONFIG_FILES; do
+    [ -f "$f" ] && ! git diff --quiet -- "$f" && git diff --cached --quiet -- "$f" &&
+      ! git diff --quiet "$1" "$2" -- "$f" || continue
+    mkdir -p "$SOURCE_SNAPSHOT/operator-config/${f%/*}" &&
+      cp -p "$f" "$SOURCE_SNAPSHOT/operator-config/$f" &&
+      git checkout -- "$f" || return 1
+  done
+}
+
+operator_config_put_back() {
+  for f in $OPERATOR_CONFIG_FILES; do
+    [ -f "$SOURCE_SNAPSHOT/operator-config/$f" ] || continue
+    cp -p "$SOURCE_SNAPSHOT/operator-config/$f" "$f" || return 1
+    echo "Kept the operator-modified $f; the release also changed it." >&2
+  done
+}
+
+operator_config_reset_to_index() {
+  for f in $OPERATOR_CONFIG_FILES; do
+    [ -f "$SOURCE_SNAPSHOT/operator-config/$f" ] || continue
+    git checkout -- "$f" || return 1
+  done
+}
+
+finish_source_upgrade() {
+  status=$?
+  trap - EXIT
+  restored=yes
+  running_id=''
+  if [ "$status" -ne 0 ] && [ "$SOURCE_SWITCHED" = yes ] && [ "$RECREATE_ATTEMPTED" = yes ]; then
+    running_id=$(docker inspect --format '{{.Id}}' "$CONTAINER" 2>/dev/null || true)
+  fi
+  if [ "$status" -ne 0 ] && [ "$SOURCE_SWITCHED" = yes ] && [ "$RECREATE_ATTEMPTED" = no ]; then
+    if [ "$(git rev-parse HEAD)" != "$SOURCE_TARGET" ] ||
+       ! source_staged_checkout_safe "$SOURCE_TARGET" "$SOURCE_HEAD" ||
+       ! source_environment_checkout_safe "$SOURCE_TARGET" "$SOURCE_HEAD"; then
+      restored=no
+    else
+      operator_config_reset_to_index || restored=no
+      if [ "$restored" = no ]; then :
+      elif [ -n "$SOURCE_BRANCH" ]; then
+        [ "$(git rev-parse "refs/heads/$SOURCE_BRANCH")" = "$SOURCE_HEAD" ] &&
+          git checkout --no-overwrite-ignore "$SOURCE_BRANCH" || restored=no
+      else
+        git checkout --no-overwrite-ignore --detach "$SOURCE_HEAD" || restored=no
+      fi
+    fi
+    if [ "$restored" = yes ]; then
+      operator_config_put_back || restored=no
+    fi
+    if [ "$restored" = yes ]; then echo 'Restored the previous source checkout and .env.' >&2
+    else echo "Could not safely restore source; preserved snapshot: $SOURCE_SNAPSHOT" >&2; fi
+  fi
+  if [ "$status" -ne 0 ] && [ "$SOURCE_SWITCHED" = yes ] &&
+     { [ "$RECREATE_ATTEMPTED" = no ] || [ "$running_id" = "$PREVIOUS_ID" ]; }; then
+    if [ -f "$SOURCE_SNAPSHOT/env" ]; then cp -p "$SOURCE_SNAPSHOT/env" .env || restored=no
+    else rm -f .env || restored=no; fi
+  fi
+  if [ "$status" -ne 0 ] && [ "$SOURCE_SWITCHED" = no ]; then
+    operator_config_put_back || restored=no
+  fi
+  if [ -n "$SQLITE_ENV_BACKUP" ]; then
+    if [ "$status" -ne 0 ] && [ "$RECREATE_ATTEMPTED" = yes ] &&
+       { [ -z "$running_id" ] || [ "$running_id" != "$PREVIOUS_ID" ]; }; then
+      echo "SQLite protection remains in the environment because container replacement may have occurred." >&2
+    else
+      rm -f "$SQLITE_ENV_BACKUP"
+    fi
+  fi
+  [ "$restored" != yes ] || rm -rf "$SOURCE_SNAPSHOT"
+  exit "$status"
+}
+
 # Let the update request return before replacing its own HTTP server.
 sleep 2
 BASELINE=$(probe snapshot "$TAG")
@@ -485,7 +607,6 @@ SQLITE_ENV_EXISTED=no
 SOURCE_SWITCHED=no
 RECREATE_ATTEMPTED=no
 trap finish_upgrade_on_failure EXIT
-
 if [ -e .git ]; then
   if [ "$ARCH" = arm64 ]; then
     [ "$HAS_ARM64" = yes ] || { echo 'ARM64 source install lacks docker-compose.arm64.yml' >&2; exit 1; }
@@ -495,33 +616,46 @@ if [ -e .git ]; then
   git config --global --add safe.directory "$ROOT"
   SOURCE_HEAD=$(git rev-parse --verify HEAD)
   SOURCE_BRANCH=$(git symbolic-ref -q --short HEAD || true)
-  # Resolve the requested repository without replacing a same-named local tag.
-  git fetch --no-tags "https://github.com/$RELEASE_REPO.git" "refs/tags/$TAG"
+  SOURCE_SWITCHED=no
+  RECREATE_ATTEMPTED=no
+  SOURCE_SNAPSHOT=$(mktemp -d)
+  trap finish_source_upgrade EXIT
+  if [ -e .env ] || [ -L .env ]; then
+    [ -f .env ] && cp -pL .env "$SOURCE_SNAPSHOT/env" || exit 1
+  fi
+  # Resolve the requested upstream tag without replacing same-named local tags.
+  # Use the install's own remote (mirrors and forks); fall back to the official repository only without one.
+  SOURCE_REMOTE=$(git remote get-url origin 2>/dev/null || true)
+  [ -n "$SOURCE_REMOTE" ] || SOURCE_REMOTE=https://github.com/dofastted/vm2api.git
+  git fetch --no-tags "$SOURCE_REMOTE" "refs/tags/$TAG"
   SOURCE_TARGET=$(git rev-parse --verify 'FETCH_HEAD^{commit}')
-  # Release protocol tables must match the code. Do not discard any edits.
   if ! git diff --quiet -- src/config/claude-code-spec.json src/config/agy-acp-spec.json ||
      ! git diff --cached --quiet -- src/config/claude-code-spec.json src/config/agy-acp-spec.json; then
     echo 'Release protocol specs have local changes; reconcile them before upgrading.' >&2
     exit 1
   fi
-  # Git carries non-conflicting local edits and refuses to overwrite conflicting
-  # ones. Copying all of src/config would undo upstream changes to clean files.
-  staged_checkout_is_safe "$SOURCE_HEAD" "$SOURCE_TARGET" || { echo 'The target release changes staged paths; reconcile the index before upgrading.' >&2; exit 1; }
-  environment_checkout_is_safe || { echo 'The release changes an active Compose environment file; reconcile it on the host before upgrading.' >&2; exit 1; }
+  source_staged_checkout_safe "$SOURCE_HEAD" "$SOURCE_TARGET" || { echo 'The target changes staged paths; reconcile the index before upgrading.' >&2; exit 1; }
+  source_environment_checkout_safe "$SOURCE_HEAD" "$SOURCE_TARGET" || { echo 'The target changes the active .env or its links.' >&2; exit 1; }
+  # Git carries non-conflicting operator changes. Clean defaults, including
+  # every protocol spec, must advance with the release instead of being copied back.
+  operator_config_set_aside "$SOURCE_HEAD" "$SOURCE_TARGET" || exit 1
   git checkout --no-overwrite-ignore --detach "$SOURCE_TARGET"
   SOURCE_SWITCHED=yes
-  validate_env_files || { echo 'Cannot replay the original environment after checkout.' >&2; exit 1; }
-  if [ "$ARCH" = amd64 ] && [ "$HAS_BUILD" = no ]; then
-    COMPOSE_ARGS="$COMPOSE_ARGS${NL}-f${NL}$ROOT/docker-compose.build.yml"
+  operator_config_put_back || exit 1
+  if [ "$ARCH" = amd64 ]; then
+    case ":$COMPOSE_FILE_LIST:" in
+      *":$ROOT/docker-compose.build.yml:"*) ;;
+      *)
+        COMPOSE_FILE_LIST="$COMPOSE_FILE_LIST:$ROOT/docker-compose.build.yml"
+        COMPOSE_ARGS="$COMPOSE_ARGS${NL}-f${NL}$ROOT/docker-compose.build.yml"
+        ;;
+    esac
   fi
-  check_db_upgrade  # The new release may ship a different Compose definition.
   (
-    # A few old releases excluded CHANGELOG.md from the build context. Give
-    # only this build a Dockerfile-specific ignore file; never edit .dockerignore.
     ignore=Dockerfile.dockerignore
     [ "$ARCH" != arm64 ] || ignore=deploy/Dockerfile.arm64-control.dockerignore
-    if [ -f "${ignore%.dockerignore}" ] && [ -f .dockerignore ] && grep -Fqx '*.md' .dockerignore && ! grep -Fqx '!CHANGELOG.md' .dockerignore &&
-       [ ! -e "$ignore" ] && [ ! -L "$ignore" ]; then
+    if [ -f "${ignore%.dockerignore}" ] && [ -f .dockerignore ] && grep -Fqx '*.md' .dockerignore &&
+       ! grep -Fqx '!CHANGELOG.md' .dockerignore && [ ! -e "$ignore" ] && [ ! -L "$ignore" ]; then
       (set -C; : > "$ignore") || exit 1
       trap 'rm -f -- "$ignore"' EXIT
       cat .dockerignore > "$ignore"
@@ -653,6 +787,17 @@ while [ "$attempt" -lt 45 ]; do
       persist_image_config
       printf '%s\n' "${TAG#v}" > VERSION
       trap - EXIT
+    else
+      [ -e .git ] || printf '%s\n' "${TAG#v}" > VERSION
+    fi
+    # Sync pinned crag-debian13 OS assets into host-mounted share/os/crag-debian13 (#2784).
+    if [ "$ARCH" = amd64 ] && docker exec "$CONTAINER" test -f /opt/vm2api/scripts/fetch-payload.mjs >/dev/null 2>&1; then
+      if ! docker exec "$CONTAINER" node /opt/vm2api/scripts/fetch-payload.mjs --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --check --crag-debian13 --if-pinned >/dev/null 2>&1; then
+        echo "Syncing crag-debian13 OS assets..."
+        if ! docker exec "$CONTAINER" node /opt/vm2api/scripts/fetch-payload.mjs --dest /opt/vm2api --manifest /opt/vm2api/deploy/payload.json --crag-debian13 --if-pinned; then
+          echo "WARNING: crag-debian13 OS asset sync reported an error; retry via fetch-payload.mjs --crag-debian13" >&2
+        fi
+      fi
     fi
     # Sync CRAG kernel and native Claude Code across slots (hits local cache when
     # the upgraded image already unpacked the pinned release) before fleet-services.

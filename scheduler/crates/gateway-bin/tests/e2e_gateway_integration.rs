@@ -791,6 +791,19 @@ async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invali
         .header("content-type", "application/json")
         .body(Body::from(r#"{"prefixes":["apikey:"],"reason":"e2e"}"#))
         .unwrap();
+    // Billing flushes can invalidate auth entries and the L1 TTL can expire while
+    // the database assertions run. Seed a fresh entry immediately before the UDS call.
+    wired
+        .store
+        .cache
+        .invalidate_prefixes(&["apikey:".into()], Some("e2e_setup"));
+    wired
+        .store
+        .auth
+        .authenticate_api_key(raw_key)
+        .await
+        .unwrap()
+        .expect("seeded test API key should authenticate");
     let inv_resp = sender.send_request(inv_req).await.unwrap();
     assert_eq!(inv_resp.status(), StatusCode::OK);
     let inv_json: Value =
@@ -3837,6 +3850,7 @@ async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hydration_e2e(
             protocol: CompactString::const_new("anthropic.messages"),
             machine_id: None,
             session_id: CompactString::const_new("sess_durable_42"),
+            legacy_session_id: None,
             session_id_source: None,
             parent_session_id: None,
             is_ephemeral_probe: false,
@@ -5766,6 +5780,7 @@ async fn e2e_daily_session_hydration_flush_and_sub_key_cooldown_persistence() {
             protocol: CompactString::const_new("anthropic"),
             machine_id: None,
             session_id: CompactString::const_new("sess-newly-committed"),
+            legacy_session_id: None,
             session_id_source: Some(CompactString::const_new("explicit")),
             parent_session_id: None,
             is_ephemeral_probe: false,
@@ -7587,6 +7602,23 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
             api: true,
         }),
     );
+    // Read-only `/v1/models` and `/v1/usage` must peek RPM without burning `raw_rpm1`'s 1/min slot.
+    for uri in ["/v1/models", "/v1/usage?platform=openai"] {
+        let (st_ro, _, _) = resp_json_and_status(
+            app_gem_off
+                .clone()
+                .oneshot(
+                    Request::get(uri)
+                        .header("x-api-key", raw_rpm1)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_ro, StatusCode::OK, "read-only {uri} must not burn RPM");
+    }
     let (st_gem_fb, _, v_gem_fb) = resp_json_and_status(
         app_gem_off
             .clone()
@@ -7622,6 +7654,7 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     assert_eq!(st_rpm1_ok, StatusCode::OK);
     let (st_rpm1_hit, _, v_rpm1_hit) = resp_json_and_status(
         app_gem_off
+            .clone()
             .oneshot(
                 Request::post("/v1/images/generations")
                     .header("x-api-key", raw_rpm1)
@@ -7635,6 +7668,20 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     .await;
     assert_eq!(st_rpm1_hit, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(v_rpm1_hit["error"]["code"], "api_key_rate_limit");
+    let (st_ro_capped, _, v_ro_capped) = resp_json_and_status(
+        app_gem_off
+            .oneshot(
+                Request::get("/v1/models")
+                    .header("x-api-key", raw_rpm1)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_ro_capped, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(v_ro_capped["error"]["code"], "api_key_rate_limit");
 
     // Verify usage logs written for both `codex-search` & `gemini-images`!
     wired.flush_scheduler_and_observability().await;

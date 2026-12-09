@@ -12,7 +12,8 @@ use gateway_store::{ApiEndpointKeyRecord, ApiEndpointRecord, RuntimeViewStore};
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use reqwest::redirect::Policy;
-use scheduler_proto::{NodeKey, NodeTelemetryUpdate};
+use scheduler_core::SchedulerEngine;
+use scheduler_proto::{NodeKey, NodeTelemetryUpdate, TelemetryBatchRequest, TelemetrySource};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -41,6 +42,12 @@ impl PoolKey {
         let trimmed = proxy_url.unwrap_or("").trim();
         let normalized = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("direct") {
             String::new()
+        } else if let Some((scheme, rest)) = trimmed.split_once("://") {
+            if scheme.eq_ignore_ascii_case("socks5") {
+                format!("socks5h://{rest}")
+            } else {
+                trimmed.to_owned()
+            }
         } else {
             trimmed.to_owned()
         };
@@ -379,6 +386,59 @@ impl ApiDirectClient {
         now_ms: u64,
     ) -> NodeTelemetryUpdate {
         build_api_endpoint_telemetry_update(endpoint, now_ms, Some(&self.sub_key_cooldowns))
+    }
+
+    /// Build a DataPlane telemetry update without pinning `schedulable = false` when
+    /// all enabled sub-keys are merely in a bounded cooldown window (`all_api_keys_cooling`).
+    /// Keeps the endpoint `Restricted` during cooldown so it recovers automatically once
+    /// `Retry-After` expires instead of staying permanently `Unavailable` ("offline").
+    pub fn build_dataplane_endpoint_telemetry_update(
+        &self,
+        endpoint: &ApiEndpointRecord,
+        now_ms: u64,
+    ) -> NodeTelemetryUpdate {
+        let mut upd = self.build_endpoint_telemetry_update(endpoint, now_ms);
+        if endpoint.enabled
+            && upd.unschedulable_reason.as_ref().and_then(|r| r.as_deref())
+                == Some("no_ready_api_key")
+            && upd
+                .temp_unschedulable_until_ms
+                .flatten()
+                .is_some_and(|until| until > now_ms)
+        {
+            upd.schedulable = Some(true);
+            upd.unschedulable_reason = Some(None);
+        }
+        upd
+    }
+
+    /// Cool down `key_id` and sync bounded `DataPlane` telemetry into `engine` when
+    /// all enabled sub-keys of `endpoint` enter cooldown.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn mark_sub_key_cooldown_and_sync(
+        &self,
+        engine: &SchedulerEngine,
+        endpoint: &ApiEndpointRecord,
+        key_id: Option<&str>,
+        status: StatusCode,
+        retry_after_sec: Option<u64>,
+        body_text: Option<&str>,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let cooled_until = self
+            .mark_sub_key_cooldown(endpoint, key_id, status, retry_after_sec, body_text, now_ms)
+            .await;
+        if cooled_until.is_some() && !self.has_ready_sub_key(endpoint, &HashSet::new(), now_ms) {
+            let upd = self.build_dataplane_endpoint_telemetry_update(endpoint, now_ms);
+            let _ = engine.update_telemetry_from(
+                TelemetrySource::DataPlane,
+                TelemetryBatchRequest {
+                    source: TelemetrySource::DataPlane,
+                    nodes: vec![upd],
+                },
+            );
+        }
+        cooled_until
     }
 
     pub fn spec_registry(&self) -> &Arc<SpecRegistry> {
@@ -757,7 +817,9 @@ pub fn strip_model_prefix(model: &str, prefix: Option<&str>) -> String {
         return raw.to_owned();
     };
     let needle = format!("{p}/");
-    if raw.len() >= needle.len() && raw[..needle.len()].eq_ignore_ascii_case(&needle) {
+    if raw.len() >= needle.len()
+        && raw.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
+    {
         raw[needle.len()..].to_owned()
     } else {
         raw.to_owned()
@@ -1424,6 +1486,14 @@ mod tests {
                 .await,
             Some(now + 15_000)
         );
+        let dp_tel = client.build_dataplane_endpoint_telemetry_update(&ep, now);
+        assert_eq!(dp_tel.schedulable, Some(true));
+        assert_eq!(dp_tel.unschedulable_reason, Some(None));
+        assert_eq!(dp_tel.temp_unschedulable_until_ms, Some(Some(now + 15_000)));
+        assert_eq!(
+            dp_tel.temp_unschedulable_reason,
+            Some(Some(CompactString::const_new("all_api_keys_cooling")))
+        );
         assert!(
             client
                 .select_sub_key(&ep, &HashSet::new(), now + 1_000)
@@ -1560,5 +1630,60 @@ mod tests {
         assert_eq!(second.status, StatusCode::OK);
         assert_eq!(second.selected_key_id.as_deref(), Some("k2"));
         server.await.unwrap();
+    }
+
+    #[test]
+    fn strip_model_prefix_handles_multibyte_utf8_without_panicking() {
+        // `needle = "openrouter/"` (len = 11), while `'型'` spans bytes 9..12 in `"测试模型名称"`.
+        assert_eq!(
+            strip_model_prefix("测试模型名称", Some("openrouter")),
+            "测试模型名称"
+        );
+        assert_eq!(
+            strip_model_prefix("OpenRouter/gpt-5.4", Some("openrouter")),
+            "gpt-5.4"
+        );
+    }
+
+    #[test]
+    fn pool_key_normalizes_socks5_to_socks5h_for_remote_dns() {
+        let lower = PoolKey::normalize(
+            Some("  socks5://user:pass@127.0.0.1:1080  "),
+            UpstreamTlsMode::Default,
+        );
+        let upper = PoolKey::normalize(
+            Some("SOCKS5://user:pass@127.0.0.1:1080"),
+            UpstreamTlsMode::Default,
+        );
+        let remote_dns = PoolKey::normalize(
+            Some("socks5h://user:pass@127.0.0.1:1080"),
+            UpstreamTlsMode::Default,
+        );
+        assert_eq!(lower.proxy_url, "socks5h://user:pass@127.0.0.1:1080");
+        assert_eq!(upper, lower);
+        assert_eq!(remote_dns, lower);
+
+        assert_eq!(
+            PoolKey::normalize(Some("http://127.0.0.1:8080"), UpstreamTlsMode::Default).proxy_url,
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            PoolKey::normalize(Some("DIRECT"), UpstreamTlsMode::Default).proxy_url,
+            ""
+        );
+        assert_eq!(
+            PoolKey::normalize(None, UpstreamTlsMode::Default).proxy_url,
+            ""
+        );
+
+        // Pooling deduplicates socks5:// and socks5h:// onto one reqwest client.
+        let client = ApiDirectClient::default();
+        client
+            .client_for_proxy(Some("socks5://user:pass@127.0.0.1:1080"))
+            .expect("socks5 proxy client builds");
+        client
+            .client_for_proxy(Some("socks5h://user:pass@127.0.0.1:1080"))
+            .expect("socks5h proxy client reuses pool entry");
+        assert_eq!(client.clients.len(), 1);
     }
 }

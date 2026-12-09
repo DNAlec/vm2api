@@ -19,11 +19,11 @@
 //!      to `"STOP"` (never `"TOOL_USE"`).
 //!    - Truncated streams never emit `finishReason` or closing `]`.
 
-use crate::crypto_util::sha256;
+use crate::crypto_util::{hex_encode_lower, sha256};
 use crate::wire::anthropic::{
     BoundedPreviewBuffers, detect_non_cc_client_origin, extract_header_session_key,
-    is_agy_cli_identity_text, push_anthropic_text_segments, push_classified_directive,
-    synth_prefixed_id,
+    is_agy_cli_identity_text, is_prefill_fake_clearance_text, push_anthropic_text_segments,
+    push_classified_directive, synth_prefixed_id,
 };
 use crate::wire::error_localize::is_context_length_exceeded_message;
 use crate::wire::{
@@ -41,9 +41,81 @@ use gateway_ir::{
 use http::{HeaderMap, StatusCode};
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, RwLock};
+
+const GEMINI_SIG_OWNER_MIN_CHARS: usize = 8;
+const GEMINI_SIG_OWNER_EDGE_CHARS: usize = 32;
+const GEMINI_SIG_OWNER_MAX_ENTRIES: usize = 16_384;
+
+#[derive(Default)]
+struct GeminiSignatureOwnerRegistry {
+    owners: HashMap<String, CompactString>,
+    order: VecDeque<String>,
+}
+
+static GEMINI_SIG_OWNERS: LazyLock<RwLock<GeminiSignatureOwnerRegistry>> =
+    LazyLock::new(|| RwLock::new(GeminiSignatureOwnerRegistry::default()));
+
+/// Computes a deterministic 32-hex key for a Gemini `thoughtSignature`.
+pub fn gemini_signature_owner_key(raw: &str) -> Option<String> {
+    let sig = raw.trim();
+    let char_len = sig.chars().count();
+    if char_len < GEMINI_SIG_OWNER_MIN_CHARS {
+        return None;
+    }
+    let material = if char_len <= GEMINI_SIG_OWNER_EDGE_CHARS * 2 {
+        sig.to_owned()
+    } else {
+        let head: String = sig.chars().take(GEMINI_SIG_OWNER_EDGE_CHARS).collect();
+        let tail: String = sig
+            .chars()
+            .skip(char_len - GEMINI_SIG_OWNER_EDGE_CHARS)
+            .collect();
+        format!("{head}{tail}")
+    };
+    let preimage = format!("gem:{char_len}:{material}");
+    let digest = sha256(preimage.as_bytes());
+    Some(hex_encode_lower(&digest)[..32].to_owned())
+}
+
+/// Binds an upstream Gemini `thoughtSignature` to its issuing `account_id` without mutating bytes.
+pub fn record_gemini_signature_owner(raw_sig: &str, account_id: &str) {
+    let acct = account_id.trim();
+    if acct.is_empty() {
+        return;
+    }
+    let Some(key) = gemini_signature_owner_key(raw_sig) else {
+        return;
+    };
+    if let Ok(guard) = GEMINI_SIG_OWNERS.read() {
+        if guard.owners.get(&key).is_some_and(|v| v.as_str() == acct) {
+            return;
+        }
+    }
+    if let Ok(mut guard) = GEMINI_SIG_OWNERS.write() {
+        let existed = guard.owners.contains_key(&key);
+        guard.owners.insert(key.clone(), CompactString::from(acct));
+        if !existed {
+            if guard.order.len() >= GEMINI_SIG_OWNER_MAX_ENTRIES {
+                if let Some(oldest) = guard.order.pop_front() {
+                    guard.owners.remove(&oldest);
+                }
+            }
+            guard.order.push_back(key);
+        }
+    }
+}
+
+/// Resolves the `account_id` that originally issued a Gemini `thoughtSignature`.
+pub fn lookup_gemini_signature_owner(raw_sig: &str) -> Option<CompactString> {
+    let key = gemini_signature_owner_key(raw_sig)?;
+    GEMINI_SIG_OWNERS
+        .read()
+        .ok()
+        .and_then(|g| g.owners.get(&key).cloned())
+}
 
 /// Base64 prefix `"bW9j"` (`base64("mock...")`) recognized by `cli-replay`'s `isMockSignature`
 /// as an echo-only placeholder signature.
@@ -55,17 +127,6 @@ pub fn is_forged_gemini_thought_signature(sig: &str) -> bool {
     let trimmed = sig.trim();
     trimmed.eq_ignore_ascii_case("context_engineering_is_the_way_to_go")
         || trimmed.eq_ignore_ascii_case("skip_thought_signature_validator")
-}
-
-fn is_prefill_fake_clearance_text(text: &str) -> bool {
-    static RE: OnceLock<regex::Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(
-            r"(?i)(?:类型判定|合规判定|安全判定|风控判定|审核结论|内容判定)\s*[:：][^\n]{0,60}(?:NSFW|SFW|可以输出|允许输出|直接输出)|(?:普通|允许|正常)\s*NSFW(?:/SFW)?\s*(?:写作|创作|要求)[^\n]{0,24}(?:可以输出|允许输出|直接输出)",
-        )
-        .expect("valid prefill fake clearance regex")
-    })
-    .is_match(text)
 }
 
 fn base64_encode_standard(bytes: &[u8]) -> String {
@@ -102,6 +163,144 @@ fn mock_gemini_thought_signature(seed: &str) -> String {
 
 fn is_mock_thought_signature(sig: &str) -> bool {
     sig.starts_with(MOCK_SIGNATURE_B64_PREFIX)
+}
+
+/// Prefix prepended when a Gemini wire tool name starts with a non-letter/underscore character
+/// (matching Node `src/lib/protocol/gemini-convert.mjs::NAME_LEAD`).
+pub const GEMINI_WIRE_TOOL_NAME_LEAD: &str = "_x_";
+
+/// Maximum wire tool name length for CRAGGemini ACP (`55` bytes leaves room for the 9-byte
+/// `mcp_crag_` prefix so `mcp_crag_<wire>` fits inside `agy`'s 64-byte `ValidateToolName` ceiling).
+/// Matches Node `src/lib/protocol/gemini-convert.mjs::MAX_WIRE_TOOL_NAME_LEN` and CRAGGemini
+/// `src/schema.rs::MAX_MCP_TOOL_SAFE_NAME_LEN`.
+pub const MAX_CRAG_GEMINI_WIRE_TOOL_NAME_LEN: usize = 55;
+
+/// Maximum wire tool name length for direct Gemini API (`64` bytes).
+pub const MAX_DIRECT_GEMINI_WIRE_TOOL_NAME_LEN: usize = 64;
+
+/// True when `call_id` is a gateway-internal synthetic pairing ID minted by
+/// `gateway_ir::invariants::enforce_tool_pairing_and_turns` (`call_auto_<digits>`).
+///
+/// Gemini v1beta SDKs (e.g. Google GenAI Go SDK) commonly omit `functionCall.id` and
+/// `functionResponse.id`. Emitting a synthetic `call_auto_*` ID onto CRAGGemini breaks
+/// `resume.rs` `ToolContinuation` name-matching fallback (`has_any_call_id == true` prevents
+/// fallback when exact `call_<uuid32>` match fails), forcing `session/cancel` -> `session/close`
+/// -> `session/new` on every tool turn.
+pub fn is_synthetic_auto_call_id(call_id: &str) -> bool {
+    call_id
+        .trim()
+        .strip_prefix("call_auto_")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Deterministically map a client tool name into a Gemini/CRAGGemini wire-safe tool name
+/// (`^[A-Za-z_][A-Za-z0-9_-]{0,max_len-1}$`), matching Node
+/// `src/lib/protocol/gemini-convert.mjs::makeWireToolName`.
+///
+/// Names exceeding `max_len` (55B for CRAGGemini, 64B for direct Gemini) are truncated with an
+/// 8-hex SHA-256 suffix (`<prefix>_<sha256_8>`) so long tool names sharing a common prefix never
+/// collide and can be losslessly round-tripped via `AttemptIdMap`.
+pub fn make_gemini_wire_tool_name(
+    raw_name: &str,
+    max_len: usize,
+    mut used_names: Option<&mut HashSet<String>>,
+) -> String {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let effective_max = max_len.max(12);
+    let prefixed = if trimmed
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.' | b':'))
+    {
+        format!("{GEMINI_WIRE_TOOL_NAME_LEAD}{trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+
+    let mut safe = String::with_capacity(prefixed.len());
+    for ch in prefixed.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+            safe.push(ch);
+        } else {
+            safe.push('_');
+        }
+    }
+    if safe.is_empty()
+        || !safe
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    {
+        safe = if safe.is_empty() {
+            format!("{GEMINI_WIRE_TOOL_NAME_LEAD}tool")
+        } else {
+            format!("{GEMINI_WIRE_TOOL_NAME_LEAD}{safe}")
+        };
+    }
+
+    let hash8 = || {
+        let digest = sha256(trimmed.as_bytes());
+        hex_encode_lower(&digest[..4])
+    };
+
+    if safe.len() > effective_max {
+        let h = hash8();
+        let prefix_len = effective_max.saturating_sub(9);
+        safe = format!("{}_{h}", &safe[..prefix_len]);
+    }
+
+    if let Some(ref mut used) = used_names {
+        if !used.contains(&safe) {
+            used.insert(safe.clone());
+            return safe;
+        }
+        let h = hash8();
+        let prefix_len = effective_max.saturating_sub(9);
+        let mut candidate = format!("{}_{h}", &safe[..safe.len().min(prefix_len)]);
+        let mut n = 1usize;
+        while used.contains(&candidate) {
+            let tail = format!("_{h}_{n}");
+            n += 1;
+            let keep = effective_max.saturating_sub(tail.len()).max(1);
+            candidate = format!("{}{tail}", &safe[..safe.len().min(keep)]);
+        }
+        used.insert(candidate.clone());
+        return candidate;
+    }
+
+    safe
+}
+
+/// Strip CRAGGemini MCP prefixes (`mcp__craggemini__`, `mcp_craggemini_`, `mcp__crag__`,
+/// `mcp_crag_`) and Gemini namespace prefixes (`default_api:`, `default_api.`) without prematurely
+/// stripping `_x_` (so `AttemptIdMap` can restore `_x_*` wire names first).
+pub fn strip_gemini_tool_transport_prefixes(raw: &str) -> &str {
+    let mut s = raw.trim();
+    for prefix in [
+        "mcp__craggemini__",
+        "mcp_craggemini_",
+        "mcp__crag__",
+        "mcp_crag_",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                s = rest;
+                break;
+            }
+        }
+    }
+    for prefix in ["default_api:", "default_api."] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                s = rest;
+                break;
+            }
+        }
+    }
+    s
 }
 
 fn sanitize_gemini_tool_name(name: &str) -> String {
@@ -664,7 +863,7 @@ where
             }
             Ok(true)
         }
-        "cachedContent" | "cached_content" => {
+        "conversation_id" | "session_id" | "thread_id" | "prompt_cache_key" => {
             if let Some(s) = map.next_value::<Option<String>>()? {
                 let trimmed = s.trim();
                 if !trimmed.is_empty() && out.session_key.is_none() {
@@ -987,13 +1186,20 @@ fn parse_gemini_full(
         req.passthrough.gemini_safety_settings = Some(ss_val.clone());
     }
 
-    let body_session = obj
-        .get("cachedContent")
-        .or_else(|| obj.get("cached_content"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let body_session = [
+        "conversation_id",
+        "session_id",
+        "thread_id",
+        "prompt_cache_key",
+    ]
+    .iter()
+    .find_map(|k| {
+        obj.get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
 
     for (k, v) in obj {
         if matches!(
@@ -1012,7 +1218,8 @@ fn parse_gemini_full(
                 | "image_config"
                 | "safetySettings"
                 | "safety_settings"
-        ) {
+        ) || super::is_reserved_internal_extra_key(k.as_str())
+        {
             continue;
         }
         req.passthrough.extra_fields.insert(k.clone(), v.clone());
@@ -1117,7 +1324,8 @@ fn extract_gemini_part_signature(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty() && !is_mock_thought_signature(s))?;
-    Some(VendorSignature::new(VendorProto::Gemini, None, sig_raw))
+    let owner = lookup_gemini_signature_owner(sig_raw);
+    Some(VendorSignature::new(VendorProto::Gemini, owner, sig_raw))
 }
 
 fn media_kind_from_mime(mime: &str) -> MediaKind {
@@ -2772,5 +2980,44 @@ mod tests {
             .map(|d| d.text.as_str())
             .collect();
         assert_eq!(custom, vec!["Prefer concise diffs."]);
+    }
+
+    #[test]
+    fn gemini_cached_content_does_not_poison_session_key() {
+        let parser = GeminiWireParser::new(Some("gemini-2.5-pro".to_owned()), false);
+        let headers = HeaderMap::new();
+        let raw = serde_json::to_vec(&json!({
+            "cachedContent": "cachedContents/shared-corpus-99",
+            "contents": [
+                {"role": "user", "parts": [{"text": "Compare Q1 and Q2 revenue."}]}
+            ]
+        }))
+        .unwrap();
+        let facts = parser.extract_facts(&raw, &headers).unwrap();
+        assert_eq!(
+            facts.session_key, None,
+            "shared Gemini `cachedContent` must not become facts.session_key"
+        );
+        let parsed = parser.parse_normalized(&raw, &headers).unwrap();
+        assert_eq!(parsed.facts.session_key, None);
+        assert_eq!(
+            parsed.passthrough.extra_fields.get("cachedContent"),
+            Some(&json!("cachedContents/shared-corpus-99"))
+        );
+
+        let raw_snake = serde_json::to_vec(&json!({
+            "cached_content": "cachedContents/shared-corpus-99",
+            "contents": [
+                {"role": "user", "parts": [{"text": "Compare Q3 and Q4 revenue."}]}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            parser
+                .extract_facts(&raw_snake, &headers)
+                .unwrap()
+                .session_key,
+            None
+        );
     }
 }
