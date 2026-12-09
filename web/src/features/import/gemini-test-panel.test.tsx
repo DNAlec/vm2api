@@ -190,6 +190,13 @@ test('disables thinking effort selector for image and non-thinking 3P models', (
   const thirdPartyOnly: GeminiEnvironment = {
     ...environment,
     models: ['claude-sonnet-4-6-high'],
+    model_efforts: {
+      'ag-claude-sonnet-4-6': {
+        supported_efforts: [],
+        enabled_efforts: [],
+        default_effort: 'off',
+      },
+    },
     account: {
       state: 'ok',
       checked_at: '2026-11-24T00:00:00Z',
@@ -312,4 +319,91 @@ test('renders cleanly with mixed Gemini and Anthropic (ag- prefixed) discovered 
     </QueryClientProvider>
   )
   expect(html).toContain('>hello</textarea>')
+})
+
+function renderPolicyTestPanel(override: Partial<GeminiEnvironment>) {
+  return renderToStaticMarkup(
+    <QueryClientProvider client={new QueryClient()}>
+      <GeminiTestPanel environment={{ ...environment, ...override }} />
+    </QueryClientProvider>
+  )
+}
+
+function testStartDisabled(html: string) {
+  const start = [
+    ...html.matchAll(/<button\b([^>]*)>([\s\S]*?)<\/button>/g),
+  ].find((match) => match[2].replace(/<[^>]*>/g, '').trim() === '开始测试')
+  expect(start).toBeDefined()
+  return /(?:^|\s)disabled(?:[=\s]|$)/.test(start![1])
+}
+
+test('all disabled discoveries keep model pulling available but block test chat', () => {
+  const override = {
+    models: ['gemini-4-neon'],
+    model_enabled: { 'gemini-4-neon': false },
+  }
+  const html = renderPolicyTestPanel(override)
+  expect(testStartDisabled(html)).toBe(true)
+  expect(html).toContain('没有已启用的模型')
+  expect(html).toContain('请先调整模型策略')
+  expect(modelPullDisabled(override)).toBe(false)
+})
+
+test('default test model skips a disabled preferred Neon model', () => {
+  const html = renderPolicyTestPanel({
+    models: ['gemini-4-neon', 'gemini-3.8-flash'],
+    model_enabled: { 'gemini-4-neon': false, 'gemini-3.8-flash': true },
+  })
+  expect(html).not.toContain('gemini-4-neon')
+  expect(html).toContain('gemini-3.8-flash')
+  expect(testStartDisabled(html)).toBe(false)
+})
+
+test('test chat selects only enabled efforts even when the discovered default is disabled', () => {
+  const html = renderPolicyTestPanel({
+    models: ['gemini-4-neon'],
+    model_enabled: { 'gemini-4-neon': true },
+    model_efforts: {
+      'gemini-4-neon': {
+        supported_efforts: ['low', 'high'],
+        enabled_efforts: ['high'],
+        default_effort: 'low',
+      },
+    },
+  })
+  expect(findEffortCombobox(html).text).toContain('high（高）')
+  expect(html).not.toContain('low（低）')
+  expect(testStartDisabled(html)).toBe(false)
+})
+
+test('an explicit empty enabled effort list does not fall back to discovered efforts', () => {
+  const html = renderPolicyTestPanel({
+    models: ['gemini-4-neon'],
+    model_enabled: { 'gemini-4-neon': true },
+    model_efforts: {
+      'gemini-4-neon': {
+        supported_efforts: ['low', 'high'],
+        enabled_efforts: [],
+        default_effort: 'low',
+      },
+    },
+  })
+  expect(testStartDisabled(html)).toBe(true)
+  expect(html).toContain('没有已启用的模型')
+})
+
+test('third-party test selection reads enabled efforts by public model ID', () => {
+  const html = renderPolicyTestPanel({
+    models: ['ag-claude-sonnet-4-6'],
+    model_enabled: { 'ag-claude-sonnet-4-6': true },
+    model_efforts: {
+      'ag-claude-sonnet-4-6': {
+        supported_efforts: ['low', 'high'],
+        enabled_efforts: ['high'],
+        default_effort: 'low',
+      },
+    },
+  })
+  expect(findEffortCombobox(html).text).toContain('high（高）')
+  expect(testStartDisabled(html)).toBe(false)
 })

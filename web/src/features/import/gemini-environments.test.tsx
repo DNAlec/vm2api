@@ -1127,6 +1127,11 @@ test('EnvironmentData defensively folds Google tiered models and accepts model_e
     release_activated: true,
     environments: [
       {
+        model_enabled: {
+          'gemini-4-neon': true,
+          'gemini-3-flash': false,
+          'ag-claude-sonnet-4-6': false,
+        },
         id: 'gemini-folded',
         name: '抽象模型环境',
         proxy_id: 'px-one',
@@ -1181,7 +1186,8 @@ test('EnvironmentData defensively folds Google tiered models and accepts model_e
     </QueryClientProvider>
   )
   expect(html).toContain('Google Gemini（2）：')
-  expect(html).toContain('gemini-4-neon、gemini-3-flash')
+  expect(html).toContain('gemini-4-neon（已启用）、gemini-3-flash（已禁用）')
+  expect(html).toContain('ag-claude-sonnet-4-6（已禁用）')
   expect(html).not.toContain('gemini-4-neon-high')
   expect(html).not.toContain('gemini-3-flash-high')
   expect(html).toContain('ag-claude-sonnet-4-6')

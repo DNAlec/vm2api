@@ -300,10 +300,15 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   created_at: string | null
   updated_at: string | null
   models: string[]
+  model_enabled?: Record<string, boolean>
   models_discovered?: boolean
   model_efforts?: Record<
     string,
-    { supported_efforts: string[]; default_effort: string }
+    {
+      supported_efforts: string[]
+      enabled_efforts?: string[]
+      default_effort: string
+    }
   >
   last_inference?: GeminiInferenceStatus | null
   crag_license?: GeminiCragLicense | null
@@ -943,6 +948,9 @@ function EnvironmentData({
             ? `已发现 ${environment.models.length} 个模型`
             : '尚未拉取模型'}
         </dd>
+        <dd className='text-xs text-muted-foreground'>
+          启用状态来自模型策略，下游 Key 仍受各自模型权限限制。
+        </dd>
       </div>
       <div>
         <dt className='text-muted-foreground'>最近连通与推理</dt>
@@ -1269,12 +1277,21 @@ function EnvironmentData({
             const availability = geminiModelAvailability(environment)
             const groups = availability.groups
             if (!groups.length) return '未提供'
-            const formatItem = (item: (typeof availability.models)[number]) =>
-              item.exhausted
+            const formatItem = (item: (typeof availability.models)[number]) => {
+              const enabled = environment.model_enabled?.[item.publicId]
+              const status =
+                enabled === true
+                  ? '（已启用）'
+                  : enabled === false
+                    ? '（已禁用）'
+                    : ''
+              const label = item.exhausted
                 ? `${item.publicId}（已耗尽）`
                 : item.remainingFraction != null
                   ? `${item.publicId}（余 ${percent.format(item.remainingFraction)}）`
                   : item.publicId
+              return `${label}${status}`
+            }
             if (groups.length === 1 && groups[0].provider === 'google') {
               return groups[0].models.map(formatItem).join('、')
             }
