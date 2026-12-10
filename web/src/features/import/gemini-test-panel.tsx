@@ -60,9 +60,13 @@ function resolveModelEfforts(
   modelEfforts?: GeminiEnvironment['model_efforts']
 ): { supportedEfforts: string[]; defaultEffort: string } {
   if (!selected) return { supportedEfforts: [], defaultEffort: '' }
-  const configured = modelEfforts?.[selected]
+  const configured =
+    modelEfforts?.[selectedItem?.publicId ?? selected] ??
+    modelEfforts?.[selected]
   if (configured) {
-    const supported = sortGeminiEfforts(configured.supported_efforts ?? [])
+    const supported = sortGeminiEfforts(
+      configured.enabled_efforts ?? configured.supported_efforts ?? []
+    )
     if (!supported.length) {
       return { supportedEfforts: [], defaultEffort: '' }
     }
@@ -201,17 +205,30 @@ export function GeminiTestPanel({
   const modelError = pull.isError
     ? geminiError(pull.error, '拉取模型失败，请重试。')
     : null
-  const models =
+  const discoveredModels =
     environment.models_discovered === true &&
     modelError?.code !== 'gemini_models_empty'
       ? [...new Set(environment.models.filter(Boolean))]
       : []
   const modelGroups = groupGeminiModels(
-    models,
+    discoveredModels,
     environment.account?.model_catalog
   )
+    .map((group) => ({
+      ...group,
+      models: group.models.filter((item) => {
+        if (environment.model_enabled?.[item.publicId] === false) return false
+        const info = environment.model_efforts?.[item.publicId]
+        return !(
+          info?.supported_efforts.length && info.enabled_efforts?.length === 0
+        )
+      }),
+    }))
+    .filter((group) => group.models.length > 0)
   const selectableItems = modelGroups.flatMap((group) => group.models)
   const selectableIds = selectableItems.map((item) => item.rawId)
+  const models = selectableIds
+  const noEnabledModels = discoveredModels.length > 0 && models.length === 0
   const selected = selectableIds.includes(model)
     ? model
     : defaultGeminiTestModel(models)
@@ -321,6 +338,11 @@ export function GeminiTestPanel({
                 ) : null}
               </div>
             ) : null}
+            {noEnabledModels ? (
+              <p className='text-sm text-muted-foreground'>
+                已发现模型，但没有可用于测试的已启用模型或思考档位，请先调整模型策略。
+              </p>
+            ) : null}
             <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_13rem]'>
               <div className='space-y-1.5'>
                 <Label htmlFor={modelId}>模型</Label>
@@ -335,7 +357,11 @@ export function GeminiTestPanel({
                   <SelectTrigger id={modelId} className='w-full'>
                     <SelectValue
                       placeholder={
-                        models.length ? '选择已发现的模型' : '请先拉取模型'
+                        models.length
+                          ? '选择已启用的模型'
+                          : noEnabledModels
+                            ? '没有已启用的模型'
+                            : '请先拉取模型'
                       }
                     >
                       {selectedItem

@@ -54,6 +54,7 @@ import { invalidateReadCache, isVmRecordFile } from '../vm/vm-file.mjs'
 // keep the historical export surface for tests and callers.
 export { tarAvailable } from './backup-core.mjs'
 
+const RESTORE_SAFETY_SNAPSHOT = Symbol('restore safety snapshot')
 const SCHEDULE_KEY = 'backup_schedule'
 
 export const DEFAULT_SCHEDULE = {
@@ -240,7 +241,9 @@ export class BackupService {
    *
    * @returns {Promise<backup record>}
    */
-  async createBackup({ kind = 'manual', note = null } = {}) {
+  async createBackup({ kind = 'manual', note = null } = {}, owner = null) {
+    if (this.isRestoring && owner !== RESTORE_SAFETY_SNAPSHOT)
+      throw Object.assign(new Error('restore already in progress'), { code: 'restore_in_progress' })
     if (this._running) throw Object.assign(new Error('backup already in progress'), { code: 'backup_in_progress' })
     this._running = true
     const id = 'bak_' + crypto.randomBytes(6).toString('hex')
@@ -527,16 +530,19 @@ export class BackupService {
     }
 
     this.isRestoring = true
-    await notifyRustGatewayRestoring(true)
     let tmp = null
     try {
+      await notifyRustGatewayRestoring(true)
       // 0. preflight format, manifest/inner checksums, engine compatibility, and pg_restore
       const prepared = await this._prepareRestoreArchive(rec)
       tmp = prepared.tmp
       const dbFile = prepared.dbFile
 
       // 1. safety net snapshot of the current state (only after preflight passes)
-      const pre = await this.createBackup({ kind: 'pre_restore', note: `before restore of ${rec.id}` })
+      const pre = await this.createBackup(
+        { kind: 'pre_restore', note: `before restore of ${rec.id}` },
+        RESTORE_SAFETY_SNAPSHOT,
+      )
 
       // 2. restore PostgreSQL database
       await this._restorePostgresSnapshot(dbFile)

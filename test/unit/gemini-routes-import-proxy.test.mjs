@@ -246,8 +246,8 @@ test('POST /environments/:id/models returns call_models/models and preserves str
   })
   const okModels = await runModels('POST', `${root}/environments/${baseEnv.id}/models`)
   assert.equal(okModels.status, 200)
-  assert.deepEqual(okModels.body.data.models, ['gemini-4-neon', 'gemini-3.8-flash'])
-  assert.deepEqual(okModels.body.data.call_models, ['gemini-4-neon', 'gemini-3.8-flash'])
+  assert.deepEqual(okModels.body.data.models, ['gemini-4-neon', 'gemini-3.8-flash', 'gemini-2.5-pro'])
+  assert.deepEqual(okModels.body.data.call_models, ['gemini-4-neon', 'gemini-3.8-flash', 'gemini-2.5-pro'])
   assert.equal(okModels.body.data.models_discovered, true)
 
   // 2. Real UDS socket test (on Linux x64) verifying hostRequest status/code propagation
@@ -3006,4 +3006,54 @@ test('authorize leaves a proxy without any DNS override alone, and keeps an expl
   assert.equal(plain.body.egress_options, undefined, 'no DNS override means domain_forward is not forced on')
   const forwarded = await authorizeThroughProxy({ dns_disable_svcb_https: false, domain_forward: true })
   assert.deepEqual(forwarded.body.egress_options, { domain_forward: true })
+})
+
+test('account discovery remains complete when every model is disabled, but downstream policy stays closed', async (t) => {
+  const {
+    setGeminiModelPolicyTestHooks,
+    saveGeminiModelPolicy,
+    getGeminiModelPolicy,
+    isGeminiModelEnabled,
+    listGeminiPolicyModels,
+  } = await import('../../src/lib/protocol/gemini-model-policy.mjs')
+  setGeminiModelPolicyTestHooks({ settings: { get: (_key, fallback) => fallback, set() {} } })
+  t.after(() => setGeminiModelPolicyTestHooks(null))
+  const policy = getGeminiModelPolicy()
+  for (const row of Object.values(policy.models)) row.enabled = false
+  saveGeminiModelPolicy({ ...policy, allow_third_party_models: false })
+  let models = ['gemini-4-neon-low', 'gemini-4-neon-high', 'claude-sonnet-4-6-high', 'tab_flash_lite_preview']
+  const run = makePanel({
+    proxies: [
+      { id: 'px-platform', enabled: true, status: 'ok', owner_user_id: null, url: 'socks5://198.51.100.10:1080' },
+    ],
+    callHost: () => ({ ...baseEnv, call_models: models }),
+  })
+  const response = await run('POST', root + '/environments/' + baseEnv.id + '/models')
+  assert.equal(response.status, 200)
+  assert.deepEqual(response.body.data.models, ['gemini-4-neon', 'ag-claude-sonnet-4-6'])
+  assert.deepEqual(response.body.data.call_models, response.body.data.models)
+  assert.deepEqual(response.body.data.model_enabled, { 'gemini-4-neon': false, 'ag-claude-sonnet-4-6': false })
+  assert.deepEqual(response.body.data.model_efforts['gemini-4-neon'].supported_efforts, ['low', 'high'])
+  assert.deepEqual(response.body.data.model_efforts['gemini-4-neon'].enabled_efforts, [])
+  assert.equal(response.body.data.models_discovered, true)
+  assert.deepEqual(listGeminiPolicyModels(), [])
+  assert.equal(isGeminiModelEnabled('gemini-4-neon-high'), false)
+  assert.equal(isGeminiModelEnabled('ag-claude-sonnet-4-6'), false)
+  policy.models['gemini-4-neon'].effort_overrides = { high: { enabled: true }, low: { enabled: false } }
+  saveGeminiModelPolicy({ ...policy, allow_third_party_models: false })
+  models = ['gemini-4-neon']
+  const partial = await run('POST', root + '/environments/' + baseEnv.id + '/models')
+  assert.equal(partial.status, 200)
+  assert.equal(partial.body.data.model_enabled['gemini-4-neon'], true)
+  assert.ok(partial.body.data.model_efforts['gemini-4-neon'].supported_efforts.includes('low'))
+  assert.deepEqual(partial.body.data.model_efforts['gemini-4-neon'].enabled_efforts, ['high'])
+  assert.equal(isGeminiModelEnabled(getGeminiModelPolicy(), 'gemini-4-neon', { effort: 'low' }), false)
+  models = ['gemini-4-neon-low']
+  const disabledTier = await run('POST', root + '/environments/' + baseEnv.id + '/models')
+  assert.equal(disabledTier.body.data.model_enabled['gemini-4-neon'], false)
+  assert.deepEqual(disabledTier.body.data.model_efforts['gemini-4-neon'].enabled_efforts, [])
+  models = []
+  const empty = await run('POST', root + '/environments/' + baseEnv.id + '/models')
+  assert.notEqual(empty.status, 200)
+  assert.match(JSON.stringify(empty.body), /gemini_models_empty/)
 })

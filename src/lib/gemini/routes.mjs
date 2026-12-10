@@ -1276,20 +1276,18 @@ function environmentView(
     )
   }
   const collapseEnvModelList = (rawList) => {
-    const collapsed = collapseAntigravityModels(rawList.filter(filterEnabledEnvModel), {
-      catalogIndex: envCatalogIdx,
-      isEnabled: (publicId) => isGeminiCatalogModelEnabled(activeModelPolicy, publicId),
-    })
+    const collapsed = collapseAntigravityModels(rawList, { catalogIndex: envCatalogIdx })
     const visible = []
     const seen = new Set()
     const modelEfforts = {}
+    const modelEnabled = {}
     for (const entry of collapsed) {
-      if (!isGeminiCatalogModelEnabled(activeModelPolicy, entry.publicId)) continue
       const isPolicyModel = isAntigravityPolicyModelId(entry.publicId)
       const displayId = isPolicyModel ? entry.publicId : entry.raw_models?.[0] || entry.publicId
       if (!displayId || seen.has(displayId)) continue
       seen.add(displayId)
       visible.push(displayId)
+      modelEnabled[displayId] = entry.raw_models.some(filterEnabledEnvModel)
       if (isPolicyModel) {
         const policyRow = resolveGeminiPolicyEntry(entry.publicId)
         const supportsThinking = policyRow
@@ -1301,9 +1299,7 @@ function environmentView(
           modelEfforts[entry.publicId] = { supported_efforts: [], default_effort: 'off' }
         } else if (entry.has_bare) {
           const policyEfforts = sortEfforts(policyRow?.capabilities?.supported_efforts || [])
-          const supportedEfforts = sortEfforts([...policyEfforts, ...discovered]).filter((tier) =>
-            isGeminiModelEnabled(activeModelPolicy, entry.publicId, { effort: tier }),
-          )
+          const supportedEfforts = sortEfforts([...policyEfforts, ...discovered])
           const defaultEffort =
             resolveGeminiDefaultEffort(entry.publicId, {
               policy: activeModelPolicy,
@@ -1319,11 +1315,20 @@ function environmentView(
           modelEfforts[entry.publicId] = { supported_efforts: discovered, default_effort: defaultEffort }
         }
       }
+      const effortInfo = modelEfforts[entry.publicId]
+      if (effortInfo) {
+        effortInfo.enabled_efforts = effortInfo.supported_efforts.filter((effort) =>
+          isGeminiModelEnabled(activeModelPolicy, entry.publicId, { effort }),
+        )
+        if (effortInfo.supported_efforts.length) {
+          modelEnabled[displayId] = effortInfo.enabled_efforts.length > 0
+        }
+      }
     }
-    return { visible, modelEfforts }
+    return { visible, modelEfforts, modelEnabled }
   }
   const rawEnabledModels = rawModelsList.filter(filterEnabledEnvModel)
-  const { visible: visibleModels, modelEfforts: modelsEfforts } = collapseEnvModelList(rawModelsList)
+  const { visible: visibleModels, modelEfforts: modelsEfforts, modelEnabled } = collapseEnvModelList(rawModelsList)
   const collapsedCallModels = rawCallModelsList ? collapseEnvModelList(rawCallModelsList) : null
   const visibleCallModels = collapsedCallModels ? collapsedCallModels.visible : null
   const modelEfforts = {
@@ -1646,7 +1651,9 @@ function environmentView(
       ? { active_slots: value.active_slots }
       : {}),
     ...(resolvedInflight != null ? { inflight: resolvedInflight } : {}),
+    // Discovery is account evidence; policy only annotates it, never hides it.
     models: visibleModels,
+    model_enabled: { ...collapsedCallModels?.modelEnabled, ...modelEnabled },
     ...(visibleCallModels ? { call_models: visibleCallModels } : {}),
     ...(Object.keys(modelEfforts).length > 0 ? { model_efforts: modelEfforts } : {}),
     ...((value.models_discovered === true || (rawCallModelsList && rawCallModelsList.length > 0)) && {

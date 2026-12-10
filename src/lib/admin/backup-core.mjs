@@ -573,14 +573,14 @@ export async function restorePgSnapshotJob({
       colMap.set(c, dt)
     }
 
-    if (liveTables.length) {
-      await client.query(`TRUNCATE TABLE ${liveTables.map((t) => `"${t}"`).join(', ')} RESTART IDENTITY CASCADE`)
-    }
-
     const tableCols = new Map()
     const tableRows = new Map()
     const deferredJump = []
     let streamingOrdered = false
+    let sawMeta = false
+    let expectedTables = null
+    const invalidSnapshot = () =>
+      Object.assign(new Error('Invalid or incomplete PostgreSQL logical snapshot'), { code: 'backup_incompatible' })
     const gunzip = zlib.createGunzip()
     const stream = fs.createReadStream(dbFile).pipe(gunzip)
     const rl = readline.createInterface({ input: stream, crlfDelay: Infinity })
@@ -588,20 +588,45 @@ export async function restorePgSnapshotJob({
     for await (const line of rl) {
       if (!line) continue
       const rec = JSON.parse(line)
-      if (rec.type === 'meta' && rec.fk_ordered === true && Array.isArray(rec.tables)) {
-        streamingOrdered = true
-      } else if (rec.type === 'table' && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(rec.name)) {
+      if (!sawMeta) {
+        if (rec?.type !== 'meta' || rec.engine !== 'postgres' || rec.format !== 'pg_logical_ndjson_gz')
+          throw invalidSnapshot()
+        if (rec.tables !== undefined) {
+          if (
+            !Array.isArray(rec.tables) ||
+            !rec.tables.every((t) => typeof t === 'string' && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(t))
+          )
+            throw invalidSnapshot()
+          expectedTables = new Set(rec.tables)
+        }
+        if (rec.fk_ordered === true && !expectedTables) throw invalidSnapshot()
+        streamingOrdered = rec.fk_ordered === true
+        sawMeta = true
+        if (liveTables.length) {
+          // A reference from outside this restore must block it, never truncate a sibling schema.
+          await client.query(`TRUNCATE TABLE ${liveTables.map((t) => `"${t}"`).join(', ')} RESTART IDENTITY RESTRICT`)
+        }
+      } else if (rec?.type === 'table' && typeof rec.name === 'string' && /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(rec.name)) {
+        if (tableCols.has(rec.name) || !Array.isArray(rec.columns) || !rec.columns.every((c) => typeof c === 'string'))
+          throw invalidSnapshot()
         tableCols.set(rec.name, rec.columns)
-        if (!streamingOrdered && !tableRows.has(rec.name)) tableRows.set(rec.name, [])
-      } else if (rec.type === 'rows' && Array.isArray(rec.rows) && rec.rows.length) {
-        if (rec.table === 'schema_migrations' || !liveTableSet.has(rec.table)) continue
+        if (!streamingOrdered) tableRows.set(rec.name, [])
+      } else if (rec?.type === 'rows' && Array.isArray(rec.rows)) {
+        if (!tableCols.has(rec.table)) throw invalidSnapshot()
+        if (!rec.rows.length || rec.table === 'schema_migrations' || !liveTableSet.has(rec.table)) continue
         if (streamingOrdered) {
           await insertPgRestoreRows(client, rec.table, tableCols.get(rec.table), rec.rows, deferredJump, liveTableCols)
         } else {
           if (!tableRows.has(rec.table)) tableRows.set(rec.table, [])
           tableRows.get(rec.table).push(...rec.rows)
         }
+      } else {
+        throw invalidSnapshot()
       }
+    }
+
+    if (!sawMeta || !tableCols.size || (expectedTables && [...expectedTables].some((t) => !tableCols.has(t)))) {
+      throw invalidSnapshot()
     }
 
     if (!streamingOrdered) {

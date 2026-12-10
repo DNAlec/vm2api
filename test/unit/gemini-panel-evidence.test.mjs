@@ -196,6 +196,8 @@ test('panel projection uses model policy, live request count and private identit
     return payload.environments[0]
   }
   const first = await get()
+  assert.deepEqual(first.models, ['gemini-4-neon', 'ag-claude-sonnet-4-6'])
+  assert.deepEqual(first.model_enabled, { 'gemini-4-neon': true, 'ag-claude-sonnet-4-6': false })
   assert.equal(first.inflight, 3)
   assert.equal(first.quota_status.state, 'exhausted')
   assert.equal(first.quota_status.model_count, 1)

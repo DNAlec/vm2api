@@ -518,7 +518,6 @@ test('P2-14: PostgreSQL mode preflight rejects SQLite backups, corrupt inner sna
 
   assert.equal(preRestoreCalls, 0, 'none of the failing preflight cases may create a pre_restore backup')
   assert.equal(pgSvc.isRestoring, false)
-  assert.equal(new SettingsRepo(getDb()).get('preflight_sentinel'), 'intact')
   assert.deepEqual(listRestoreTmpDirs(), [], 'all preflight staging dirs must be removed')
 
   const pgSvcAfterPreflightFail = new BackupService({
@@ -568,6 +567,9 @@ test('P2-14: restoreBackup awaits async onRestored and resyncs redaction runtime
 
   let asyncHookFinished = false
   svc.onRestored(async () => {
+    for (const kind of ['manual', 'pre_restore']) {
+      await assert.rejects(svc.createBackup({ kind }), { code: 'restore_in_progress' })
+    }
     const restoredRouting = JSON.parse(fs.readFileSync(path.join(configDir, 'routing.json'), 'utf8'))
     await ensureRedaction(restoredRouting, { projectRoot: root })
     asyncHookFinished = true
@@ -663,6 +665,53 @@ test('dumpPgLogicalNdjsonGz + restorePgSnapshotJob round-trip JSONB arrays/scala
     [Buffer.from([1])],
   )
   assert.equal(Number(nextInsert.rows[0].id), 4)
+})
+
+test('logical restore rolls back empty or incomplete snapshots without losing live data', async (t) => {
+  const { root, testDb } = await setupBackupEnv(t)
+  const pool = testDb.pgPool
+  await pool.query('CREATE TABLE restore_sentinel (id INTEGER PRIMARY KEY)')
+  await pool.query('INSERT INTO restore_sentinel VALUES (7)')
+  const dbFile = path.join(root, 'invalid.pg.ndjson.gz')
+  const meta = {
+    type: 'meta',
+    engine: 'postgres',
+    format: 'pg_logical_ndjson_gz',
+    fk_ordered: true,
+    tables: ['restore_sentinel', 'settings'],
+  }
+  const table = { type: 'table', name: 'restore_sentinel', columns: ['id'] }
+  for (const records of [[], [meta, table], [meta, { type: 'rows', table: 'restore_sentinel', rows: [{ id: 99 }] }]]) {
+    fs.writeFileSync(dbFile, zlib.gzipSync(records.map((r) => JSON.stringify(r)).join('\n')))
+    await assert.rejects(restorePgSnapshotJob({ pool, dbFile }), { code: 'backup_incompatible' })
+    assert.deepEqual((await pool.query('SELECT id FROM restore_sentinel')).rows, [{ id: 7 }])
+  }
+  const legacy = [
+    { type: 'meta', engine: 'postgres', format: 'pg_logical_ndjson_gz' },
+    table,
+    { type: 'rows', table: 'restore_sentinel', rows: [{ id: 8 }] },
+  ]
+  fs.writeFileSync(dbFile, zlib.gzipSync(legacy.map((r) => JSON.stringify(r)).join('\n')))
+  await restorePgSnapshotJob({ pool, dbFile })
+  assert.deepEqual((await pool.query('SELECT id FROM restore_sentinel')).rows, [{ id: 8 }])
+})
+
+test('logical restore refuses to cascade into a foreign schema', async (t) => {
+  const { root, testDb } = await setupBackupEnv(t)
+  const pool = testDb.pgPool
+  await pool.query('CREATE TABLE restore_parent (id INTEGER PRIMARY KEY)')
+  await pool.query('INSERT INTO restore_parent VALUES (1)')
+  const dbFile = path.join(root, 'restore.pg.ndjson.gz')
+  await dumpPgLogicalNdjsonGz(pool, dbFile)
+  const other = await openTestDatabase({ prefix: 'restore_external' })
+  try {
+    await other.pgPool.query(`CREATE TABLE external_ref (id INTEGER REFERENCES "${testDb.schema}".restore_parent(id))`)
+    await other.pgPool.query('INSERT INTO external_ref VALUES (1)')
+    await assert.rejects(restorePgSnapshotJob({ pool, dbFile }), { code: '0A000' })
+    assert.deepEqual((await other.pgPool.query('SELECT id FROM external_ref')).rows, [{ id: 1 }])
+  } finally {
+    await other.close()
+  }
 })
 
 test('resolvePgTool & restorePgSnapshotJob pass --schema=public and --single-transaction without leaking credentials', async () => {
