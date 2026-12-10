@@ -694,7 +694,7 @@ export class ClusterManager {
     }
   }
 
-  add(input) {
+  add(input, createdBy = null) {
     const spec = parseNodeInput(input, { requireHostKey: true })
     if (spec.jump_node_id && !this.repo.get(spec.jump_node_id)) {
       throw new ClusterError(400, 'invalid_jump', '跳板节点不存在')
@@ -708,13 +708,14 @@ export class ClusterManager {
         ...spec,
         id: `node-${crypto.randomBytes(4).toString('hex')}`,
         host_key_alg: spec.host_key_alg || 'unknown',
+        created_by: createdBy,
       })
     } catch (err) {
       throw endpointWriteError(err)
     }
     this._attach(node)
     this._nodesChanged()
-    return this._view(node)
+    return { ...this._view(node), created_by: createdBy }
   }
 
   _prepareEdit(id, input) {

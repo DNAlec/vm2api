@@ -504,9 +504,10 @@ DEFAULT_RUNTIME_POLICY = {
     "session_idle_ttl_secs": NATIVE_SESSION_TTL,
     "max_queue": 32,
     "queue_timeout_ms": 10000,
-    "timeout_ms": 300000,
+    "timeout_ms": 0,
     "first_byte_timeout_ms": 90000,
     "idle_timeout_ms": 180000,
+    "mcp_tool_timeout_ms": 1800000,
     "circuit_failure_threshold": 0,
     "circuit_open_ms": 30000,
     "eligibility_probe_interval_secs": int(ELIGIBILITY_PROBE_INTERVAL),
@@ -645,26 +646,36 @@ def normalize_runtime_policy(raw=None, base=None):
     merged["queue_timeout_ms"] = _clamp_policy_int(
         pool.get("queue_timeout_ms", raw.get("queue_timeout_ms")),
         100,
-        600000,
+        3600000,
         merged["queue_timeout_ms"],
     )
-    merged["timeout_ms"] = _clamp_policy_int(
-        pool.get("timeout_ms", raw.get("timeout_ms")),
-        100,
-        600000,
-        merged["timeout_ms"],
-    )
+    raw_timeout_ms = pool.get("timeout_ms", raw.get("timeout_ms"))
+    if raw_timeout_ms == 0 and type(raw_timeout_ms) is int:
+        merged["timeout_ms"] = 0
+    elif raw_timeout_ms is not None:
+        merged["timeout_ms"] = _clamp_policy_int(
+            raw_timeout_ms,
+            100,
+            3600000,
+            merged["timeout_ms"],
+        )
     merged["first_byte_timeout_ms"] = _clamp_policy_int(
         pool.get("first_byte_timeout_ms", raw.get("first_byte_timeout_ms")),
         100,
-        600000,
+        3600000,
         merged["first_byte_timeout_ms"],
     )
     merged["idle_timeout_ms"] = _clamp_policy_int(
         pool.get("idle_timeout_ms", raw.get("idle_timeout_ms")),
         100,
-        600000,
+        3600000,
         merged["idle_timeout_ms"],
+    )
+    merged["mcp_tool_timeout_ms"] = _clamp_policy_int(
+        pool.get("mcp_tool_timeout_ms", raw.get("mcp_tool_timeout_ms")),
+        100,
+        3600000,
+        merged["mcp_tool_timeout_ms"],
     )
     merged["circuit_failure_threshold"] = _clamp_policy_int(
         pool.get("circuit_failure_threshold", raw.get("circuit_failure_threshold")),
@@ -939,7 +950,7 @@ def _sanitize_computer_profile(raw):
         "schema_version": int(raw["schema_version"])
         if type(raw.get("schema_version")) is int and 1 <= raw["schema_version"] <= 16
         else 1,
-        "platform": _clean_profile_text(raw.get("platform"), 32) or "windows",
+        "platform": _clean_profile_text(raw.get("platform"), 32) or "linux",
     }
     seed_id = _clean_profile_text(raw.get("seed_id"), 160)
     if seed_id:
@@ -1458,6 +1469,44 @@ def _atomic_write_bytes(target, data, *, mode=0o644, uid=None, anchor_dir=None, 
         os.close(dir_fd)
 
 
+_JETSKI_INSTALL_UUID_RE = re.compile(
+    r'(?m)^([ \t]*installation_uuid[ \t]*:[ \t]*)"[^"]*"([ \t]*)$'
+)
+
+
+def _align_jetski_state_pbtxt_in_dir_fd(sub_fd, valid_id, uid):
+    existing = ""
+    try:
+        rfd = os.open("jetski_state.pbtxt", _FILE_READ_FLAGS, dir_fd=sub_fd)
+    except FileNotFoundError:
+        rfd = None
+    if rfd is not None:
+        with os.fdopen(rfd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_SYSFILE_BYTES:
+                raise OSError(errno.EINVAL, "invalid jetski_state.pbtxt")
+            existing = stream.read(_MAX_SYSFILE_BYTES + 1).decode("utf-8", errors="replace")
+    target_line = f'installation_uuid: "{valid_id}"'
+    if existing:
+        if _JETSKI_INSTALL_UUID_RE.search(existing):
+            updated = _JETSKI_INSTALL_UUID_RE.sub(
+                rf'\1"{valid_id}"\2', existing, count=1
+            )
+        else:
+            sep = "" if existing.endswith("\n") else "\n"
+            updated = f"{existing}{sep}{target_line}\n"
+    else:
+        updated = f"{target_line}\n"
+    if updated != existing:
+        _atomic_write_bytes_in_dir_fd(
+            sub_fd,
+            "jetski_state.pbtxt",
+            updated.encode("utf-8"),
+            mode=0o600,
+            uid=uid,
+        )
+
+
 def _write_agy_installation_ids(home_dir, uid, installation_id, *, anchor_dir=None):
     valid_id = _valid_installation_id(installation_id)
     if not valid_id:
@@ -1480,6 +1529,8 @@ def _write_agy_installation_ids(home_dir, uid, installation_id, *, anchor_dir=No
                     _atomic_write_bytes_in_dir_fd(
                         sub_fd, "installation_id", payload, mode=0o600, uid=uid
                     )
+                    if subdir == "antigravity-cli":
+                        _align_jetski_state_pbtxt_in_dir_fd(sub_fd, valid_id, uid)
                 finally:
                     os.close(sub_fd)
         finally:
@@ -1941,6 +1992,15 @@ def strip_unsupported_kernel_policy(kernel_cfg, version, *, capabilities=None):
     for key in list(kernel_cfg.keys()):
         if key not in allowed_top:
             kernel_cfg.pop(key, None)
+    if "unlimited_turn_timeout_v1" not in caps:
+        # Backward compatibility for craggemini <= 0.6.20 whose validator requires 100..=600000 ms.
+        raw_t = kernel_cfg.get("timeout_ms")
+        if isinstance(raw_t, int) and not isinstance(raw_t, bool):
+            kernel_cfg["timeout_ms"] = 600000 if raw_t == 0 else max(100, min(600000, raw_t))
+        for tk in ("first_byte_timeout_ms", "idle_timeout_ms", "queue_timeout_ms", "mcp_tool_timeout_ms"):
+            val = kernel_cfg.get(tk)
+            if isinstance(val, int) and not isinstance(val, bool):
+                kernel_cfg[tk] = max(100, min(600000, val))
     accounts = kernel_cfg.get("accounts")
     if isinstance(accounts, list):
         for account in accounts:
@@ -3123,6 +3183,79 @@ if ctypes.CDLL(None).prctl(1, signal.SIGKILL, 0, 0, 0) or os.getppid() != int(sy
 os.execv(sys.argv[2], sys.argv[2:])
 """
 
+EGRESS_LOG_MAX_BYTES = 10 * 1024 * 1024
+EGRESS_LOG_MAX_BACKUPS = 2
+
+
+def _rotate_egress_log(log_path, max_backups=EGRESS_LOG_MAX_BACKUPS):
+    oldest = Path(f"{log_path}.{max_backups}")
+    try:
+        oldest.unlink(missing_ok=True)
+    except OSError:
+        pass
+    for idx in range(max_backups - 1, 0, -1):
+        src = Path(f"{log_path}.{idx}")
+        dst = Path(f"{log_path}.{idx + 1}")
+        if src.exists() and not src.is_symlink():
+            try:
+                os.replace(src, dst)
+            except OSError:
+                pass
+    if log_path.exists() and not log_path.is_symlink():
+        try:
+            os.replace(log_path, Path(f"{log_path}.1"))
+        except OSError:
+            pass
+
+
+def _prepare_egress_log_path(env_dir, egress_uid):
+    """Idempotently prepare per-environment egress-logs/egress.log (upgrade-safe for existing slots)."""
+    log_dir = Path(env_dir) / "egress-logs"
+    if log_dir.is_symlink():
+        raise OSError("refusing symlinked egress-logs directory")
+    log_dir.mkdir(mode=0o700, exist_ok=True)
+    if log_dir.is_symlink():
+        raise OSError("refusing symlinked egress-logs directory")
+    log_dir.chmod(0o700)
+    os.chown(log_dir, egress_uid, egress_uid)
+    log_path = log_dir / "egress.log"
+    if log_path.is_symlink():
+        raise OSError("refusing symlinked egress.log")
+    return log_path
+
+
+def _open_egress_log_fd(
+    log_path,
+    egress_uid,
+    *,
+    max_bytes=EGRESS_LOG_MAX_BYTES,
+    max_backups=EGRESS_LOG_MAX_BACKUPS,
+):
+    """Open persistent egress.log for stdout/stderr capture, rotating if already >= max_bytes."""
+    try:
+        st = os.lstat(log_path)
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError("refusing symlinked egress.log")
+        if st.st_size >= max_bytes:
+            _rotate_egress_log(log_path, max_backups)
+    except FileNotFoundError:
+        pass
+    fd = os.open(
+        log_path,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW,
+        0o600,
+    )
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("egress.log must be a regular file")
+        os.fchmod(fd, 0o600)
+        os.chown(log_path, egress_uid, egress_uid)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
 # The helper binds all three listeners before accepting traffic. A passive check
 # inside the bound netns does not create a connection on its transparent port.
 RELAY_EXEC = """\
@@ -3462,6 +3595,14 @@ class Agy:
         else:
             effective_proxy_url = proxy_url
             target_host, target_port = self.network[2], self.network[3]
+            egress_log_path = _prepare_egress_log_path(
+                self.directory.parent, self.host.egress_uid
+            )
+            egress_log_cfg = {
+                "log_file": str(egress_log_path),
+                "log_max_bytes": EGRESS_LOG_MAX_BYTES,
+                "log_max_backups": EGRESS_LOG_MAX_BACKUPS,
+            }
             if not _is_ipv4_literal(target_host):
                 if hasattr(self.host, "_start_egress_relay"):
                     gateway, guest = slot_network_addrs(self.slot)
@@ -3483,6 +3624,7 @@ class Agy:
                             "proxy_url": effective_proxy_url,
                             "listen_tcp": "127.0.0.1:1080",
                             "listen_dns": "127.0.0.1:1053",
+                            **egress_log_cfg,
                             **self.egress_options,
                         },
                     )
@@ -3517,6 +3659,7 @@ class Agy:
                             "proxy_url": effective_proxy_url,
                             "listen_tcp": "127.0.0.1:1080",
                             "listen_dns": "127.0.0.1:1053",
+                            **egress_log_cfg,
                             **self.egress_options,
                         },
                     )
@@ -3538,6 +3681,7 @@ class Agy:
                         "proxy_url": effective_proxy_url,
                         "listen_tcp": "127.0.0.1:1080",
                         "listen_dns": "127.0.0.1:1053",
+                        **egress_log_cfg,
                         **self.egress_options,
                     },
                 )
@@ -3579,25 +3723,31 @@ class Agy:
                 ) from err
             try:
                 spawn = getattr(self.host, "spawn", lambda fn: fn())
-                self.egress = spawn(
-                    lambda: subprocess.Popen(
-                        self.launch_args(self.host.egress_uid)
-                        + [
-                            sys.executable,
-                            "-I",
-                            "-c",
-                            EGRESS_EXEC,
-                            str(os.getpid()),
-                            str(self.host.egress),
-                            "--config",
-                            str(config),
-                        ],
-                        env=SYSTEM_ENV,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
+                egress_log_fd = _open_egress_log_fd(
+                    egress_log_path, self.host.egress_uid
                 )
+                try:
+                    self.egress = spawn(
+                        lambda: subprocess.Popen(
+                            self.launch_args(self.host.egress_uid)
+                            + [
+                                sys.executable,
+                                "-I",
+                                "-c",
+                                EGRESS_EXEC,
+                                str(os.getpid()),
+                                str(self.host.egress),
+                                "--config",
+                                str(config),
+                            ],
+                            env=SYSTEM_ENV,
+                            stdin=subprocess.DEVNULL,
+                            stdout=egress_log_fd,
+                            stderr=egress_log_fd,
+                        )
+                    )
+                finally:
+                    os.close(egress_log_fd)
                 self.wait_egress()
             except (Failure, OSError, subprocess.SubprocessError) as err:
                 raise Failure(
@@ -3712,9 +3862,6 @@ class Agy:
             "--setenv",
             "SSH_TTY",
             "/dev/tty",
-            "--setenv",
-            "SSH_CONNECTION",
-            "127.0.0.1 12345 127.0.0.1 22",
             "--",
         ]
         if self.profile is not None:
@@ -4728,6 +4875,7 @@ class NativeAgy(Agy):
             "first_byte_timeout_ms": pol["first_byte_timeout_ms"],
             "idle_timeout_ms": pol["idle_timeout_ms"],
             "queue_timeout_ms": pol["queue_timeout_ms"],
+            "mcp_tool_timeout_ms": pol["mcp_tool_timeout_ms"],
             "max_queue": min(MAX_QUEUE, max(pol["max_queue"], self.max_concurrency * 2))
             if self.pool_mode
             else 1,
@@ -4860,9 +5008,6 @@ class NativeAgy(Agy):
                 "--bind",
                 str(self.native_dir),
                 "/tmp/craggemini",
-                "--setenv",
-                "SSH_CONNECTION",
-                "127.0.0.1 12345 127.0.0.1 22",
                 "--setenv",
                 "CRAGGEMINI_SESSION_ID",
                 self.attempt,
@@ -5646,6 +5791,7 @@ class CragDaemonShard:
             "first_byte_timeout_ms": pol["first_byte_timeout_ms"],
             "idle_timeout_ms": pol["idle_timeout_ms"],
             "queue_timeout_ms": pol["queue_timeout_ms"],
+            "mcp_tool_timeout_ms": pol["mcp_tool_timeout_ms"],
             "max_queue": min(MAX_QUEUE, max(pol["max_queue"], 16)),
             "shm_request_bytes": pol["shm_request_mb"] * 1024 * 1024,
             "shm_response_bytes": pol["shm_response_mb"] * 1024 * 1024,
@@ -8057,6 +8203,7 @@ class Host:
             relay_network = [str(slot), str(self.egress_uid), gateway, str(relay_port)]
             relay_proxy_url = rewrite_proxy_endpoint(proxy_url, gateway, relay_port)
             try:
+                egress_log_path = _prepare_egress_log_path(env_dir, self.egress_uid)
                 config = lease_dir / "egress.json"
                 private_json(
                     config,
@@ -8065,6 +8212,9 @@ class Host:
                         "proxy_url": relay_proxy_url,
                         "listen_tcp": "127.0.0.1:1080",
                         "listen_dns": "127.0.0.1:1053",
+                        "log_file": str(egress_log_path),
+                        "log_max_bytes": EGRESS_LOG_MAX_BYTES,
+                        "log_max_backups": EGRESS_LOG_MAX_BACKUPS,
                         **opts,
                     },
                 )
@@ -8123,25 +8273,31 @@ class Host:
                     ) from err
                 try:
                     spawn = getattr(self, "spawn", lambda fn: fn())
-                    egress = spawn(
-                        lambda: subprocess.Popen(
-                            launch_args_fn(self.egress_uid)
-                            + [
-                                sys.executable,
-                                "-I",
-                                "-c",
-                                EGRESS_EXEC,
-                                str(os.getpid()),
-                                str(self.egress),
-                                "--config",
-                                str(config),
-                            ],
-                            env=SYSTEM_ENV,
-                            stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                        )
+                    egress_log_fd = _open_egress_log_fd(
+                        egress_log_path, self.egress_uid
                     )
+                    try:
+                        egress = spawn(
+                            lambda: subprocess.Popen(
+                                launch_args_fn(self.egress_uid)
+                                + [
+                                    sys.executable,
+                                    "-I",
+                                    "-c",
+                                    EGRESS_EXEC,
+                                    str(os.getpid()),
+                                    str(self.egress),
+                                    "--config",
+                                    str(config),
+                                ],
+                                env=SYSTEM_ENV,
+                                stdin=subprocess.DEVNULL,
+                                stdout=egress_log_fd,
+                                stderr=egress_log_fd,
+                            )
+                        )
+                    finally:
+                        os.close(egress_log_fd)
                     deadline = time.monotonic() + 3
                     probe = launch_args_fn(self.egress_uid) + [
                         sys.executable,
@@ -8192,6 +8348,7 @@ class Host:
                     "lock": lock,
                     "relay": relay,
                     "egress": egress,
+                    "egress_log": str(egress_log_path),
                     "refcount": 1,
                 }
                 leases[slot] = lease
@@ -10379,6 +10536,85 @@ class Host:
         ):
             pass
 
+    def _read_computer_machine_id(self, env_dir, env):
+        comp_mid = env_dir / "computer" / "system" / "etc" / "machine-id"
+        try:
+            if comp_mid.is_file() and not comp_mid.is_symlink():
+                val = _valid_machine_id(comp_mid.read_text(encoding="ascii", errors="ignore"))
+                if val:
+                    return val
+        except OSError:
+            pass
+        cp = env.get("computer_profile")
+        if isinstance(cp, dict):
+            dev = cp.get("device")
+            if isinstance(dev, dict):
+                val = _valid_machine_id(dev.get("machine_id"))
+                if val:
+                    return val
+        return None
+
+    def _align_computer_machine_id_to_env(self, env_dir, env, env_mid_path):
+        cp = env.get("computer_profile")
+        fp_rev = cp.get("fingerprint_rev", 1) if isinstance(cp, dict) else 1
+        if isinstance(fp_rev, int) and fp_rev >= 2:
+            return
+        try:
+            canonical_mid = _valid_machine_id(
+                env_mid_path.read_text(encoding="ascii", errors="ignore")
+            )
+        except OSError:
+            return
+        if not canonical_mid:
+            return
+        comp_dir = env_dir / "computer"
+        if not comp_dir.is_dir() or comp_dir.is_symlink():
+            return
+        env_fd = None
+        comp_fd = None
+        sys_fd = None
+        etc_fd = None
+        try:
+            env_fd = _open_dir_fd_nofollow(env_dir)
+            comp_fd = os.open("computer", _DIR_OPEN_FLAGS, dir_fd=env_fd)
+            sys_fd = os.open("system", _DIR_OPEN_FLAGS, dir_fd=comp_fd)
+            etc_fd = os.open("etc", _DIR_OPEN_FLAGS, dir_fd=sys_fd)
+            cur_mid = None
+            try:
+                rfd = os.open("machine-id", _FILE_READ_FLAGS, dir_fd=etc_fd)
+                with os.fdopen(rfd, "rb") as stream:
+                    cur_mid = _valid_machine_id(stream.read(128).decode("ascii", errors="ignore"))
+            except FileNotFoundError:
+                cur_mid = None
+            if cur_mid != canonical_mid:
+                _atomic_write_bytes_in_dir_fd(
+                    etc_fd,
+                    "machine-id",
+                    (canonical_mid + "\n").encode("ascii"),
+                    mode=0o644,
+                )
+            try:
+                pfd = os.open("computer-profile.json", _FILE_READ_FLAGS, dir_fd=comp_fd)
+                with os.fdopen(pfd, "rb") as stream:
+                    raw_prof = json.loads(stream.read(_MAX_SYSFILE_BYTES).decode("utf-8"))
+                if isinstance(raw_prof, dict) and isinstance(raw_prof.get("device"), dict):
+                    if raw_prof["device"].get("machine_id") != canonical_mid:
+                        raw_prof["device"]["machine_id"] = canonical_mid
+                        _atomic_write_bytes_in_dir_fd(
+                            comp_fd,
+                            "computer-profile.json",
+                            (json.dumps(raw_prof, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                            mode=0o644,
+                        )
+            except (FileNotFoundError, ValueError):
+                pass
+        except OSError:
+            pass
+        finally:
+            for fd in (etc_fd, sys_fd, comp_fd, env_fd):
+                if fd is not None:
+                    os.close(fd)
+
     def ensure_env_machine_id(self, env):
         env_dir = self.directory / env["id"]
         env_dir.mkdir(mode=0o711, exist_ok=True)
@@ -10388,13 +10624,15 @@ class Host:
             info = target.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
                 raise Failure(503, "license_invalid")
+            self._align_computer_machine_id_to_env(env_dir, env, target)
             return target
+        initial_mid = self._read_computer_machine_id(env_dir, env) or secrets.token_hex(16)
         staging = env_dir / f".machine-id.{secrets.token_hex(8)}"
         try:
             with os.fdopen(
                 os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "w"
             ) as out:
-                out.write(secrets.token_hex(16) + "\n")
+                out.write(initial_mid + "\n")
                 out.flush()
                 os.fsync(out.fileno())
             os.chmod(staging, 0o644)

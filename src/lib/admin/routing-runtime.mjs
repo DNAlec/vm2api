@@ -29,6 +29,7 @@ import {
 } from '../core/config.mjs'
 
 import { TIER_KEYS, accountTierKey, mergeTierMaps, normalizeTiers } from '../pool/quota-tiers.mjs'
+import { resolveSlotTier } from '../pool/slot-model-gate.mjs'
 import { mergeBatchGroupConfig } from '../pool/batch-group.mjs'
 import { vmQuotaOverrideOf } from '../pool/vm-quota-override.mjs'
 import { mergeDailySessionGate, normalizeDailySessionGate } from '../pool/daily-session-gate.mjs'

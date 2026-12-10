@@ -382,8 +382,9 @@ python3() {
 }
 prepare_gemini_host v1.5.146 image required
 `
-  const result = spawnSync('bash', ['-s', '--', dest, hostDir, fetchedLog, argsLog], {
-    input: harness,
+  const harnessPath = path.join(dest, 'harness.sh')
+  fs.writeFileSync(harnessPath, harness, 'utf8')
+  const result = spawnSync('bash', [harnessPath, dest, hostDir, fetchedLog, argsLog], {
     encoding: 'utf8',
     timeout: 10_000,
   })

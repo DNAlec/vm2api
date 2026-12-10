@@ -156,6 +156,7 @@ function quotaPrefixDigest(body, count) {
 export class VerifiedQuotaReads {
   #reads = new BoundedLruCache()
   #lastEvictionAt = -Infinity
+  #misses = new Map()
 
   remember(request, accountId, usage, quota, now = Date.now()) {
     if (!request.readScope || !accountId) return
@@ -166,6 +167,8 @@ export class VerifiedQuotaReads {
     if (previous && previous.startedAt > request.startedAt) return
     // Millisecond timestamps cannot order simultaneous requests; a miss wins ties in either completion order.
     if (previous && previous.startedAt === request.startedAt && !previous.digest) return
+    const missedAt = this.#misses.get(key)
+    if (missedAt !== undefined && missedAt >= request.startedAt) return
     const read = Number(usage?.cache_read_input_tokens ?? usage?.cache_read_tokens ?? 0)
     const uncached =
       Number(usage?.input_tokens) + Number(usage?.cache_creation_input_tokens ?? usage?.cache_creation_tokens ?? 0)
@@ -185,6 +188,9 @@ export class VerifiedQuotaReads {
     ) {
       // Retain the newest request's timestamp so an older in-flight hit cannot restore stale evidence.
       this.#store(key, { startedAt: request.startedAt }, ttl, now)
+      this.#misses.delete(key)
+      if (this.#misses.size >= MAX_MISS_WATERMARKS) this.#misses.delete(this.#misses.keys().next().value)
+      this.#misses.set(key, request.startedAt)
       return
     }
     // Count the previous final message (often a tool result) again on the next

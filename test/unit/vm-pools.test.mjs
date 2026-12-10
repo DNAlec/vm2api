@@ -12,7 +12,7 @@ import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
 
 useGlobalTestDatabase()
 
-const vms = [{ id: 'vm-01' }, { id: 'vm-02' }, { id: 'vm-03' }]
+const vms = [{ id: 'vm-01' }, { id: 'vm-02' }, { id: 'vm-03' }, { id: 'vm-04' }]
 
 function open() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-vm-pools-'))
