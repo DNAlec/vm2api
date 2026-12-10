@@ -1076,6 +1076,28 @@ export function getSharedCodexKernelInfo(opts = {}) {
   }
 }
 
+export function resolveSharedCodexKernelTarget({
+  projectRoot,
+  getMode = getCodexKernelMode,
+  getInfo = getSharedCodexKernelInfo,
+} = {}) {
+  const mode = getMode()
+  const sharedInfo = getInfo({ projectRoot })
+  if (mode !== 'shared') return { mode, sharedInfo, target: null }
+  const sharedPaths = sharedCodexKernelPaths({ projectRoot })
+  const socketPath = sharedInfo?.socketPath || (fs.existsSync(sharedPaths.socketPath) ? sharedPaths.socketPath : null)
+  if (!socketPath) return { mode, sharedInfo, target: null }
+  return {
+    mode,
+    sharedInfo,
+    target: {
+      mode: 'shared',
+      socketPath,
+      tokenPath: sharedInfo?.tokenPath || sharedPaths.tokenPath,
+    },
+  }
+}
+
 export function getSharedCodexAccountGen(vmId) {
   const ref = String(vmId || '').trim()
   if (!ref) return null

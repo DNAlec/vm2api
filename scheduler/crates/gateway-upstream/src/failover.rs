@@ -14,6 +14,7 @@ use crate::debug_log::{
     build_request_debug_row, resolve_request_log,
 };
 use crate::error::{GatewayError, UpstreamStreamError, format_utc_rfc3339_ms};
+use crate::google_ai_plan::GoogleAiPlanClient;
 use crate::lease_guard::LeaseGuard;
 use crate::log_fields::{
     api_key_kind_for_log, compute_model_mismatch, extract_device_id_from_body,
@@ -485,6 +486,7 @@ pub struct FailoverRunner {
     crag_client: Arc<CragUdsClient>,
     codex_client: Arc<CodexUdsClient>,
     gemini_client: Arc<CragGeminiClient>,
+    google_ai_plan_client: Option<Arc<GoogleAiPlanClient>>,
     api_direct_client: Arc<ApiDirectClient>,
     spec_registry: Arc<SpecRegistry>,
     price_catalog: Arc<PriceCatalog>,
@@ -556,6 +558,7 @@ impl FailoverRunner {
             crag_client,
             codex_client,
             gemini_client,
+            google_ai_plan_client: None,
             api_direct_client,
             spec_registry: Arc::clone(global_spec_registry()),
             price_catalog: Arc::new(PriceCatalog::new()),
@@ -584,12 +587,24 @@ impl FailoverRunner {
         self
     }
 
+    pub fn with_google_ai_plan_client(
+        mut self,
+        google_ai_plan_client: Arc<GoogleAiPlanClient>,
+    ) -> Self {
+        self.google_ai_plan_client = Some(google_ai_plan_client);
+        self
+    }
+
     pub fn codex_client(&self) -> &Arc<CodexUdsClient> {
         &self.codex_client
     }
 
     pub fn gemini_client(&self) -> &Arc<CragGeminiClient> {
         &self.gemini_client
+    }
+
+    pub fn google_ai_plan_client(&self) -> Option<&Arc<GoogleAiPlanClient>> {
+        self.google_ai_plan_client.as_ref()
     }
 
     pub fn unfit_cache(&self) -> &Arc<gateway_platform::UnfitFeatureCache> {
@@ -992,6 +1007,7 @@ impl FailoverRunner {
                     quota_headers: None,
                     cooldown_scope: None,
                     exit_id: exit_id.clone(),
+                    ..Default::default()
                 };
                 let _ = guard.release_failure(ReleaseOutcome::Timeout, fail, None);
                 return self.finish_with_last_or_error(
@@ -1052,6 +1068,7 @@ impl FailoverRunner {
                         quota_headers: None,
                         cooldown_scope: None,
                         exit_id: exit_id.clone(),
+                        ..Default::default()
                     };
                     let _ = guard.release_failure(ReleaseOutcome::Error, fail, None);
                     self.emit_usage_log(UsageLogParams {
@@ -1104,6 +1121,7 @@ impl FailoverRunner {
                         quota_headers: None,
                         cooldown_scope: None,
                         exit_id: exit_id.clone(),
+                        ..Default::default()
                     };
                     let _ = guard.release_failure(ReleaseOutcome::Error, fail, None);
                     return Err(GatewayError::Proto(err));
@@ -1120,6 +1138,7 @@ impl FailoverRunner {
                         quota_headers: None,
                         cooldown_scope: None,
                         exit_id: exit_id.clone(),
+                        ..Default::default()
                     };
                     self.emit_attempt_log(RequestAttemptRow {
                         request_id: ctx.request_id.to_string(),
@@ -1269,6 +1288,11 @@ impl FailoverRunner {
                     quota_headers,
                     cooldown_scope: fable_cooldown_scope(class.reason.as_str()),
                     exit_id: exit_id.clone(),
+                    wording_only_ban: class.wording_only_ban,
+                    upstream_reason: class.upstream_reason.clone(),
+                    action_url: class.action_url.clone(),
+                    html_or_edge_403: class.html_or_edge_403,
+                    quota_exhausted_confirmed: class.quota_exhausted_confirmed,
                 };
 
                 let upstream_err_type = extract_upstream_error_type(body_text.as_ref());
@@ -1645,6 +1669,7 @@ impl FailoverRunner {
                             quota_headers,
                             cooldown_scope: None,
                             exit_id: exit_id.clone(),
+                            ..Default::default()
                         };
                         match self
                             .advance_pre_commit_failure(
@@ -1773,6 +1798,7 @@ impl FailoverRunner {
                     quota_headers,
                     cooldown_scope: None,
                     exit_id: exit_id.clone(),
+                    ..Default::default()
                 };
                 self.emit_attempt_log(RequestAttemptRow {
                     request_id: ctx.request_id.to_string(),
@@ -1974,6 +2000,7 @@ impl FailoverRunner {
                     quota_headers,
                     cooldown_scope: None,
                     exit_id: exit_id.clone(),
+                    ..Default::default()
                 };
                 self.emit_attempt_log(RequestAttemptRow {
                     request_id: ctx.request_id.to_string(),
@@ -3600,6 +3627,7 @@ async fn run_committed_stream_pump(
             quota_headers: meta.quota_headers,
             cooldown_scope: None,
             exit_id: guard.exit_id().map(str::to_owned),
+            ..Default::default()
         };
         let rel_outcome = if err.error_class() == ErrorClass::Timeout {
             ReleaseOutcome::Timeout
@@ -4655,6 +4683,7 @@ mod keep_session_home_tests {
                 member_role: MemberRole::Active,
                 weight_tier_override: None,
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: (i + 1) as i32,
             })
             .collect::<Vec<_>>();

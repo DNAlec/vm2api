@@ -7,9 +7,11 @@ pub mod craggemini_client;
 pub mod debug_log;
 pub mod error;
 pub mod failover;
+pub mod google_ai_plan;
 pub mod lease_guard;
 pub mod log_fields;
 pub mod media_materialize;
+pub mod output_limiter;
 pub mod pricing;
 pub mod quota_headers;
 pub mod routing_gates;
@@ -24,9 +26,11 @@ pub use craggemini_client::*;
 pub use debug_log::*;
 pub use error::*;
 pub use failover::*;
+pub use google_ai_plan::*;
 pub use lease_guard::*;
 pub use log_fields::*;
 pub use media_materialize::*;
+pub use output_limiter::*;
 pub use pricing::*;
 pub use quota_headers::*;
 pub use routing_gates::*;
@@ -117,6 +121,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: None,
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -178,6 +183,7 @@ mod tests {
                 member_role: MemberRole::Active,
                 weight_tier_override: Some(10u16.saturating_sub(idx as u16).max(1)),
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: (idx as i32) + 1,
             });
         }
@@ -784,6 +790,7 @@ mod tests {
             initial_telemetry: vec![],
             sticky_reset_watermarks: vec![],
             daily_session_creations: vec![],
+            ..Default::default()
         });
         engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
 
@@ -2657,7 +2664,7 @@ mod tests {
         );
 
         let raw = Bytes::from_static(
-            br#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":128,"tools":[{"name":"my_custom_tool","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"call tool"}]}"#,
+            br#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":128,"tools":[{"name":"my_custom_tool","input_schema":{"type":"object"}},{"name":"bad tool!","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"call tool"}]}"#,
         );
         let inbound = parse_anthropic_inbound(raw).unwrap();
         let ctx = sample_ctx("req-nh-1")
@@ -2671,23 +2678,24 @@ mod tests {
         let downstream = String::from_utf8(collect_rx_bytes(resp.body_rx).await).unwrap();
         wait_until_zero_leases(&engine, 1000).await;
 
-        // 1. Upstream received prepared body (tool rewritten to mcp__* and eager_input_streaming injected).
+        // 1. Upstream received prepared body (valid tool passed flat 1:1, invalid sanitized, eager_input_streaming injected).
         let sent_json: serde_json::Value =
             serde_json::from_slice(&seen_upstream_body.lock().unwrap()).unwrap();
         let sent_tool_name = sent_json["tools"][0]["name"].as_str().unwrap();
-        assert!(
-            sent_tool_name.starts_with("mcp__"),
-            "expected mcp__ tool rewrite in prepared body, got {sent_tool_name}"
+        assert_eq!(
+            sent_tool_name, "my_custom_tool",
+            "expected flat 1:1 passthrough for valid custom tool, got {sent_tool_name}"
         );
+        assert_eq!(sent_json["tools"][1]["name"], "bad_tool_");
         assert_eq!(sent_json["tools"][0]["eager_input_streaming"], true);
 
         // 2. Downstream NEVER sees internal frames (`kin_outbound_headers` / `kin_provider_result`).
         assert!(!downstream.contains("kin_outbound_headers"));
         assert!(!downstream.contains("kin_provider_result"));
-        // 3. Downstream tool name is restored back to `my_custom_tool` via StatefulTransform!
+        // 3. Downstream tool name matches `my_custom_tool`!
         assert!(
             downstream.contains("\"name\":\"my_custom_tool\""),
-            "expected restored tool name in downstream SSE, got: {downstream}"
+            "expected tool name in downstream SSE, got: {downstream}"
         );
 
         // 4. Authoritative billing from `kin_provider_result` (2000 in / 1000 out -> $0.006 + $0.015 = $0.021).
@@ -2953,9 +2961,13 @@ mod tests {
                             *body_store.lock().unwrap() = bytes.to_vec();
                             let parsed: serde_json::Value =
                                 serde_json::from_slice(&bytes).unwrap_or_default();
-                            let wire_tool_name = parsed["tools"][0]["name"]
+                            let wire_tool_0 = parsed["tools"][0]["name"]
                                 .as_str()
-                                .unwrap_or("mcp__custom_calc")
+                                .unwrap_or("custom_calc")
+                                .to_owned();
+                            let wire_tool_1 = parsed["tools"][1]["name"]
+                                .as_str()
+                                .unwrap_or("bad_tool_")
                                 .to_owned();
                             let mapped_tool_id = parsed["messages"][1]["content"][0]["id"]
                                 .as_str()
@@ -2972,14 +2984,14 @@ mod tests {
                                     {
                                         "type": "tool_use",
                                         "id": mapped_tool_id,
-                                        "name": wire_tool_name,
+                                        "name": wire_tool_0,
                                         "input": {"x": 1}
                                     },
                                     {
                                         "type": "tool_addition",
                                         "tool": {
                                             "type": "tool_definition",
-                                            "definition": {"name": wire_tool_name}
+                                            "definition": {"name": wire_tool_1}
                                         }
                                     }
                                 ],
@@ -3032,7 +3044,7 @@ mod tests {
 
         let orig_tool_id = "toolu_01ABCDEFGHIJKLMNOPQRSTUV";
         let raw = Bytes::from(format!(
-            r#"{{"model":"claude-sonnet-4-6","stream":false,"max_tokens":128,"tools":[{{"name":"custom_calc","input_schema":{{"type":"object","properties":{{"x":{{"type":"number"}}}}}}}}],"messages":[{{"role":"user","content":"run"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"{orig_tool_id}","name":"custom_calc","input":{{"x":1}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"{orig_tool_id}","content":"ok"}}]}}]}}"#
+            r#"{{"model":"claude-sonnet-4-6","stream":false,"max_tokens":128,"tools":[{{"name":"custom_calc","input_schema":{{"type":"object","properties":{{"x":{{"type":"number"}}}}}}}},{{"name":"bad tool!","input_schema":{{"type":"object"}}}}],"messages":[{{"role":"user","content":"run"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"{orig_tool_id}","name":"custom_calc","input":{{"x":1}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"{orig_tool_id}","content":"ok"}}]}}]}}"#
         ));
         let inbound = parse_anthropic_inbound(raw).unwrap();
         let opts = gateway_proto::AnthropicBodyPrepOptions {
@@ -3047,17 +3059,18 @@ mod tests {
             .expect("non-streaming request should succeed");
         assert_eq!(resp.status, StatusCode::OK);
 
-        // Upstream received rewritten 3-segment tool name (`mcp__ext__custom_calc`) & anonymized Feistel ID.
+        // Upstream received flat passthrough `custom_calc`, sanitized `bad_tool_`, & anonymized Feistel ID.
         let sent_json: serde_json::Value =
             serde_json::from_slice(&seen_body.lock().unwrap()).unwrap();
-        assert_eq!(sent_json["tools"][0]["name"], "mcp__ext__custom_calc");
+        assert_eq!(sent_json["tools"][0]["name"], "custom_calc");
+        assert_eq!(sent_json["tools"][1]["name"], "bad_tool_");
         assert_eq!(
             sent_json["tools"][0]["input_schema"]["properties"]["x"]["type"],
             "number"
         );
         assert_ne!(sent_json["messages"][1]["content"][0]["id"], orig_tool_id);
 
-        // Downstream non-streaming 2xx JSON has BOTH tool name and Feistel tool ID restored!
+        // Downstream non-streaming 2xx JSON restores BOTH sanitized tool name (`bad tool!`) and Feistel tool ID!
         let downstream_bytes = collect_rx_bytes(resp.body_rx).await;
         let downstream_json: serde_json::Value =
             serde_json::from_slice(&downstream_bytes).expect("valid non-stream json");
@@ -3065,7 +3078,7 @@ mod tests {
         assert_eq!(downstream_json["content"][0]["id"], orig_tool_id);
         assert_eq!(
             downstream_json["content"][1]["tool"]["definition"]["name"],
-            "custom_calc"
+            "bad tool!"
         );
         assert_eq!(engine.health().active_leases, 0);
         server_task.abort();
@@ -4256,6 +4269,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: Some(10),
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 1,
                         },
                         PoolMemberConfig {
@@ -4266,6 +4280,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: Some(5),
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 2,
                         },
                     ],
@@ -4281,6 +4296,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: Some(10),
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -4290,6 +4306,18 @@ mod tests {
         };
         engine.bootstrap(BootstrapRequest {
             controller_epoch: CompactString::const_new("ep-w3"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: snap.clone(),
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+        let default_engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        default_engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-w3-default-off"),
             role: Role::Leader,
             config_version: Some(1),
             config_snapshot: snap,
@@ -4340,8 +4368,82 @@ mod tests {
         fleet.routing_raw = serde_json::json!({ "logging": { "mode": "debug" } });
         let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
 
-        let risk_store = Arc::new(MemRiskStore {
+        // 0) Default snapshot (`refusal_gemini_429_block_enabled` absent -> false):
+        //    Google 429 must NOT trigger 400 stop-loss or persist any 10m session ban!
+        let default_risk_store = Arc::new(MemRiskStore {
             snap: Arc::new(RefusalPolicySnapshot::default()),
+            persisted_session_bans: Mutex::new(Vec::new()),
+        });
+        let default_pre_gate: Arc<dyn PreDispatchGate> = Arc::new(UnifiedPreDispatchGate::new(
+            Arc::clone(&default_risk_store) as Arc<dyn RiskDataStore>,
+        ));
+        let default_runner = FailoverRunner::new(
+            Arc::clone(&default_engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_arc),
+            Arc::new(MockLogSink::default()) as Arc<dyn LogSink>,
+            default_pre_gate,
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let default_out = default_runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req_gem_429_default_off"),
+                endpoint_kind: InboundEndpointKind::Gemini {
+                    path_and_query: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                },
+                method: "POST".to_owned(),
+                path: "/v1beta/models/gemini-2.5-pro:generateContent".to_owned(),
+                headers: HeaderMap::new(),
+                raw_body: Bytes::from_static(
+                    br#"{"contents":[{"role":"user","parts":[{"text":"default off probe"}]}]}"#,
+                ),
+                api_key: ApiKeyAuthRecord {
+                    id: CompactString::const_new("key_w3_default_off"),
+                    rate_multiplier: 1.0,
+                    owner_id: Some(CompactString::const_new("owner-w3")),
+                    tier_policy: Some(serde_json::json!({ "group_id": 9 })),
+                    ..ApiKeyAuthRecord::default()
+                },
+                client_ip: Some(CompactString::const_new("127.0.0.1")),
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(default_resp) = default_out else {
+            panic!(
+                "expected Immediate 429 passthrough when gemini_429_block_enabled is default off"
+            );
+        };
+        assert_eq!(default_resp.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            !String::from_utf8_lossy(&default_resp.body).contains(GEMINI_429_BLOCK_MESSAGE),
+            "default-off must NOT emit 10m refusal_guard copy"
+        );
+        assert!(
+            default_risk_store
+                .persisted_session_bans
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "default-off must NOT persist any 10m Gemini 429 session ban"
+        );
+        // Reset hit counters for the opt-in test below.
+        genv_a_hits.store(0, Ordering::SeqCst);
+        genv_b_hits.store(0, Ordering::SeqCst);
+
+        let mut opt_in_snap = RefusalPolicySnapshot::default();
+        opt_in_snap.settings.insert(
+            "refusal_gemini_429_block_enabled".to_owned(),
+            serde_json::json!(true),
+        );
+        let risk_store = Arc::new(MemRiskStore {
+            snap: Arc::new(opt_in_snap),
             persisted_session_bans: Mutex::new(Vec::new()),
         });
         let pre_gate: Arc<dyn PreDispatchGate> = Arc::new(UnifiedPreDispatchGate::new(Arc::clone(
@@ -4468,11 +4570,13 @@ mod tests {
             node_key: CompactString::const_new("gemini_env:genv-a"),
             model_scope: None,
             permanent_only: false,
+            ..Default::default()
         });
         engine.unrest(scheduler_proto::UnrestRequest {
             node_key: CompactString::const_new("gemini_env:genv-b"),
             model_scope: None,
             permanent_only: false,
+            ..Default::default()
         });
         let mut shared_hdrs = HeaderMap::new();
         shared_hdrs.insert(
@@ -5012,6 +5116,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: Some(10),
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -5525,6 +5630,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: Some(10),
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 1,
                         },
                         PoolMemberConfig {
@@ -5535,6 +5641,7 @@ mod tests {
                             member_role: MemberRole::Active,
                             weight_tier_override: Some(5),
                             sub_weight_override: None,
+                            prompt_mask_override: None,
                             member_order: 2,
                         },
                     ],
@@ -5569,8 +5676,13 @@ mod tests {
                 );
             }
             let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+            let mut opt_in_snap = RefusalPolicySnapshot::default();
+            opt_in_snap.settings.insert(
+                "refusal_gemini_429_block_enabled".to_owned(),
+                serde_json::json!(true),
+            );
             let risk_store = Arc::new(MemRiskStore {
-                snap: Arc::new(RefusalPolicySnapshot::default()),
+                snap: Arc::new(opt_in_snap),
                 bans: Mutex::new(Vec::new()),
             });
             let pre_gate: Arc<dyn PreDispatchGate> = Arc::new(UnifiedPreDispatchGate::new(
@@ -5891,6 +6003,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: Some(10),
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -6096,6 +6209,7 @@ mod tests {
             member_role: MemberRole::Active,
             weight_tier_override: None,
             sub_weight_override: None,
+            prompt_mask_override: None,
             member_order: 1,
         };
         engine.bootstrap(BootstrapRequest {
@@ -6623,6 +6737,7 @@ mod tests {
                 member_role: MemberRole::Active,
                 weight_tier_override: Some(weight),
                 sub_weight_override: None,
+                prompt_mask_override: None,
                 member_order: order,
             };
             let snap = ConfigSnapshot {
@@ -6653,6 +6768,7 @@ mod tests {
                 initial_telemetry: vec![],
                 sticky_reset_watermarks: vec![],
                 daily_session_creations: vec![],
+                ..Default::default()
             });
 
             // Warm up Provider::Google so `poison_tracker` treats the provider as healthy.
@@ -6709,6 +6825,7 @@ mod tests {
                 quota_headers: None,
                 cooldown_scope: None,
                 exit_id: None,
+                ..Default::default()
             });
 
             let mut fleet = MockFleetStore {
@@ -7019,6 +7136,7 @@ mod tests {
                     member_role: MemberRole::Active,
                     weight_tier_override: Some(10),
                     sub_weight_override: None,
+                    prompt_mask_override: None,
                     member_order: 1,
                 }],
                 ..Default::default()
@@ -7335,6 +7453,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -7861,6 +7980,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: None,
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -8222,6 +8342,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: Some(10),
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()
@@ -8898,6 +9019,7 @@ mod tests {
                         member_role: MemberRole::Active,
                         weight_tier_override: Some(10),
                         sub_weight_override: None,
+                        prompt_mask_override: None,
                         member_order: 1,
                     }],
                     ..Default::default()

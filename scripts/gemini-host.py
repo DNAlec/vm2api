@@ -8797,7 +8797,9 @@ class Host:
             with self.lock:
                 getattr(self, "_provisioning", set()).discard(identifier)
 
-    def _clear_eligibility_on_inference_success_locked(self, identifier):
+    def _clear_eligibility_on_inference_success_locked(
+        self, identifier, *, force_verify=False, mark_verified=True
+    ):
         env = self.environments.get(identifier)
         if not env:
             return False
@@ -8809,8 +8811,17 @@ class Host:
             or "validation_url" in account
             or "appeal_url" in account
             or "upstream_reason" in account
+            or account.get("http_status") == 403
+            or account.get("error_code")
+            in (
+                "gemini_account_verification_required",
+                "gemini_location_unsupported",
+                "gemini_client_unsupported",
+                "gemini_account_ineligible",
+                "gemini_account_suspended",
+            )
         )
-        if not had_blocking:
+        if not had_blocking and not force_verify:
             return False
         account.pop("eligibility", None)
         account.pop("validation_url", None)
@@ -8818,9 +8829,11 @@ class Host:
         account.pop("upstream_reason", None)
         account.pop("error_code", None)
         account.pop("error_message", None)
+        account.pop("http_status", None)
         ts = now()
         account["checked_at"] = ts
-        account["eligibility_verified_at"] = ts
+        if mark_verified:
+            account["eligibility_verified_at"] = ts
         if account.get("state") not in ("ok", "partial"):
             account["state"] = "ok"
         # Persist without invalidating last_inference binding (do not mutate updated_at).
@@ -9007,7 +9020,7 @@ class Host:
                         or cur.get("auth_state") != "authorized"
                         or (cur.get("account") or {}).get("eligibility")
                         not in BLOCKING_ACCOUNT_ELIGIBILITIES
-                        or not cur.get("call_models")
+                        or not (cur.get("call_models") or (cur.get("account") or {}).get("models"))
                         or self.running(identifier)
                         or identifier in self.terminals
                         or identifier in self.pending
@@ -11327,6 +11340,11 @@ class Host:
             ):
                 account.pop("eligibility", None)
                 account.pop("validation_url", None)
+                account.pop("appeal_url", None)
+                account.pop("upstream_reason", None)
+                account.pop("error_code", None)
+                account.pop("error_message", None)
+                account.pop("http_status", None)
                 account["eligibility_verified_at"] = prev_verified_at or now()
             streaks = getattr(self, "_periodic_check_error_streaks", None)
             if streaks is None:
@@ -12741,6 +12759,14 @@ class Host:
                 "payload_mode": self.payload_mode,
                 "payload_issue": self.payload_issue,
             }
+        if operation == "clear-eligibility":
+            verified = bool(body.get("verified"))
+            cleared = self._clear_eligibility_on_inference_success_locked(
+                identifier,
+                force_verify=verified,
+                mark_verified=verified,
+            )
+            return {**self.view(env), "cleared": cleared}
         if operation == "license-machine-code":
             return self.run_craggemini_license_cli(env, ["--license-machine-code"])
         if operation == "license-activate":
@@ -14093,6 +14119,7 @@ class ControlHandler(BaseHTTPRequestHandler):
                 "authorize-rt",
                 "complete",
                 "refresh",
+                "clear-eligibility",
                 "token-refresh",
                 "disable",
                 "enable",
