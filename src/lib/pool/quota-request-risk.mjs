@@ -23,6 +23,7 @@ export const DEFAULT_LARGE_COLD_UNCACHED_TOKENS = 100_000
 /** Unknown images are treated as uncached vision tiles. */
 const IMAGE_TOKENS = 1600
 const IMAGE_TYPES = new Set(['image', 'input_image', 'image_url'])
+const MAX_MISS_WATERMARKS = 4096
 
 export function largeColdThresholdOf(quota = {}) {
   const n = Number(quota?.large_cold_uncached_tokens)
@@ -187,7 +188,7 @@ export class VerifiedQuotaReads {
       read < largeColdThresholdOf(quota)
     ) {
       // Retain the newest request's timestamp so an older in-flight hit cannot restore stale evidence.
-      this.#store(key, { startedAt: request.startedAt }, ttl, now)
+      this.#reads.delete(key)
       this.#misses.delete(key)
       if (this.#misses.size >= MAX_MISS_WATERMARKS) this.#misses.delete(this.#misses.keys().next().value)
       this.#misses.set(key, request.startedAt)

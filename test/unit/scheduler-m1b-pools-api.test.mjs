@@ -1,14 +1,3 @@
-import { beforeEach as beforeDatabaseTest, afterEach as afterDatabaseTest } from 'node:test'
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
-
-let testDatabase
-beforeDatabaseTest(async () => {
-  testDatabase = await openTestDatabase({ global: true, prefix: 'scheduler_m1b_pools_api' })
-})
-afterDatabaseTest(async () => {
-  await testDatabase?.close()
-})
-
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
