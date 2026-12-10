@@ -968,9 +968,15 @@ test('verified-read misses prevent older in-flight hits from restoring stale evi
   verifiedReads.remember(request, 'acct', hit, quota, 1050)
   assert.equal(risk(1100).coldReason, 'verified_cache_read')
 
-  verifiedReads.remember({ ...request, startedAt: 2100 }, 'acct', miss, quota, 2150)
+  const newerMiss = { ...request, startedAt: 2100 }
+  const olderHit = { ...request, startedAt: 2000 }
+  verifiedReads.begin(newerMiss)
+  verifiedReads.begin(olderHit)
+  verifiedReads.remember(newerMiss, 'acct', miss, quota, 2150)
+  verifiedReads.finish(newerMiss)
   assert.equal(risk(2200).largeCold, true)
-  verifiedReads.remember({ ...request, startedAt: 2000 }, 'acct', hit, quota, 2250)
+  verifiedReads.remember(olderHit, 'acct', hit, quota, 2250)
+  verifiedReads.finish(olderHit)
   assert.equal(risk(2300).largeCold, true, 'an older hit must not undo the newer miss')
 
   verifiedReads.remember({ ...request, startedAt: 2400 }, 'acct', hit, quota, 2450)
@@ -1030,16 +1036,23 @@ test('verified-read misses win timestamp ties regardless of completion order', (
     [hit, miss],
   ]) {
     const verifiedReads = new VerifiedQuotaReads()
-    const request = { body, readScope: 'caller-scope', verifiedReads, startedAt: 2000 }
-    verifiedReads.remember(request, 'acct', completions[0], quota, 2100)
-    verifiedReads.remember(request, 'acct', completions[1], quota, 2200)
+    const missRequest = { body, readScope: 'caller-scope', verifiedReads, startedAt: 2000 }
+    const hitRequest = { ...missRequest }
+    verifiedReads.begin(missRequest)
+    verifiedReads.begin(hitRequest)
+    const completionRequests = completions.map((usage) => (usage === miss ? missRequest : hitRequest))
+    verifiedReads.remember(completionRequests[0], 'acct', completions[0], quota, 2100)
+    verifiedReads.finish(completionRequests[0])
+    verifiedReads.remember(completionRequests[1], 'acct', completions[1], quota, 2200)
+    verifiedReads.finish(completionRequests[1])
+    const request = missRequest
     assert.equal(verifiedReads.uncachedTokens(request, 'acct', 2300), null)
     verifiedReads.remember({ ...request, startedAt: 2400 }, 'acct', hit, quota, 2450)
     assert.notEqual(verifiedReads.uncachedTokens(request, 'acct', 2500), null)
   }
 })
 
-test('verified-read eviction cannot revive stale hits and later requests can rebuild evidence', () => {
+test('verified-read miss floods reject related stale hits without blocking unrelated in-flight reads', () => {
   const quota = { large_cold_uncached_tokens: 100 }
   const verifiedReads = new VerifiedQuotaReads()
   const body = {
@@ -1049,26 +1062,42 @@ test('verified-read eviction cannot revive stale hits and later requests can reb
       { role: 'assistant', content: 'tail' },
     ],
   }
-  const request = { body, readScope: 'caller-scope', verifiedReads, startedAt: 2000 }
-  const survivor = { ...request, readScope: 'surviving-scope', startedAt: 1000 }
   const hit = { input_tokens: 2, cache_read_input_tokens: 500, cache_creation_input_tokens: 4 }
   const miss = { input_tokens: 500, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
-  verifiedReads.remember(request, 'acct', miss, quota, 2050)
-  verifiedReads.remember(survivor, 'surviving-acct', hit, quota, 2050)
-  for (let i = 0; i < 8191; i++) {
-    verifiedReads.remember({ ...request, readScope: `other-${i}`, startedAt: 2100 }, 'other-acct', miss, quota, 2200)
+  const staleHit = { body, readScope: 'flood-0', verifiedReads, startedAt: 1500 }
+  const firstMiss = { ...staleHit, startedAt: 2000 }
+  const unrelatedHit = { body, readScope: 'unrelated-scope', verifiedReads, startedAt: 1800 }
+  const risk = (request, now) =>
+    estimateRequestRisk(body, {
+      accountId: 'acct',
+      sessionId: 'quota-flood-new-outbound-session',
+      threshold: 100,
+      now,
+      quotaRequest: request,
+    })
+
+  verifiedReads.begin(staleHit)
+  verifiedReads.begin(firstMiss)
+  verifiedReads.begin(unrelatedHit)
+  verifiedReads.remember(firstMiss, 'acct', miss, quota, 2050)
+  verifiedReads.finish(firstMiss)
+  for (let i = 1; i < 9000; i++) {
+    const request = { ...firstMiss, readScope: `flood-${i}` }
+    verifiedReads.begin(request)
+    verifiedReads.remember(request, 'acct', miss, quota, 2200)
+    verifiedReads.finish(request)
   }
 
-  verifiedReads.remember({ ...request, startedAt: 1000 }, 'acct', hit, quota, 2250)
-  assert.equal(verifiedReads.uncachedTokens(request, 'acct', 2300), null, 'eviction must not revive the older hit')
-  assert.notEqual(verifiedReads.uncachedTokens(survivor, 'surviving-acct', 2300), null)
+  verifiedReads.remember(staleHit, 'acct', hit, quota, 2250)
+  verifiedReads.finish(staleHit)
+  assert.equal(risk(staleHit, 2300).largeCold, true, 'a late hit from the missed scope stays rejected')
+  verifiedReads.remember(unrelatedHit, 'acct', hit, quota, 2250)
+  verifiedReads.finish(unrelatedHit)
+  assert.equal(risk(unrelatedHit, 2300).coldReason, 'verified_cache_read', 'unrelated evidence remains usable')
 
-  // The eviction cutoff must still let an in-flight miss invalidate older evidence for a retained key.
-  verifiedReads.remember({ ...survivor, startedAt: 1500 }, 'surviving-acct', miss, quota, 2350)
-  assert.equal(verifiedReads.uncachedTokens(survivor, 'surviving-acct', 2400), null)
-  verifiedReads.remember({ ...request, startedAt: 2500 }, 'acct', hit, quota, 2550)
-  assert.notEqual(verifiedReads.uncachedTokens(request, 'acct', 2600), null)
-  const newScope = { ...request, readScope: 'new-scope', startedAt: 2700 }
-  verifiedReads.remember(newScope, 'new-acct', hit, quota, 2750)
-  assert.notEqual(verifiedReads.uncachedTokens(newScope, 'new-acct', 2800), null)
+  const later = { ...firstMiss, startedAt: 2500 }
+  verifiedReads.begin(later)
+  verifiedReads.remember(later, 'acct', hit, quota, 2550)
+  verifiedReads.finish(later)
+  assert.equal(risk(later, 2600).coldReason, 'verified_cache_read')
 })

@@ -3438,7 +3438,8 @@ need_local_redis_state() {
 is_local_port_busy() {
   local port="$1"
   if command -v ss >/dev/null 2>&1; then
-    ss -ltnH "sport = :${port}" 2>/dev/null | grep -q . && return 0
+    ss -ltnH "sport = :${port}" 2>/dev/null |
+      awk -v port="$port" '$4 == "127.0.0.1:" port || $4 == "0.0.0.0:" port || $4 == "*:" port || $4 == "[::]:" port { found=1 } END { exit !found }' && return 0
   fi
   if command -v python3 >/dev/null 2>&1; then
     python3 -c 'import socket,sys

@@ -57,6 +57,15 @@ class CragOsSyncFailureTests(unittest.TestCase):
         self.assertIn("rc=0", res.stdout)
         self.assertIn("crag-os-sync", res.stdout + res.stderr)
 
+    def test_loopback_port_probe_ignores_listener_on_other_interface(self):
+        res = run_defs(
+            'ss() { printf "LISTEN 0 128 192.168.1.20:6380 0.0.0.0:*\\n"; }\n'
+            'python3() { return 1; }\n'
+            'if is_local_port_busy 6380; then echo BUSY; else echo FREE; fi\n'
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "FREE")
+
     def test_dual_redis_rejects_busy_state_redis_port(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / ".env").write_text(
