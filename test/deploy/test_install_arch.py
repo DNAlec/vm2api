@@ -733,14 +733,14 @@ resolve_host_arch() {{ HOST_ARCH=amd64; }}
 print_banner() {{ :; }}
 local_version() {{ echo 2.0.15; }}
 resolve_sqlite_upgrade_choice() {{ UPGRADE_SQLITE_ACTION=; UPGRADE_RESOLVED_TAG="$1"; }}
-checkout_tag() {{ git -C "$INSTALL_DIR" checkout -fq --detach {target_head}; }}
+checkout_tag() {{ SOURCE_UPGRADE_TARGET={target_head}; git -C "$INSTALL_DIR" checkout -fq --detach {target_head}; }}
 prepare_arch_env() {{ :; }}
 prepare_arm64_host() {{ return 1; }}
 release_notes() {{ :; }}
 cmd_upgrade
 ''')
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(git("rev-parse", "HEAD"), original_head)
+            self.assertEqual(git("rev-parse", "HEAD"), original_head, result.stdout + result.stderr)
             self.assertEqual(git("branch", "--show-current"), original_branch)
             self.assertEqual((root / "docker-compose.yml").read_text(), "custom compose\n")
             self.assertEqual((root / "VERSION").read_text(), "2.0.15\n")
@@ -773,13 +773,16 @@ snapshot_upgrade_state v2.0.16
 INSTALL_DIR="{tmp}"
 GITHUB_REPO=example/fork
 ensure_git_safe() {{ :; }}
+source_upgrade_begin() {{ SOURCE_UPGRADE_SNAPSHOT=; SOURCE_UPGRADE_READY=0; }}
+source_staged_checkout_safe() {{ :; }}
+source_environment_checkout_safe() {{ :; }}
 git() {{ printf '%s\\n' "$*" >> "{trace}"; case "$1" in fetch) return {1 if failure else 0} ;; rev-parse) echo abc123 ;; esac; }}
 checkout_tag v2.0.16-nekocloud.1
 ''')
                 self.assertEqual(result.returncode, int(failure), result.stderr)
                 calls = trace.read_text().splitlines()
                 self.assertEqual(calls[0], "fetch --no-tags https://github.com/example/fork.git refs/tags/v2.0.16-nekocloud.1")
-                self.assertEqual(len(calls), 1 if failure else 4)
+                self.assertEqual(len(calls), 1 if failure else 6)
                 if not failure:
                     self.assertEqual(calls[-1], "checkout --no-overwrite-ignore --detach abc123")
 

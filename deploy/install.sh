@@ -916,8 +916,8 @@ restore_upgrade_state() {
     current_head="$(git -C "$INSTALL_DIR" rev-parse HEAD)" || return 1
     current_branch="$(git -C "$INSTALL_DIR" symbolic-ref -q --short HEAD || true)"
     if [ "$current_head" != "$head" ] || [ "$current_branch" != "$branch" ]; then
-      staged_checkout_safe "$head" || return 1
-      (cd "$INSTALL_DIR" && installed_env_checkout_safe "$head") || return 1
+      source_staged_checkout_safe "$head" || return 1
+      source_environment_checkout_safe "$head" || return 1
       # Never reset the index or working tree just because a fetch failed.
       # A conflicting local edit must stop recovery instead of being discarded.
       if [ -n "$branch" ] && [ "$(git -C "$INSTALL_DIR" rev-parse "refs/heads/$branch" 2>/dev/null || true)" = "$head" ]; then
