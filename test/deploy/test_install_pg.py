@@ -66,6 +66,24 @@ class CragOsSyncFailureTests(unittest.TestCase):
 
 
 class InstallPgEnvAndComposeTests(unittest.TestCase):
+    def test_dual_redis_port_autoselection_skips_state_redis_port(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".env").write_text(
+                "VM2API_REDIS_PORT=6379\nVM2API_REDIS_STATE_PORT=6380\n", encoding="utf-8"
+            )
+            (Path(tmp) / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            res = run_defs(
+                f'INSTALL_DIR="{tmp}"\n'
+                'docker() { [ "$1" = info ] && return 0; return 0; }\n'
+                'is_local_port_busy() { [ "$1" = 6379 ]; }\n'
+                'container_owns_port() { return 1; }\n'
+                'REDIS_PORT_EXPLICIT=0\n'
+                'resolve_local_db_ports 0 1 1\n'
+                'env_get VM2API_REDIS_PORT\n'
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip().splitlines()[-1], "6381")
+
     def test_keep_sqlite_rejects_pg_only_pin_before_selecting_release_assets(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "data").mkdir()

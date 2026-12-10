@@ -1058,7 +1058,15 @@ test('verified-read: a flood of misses neither evicts warm evidence nor grows th
     verifiedReads.remember({ ...first, readScope: `flood-${i}` }, 'acct', readOrderingMiss, readOrderingQuota, 2050)
   }
   assert.equal(readOrderingRisk(verifiedReads, warm, 2100).coldReason, 'verified_cache_read', 'warm evidence survives')
-  // The newest watermark is still enforced; the oldest was dropped to honour the cap (a late hit there is accepted).
+  // The newest watermark is still enforced; after an old watermark is evicted, an older in-flight hit is rejected conservatively.
+  verifiedReads.remember(
+    { ...first, readScope: 'flood-0', startedAt: 1500 },
+    'acct',
+    readOrderingHit,
+    readOrderingQuota,
+    2200,
+  )
+  assert.equal(readOrderingRisk(verifiedReads, first, 2300, { readScope: 'flood-0' }).largeCold, true)
   verifiedReads.remember(
     { ...first, readScope: 'flood-8999', startedAt: 1500 },
     'acct',
@@ -1077,5 +1085,7 @@ test('verified-read: a flood of misses neither evicts warm evidence nor grows th
   )
   assert.equal(readOrderingRisk(verifiedReads, first, 2300, { readScope: 'flood-5000' }).largeCold, true)
   verifiedReads.remember({ ...first, startedAt: 1500 }, 'acct', readOrderingHit, readOrderingQuota, 2200)
+  assert.equal(readOrderingRisk(verifiedReads, first, 2300).largeCold, true)
+  verifiedReads.remember({ ...first, startedAt: 2100 }, 'acct', readOrderingHit, readOrderingQuota, 2200)
   assert.equal(readOrderingRisk(verifiedReads, first, 2300).coldReason, 'verified_cache_read')
 })

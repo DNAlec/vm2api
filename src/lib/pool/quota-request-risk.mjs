@@ -158,13 +158,14 @@ export class VerifiedQuotaReads {
   #reads = new BoundedLruCache()
   #lastEvictionAt = -Infinity
   #misses = new Map()
+  #lastMissEvictionAt = -Infinity
 
   remember(request, accountId, usage, quota, now = Date.now()) {
     if (!request.readScope || !accountId) return
     const key = JSON.stringify([request.readScope, accountId])
     const previous = this.#reads.get(key, now).value
     // Missing entries may have lost a newer miss to capacity eviction. Only fresh requests may rebuild them.
-    if (!previous && request.startedAt <= this.#lastEvictionAt) return
+    if (!previous && request.startedAt <= Math.max(this.#lastEvictionAt, this.#lastMissEvictionAt)) return
     if (previous && previous.startedAt > request.startedAt) return
     // Millisecond timestamps cannot order simultaneous requests; a miss wins ties in either completion order.
     if (previous && previous.startedAt === request.startedAt && !previous.digest) return
@@ -190,7 +191,11 @@ export class VerifiedQuotaReads {
       // Retain the newest request's timestamp so an older in-flight hit cannot restore stale evidence.
       this.#reads.delete(key)
       this.#misses.delete(key)
-      if (this.#misses.size >= MAX_MISS_WATERMARKS) this.#misses.delete(this.#misses.keys().next().value)
+      if (this.#misses.size >= MAX_MISS_WATERMARKS) {
+        const oldestKey = this.#misses.keys().next().value
+        this.#lastMissEvictionAt = Math.max(this.#lastMissEvictionAt, this.#misses.get(oldestKey))
+        this.#misses.delete(oldestKey)
+      }
       this.#misses.set(key, request.startedAt)
       return
     }

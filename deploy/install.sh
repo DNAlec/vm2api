@@ -3458,7 +3458,7 @@ container_owns_port() {
 }
 
 resolve_local_db_ports() {
-  local want_pg="$1" want_redis="$2"
+  local want_pg="$1" want_redis="$2" want_state_redis="${3:-0}"
   # Only check real host ports when docker-compose.yml exists and Docker daemon is reachable.
   [ -f "${INSTALL_DIR}/docker-compose.yml" ] || return 0
   command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 || return 0
@@ -3488,26 +3488,39 @@ resolve_local_db_ports() {
   fi
 
   if [ "$want_redis" = 1 ]; then
-    local r_port p found=0
+    local r_port state_port p found=0
     r_port="$(env_get VM2API_REDIS_PORT)"
     r_port="${r_port:-6379}"
-    if is_local_port_busy "$r_port" && ! container_owns_port redis "$r_port"; then
+    state_port="$(env_get VM2API_REDIS_STATE_PORT)"
+    state_port="${state_port:-6380}"
+    if [ "$want_state_redis" = 1 ] && [ "$r_port" = "$state_port" ]; then
+      if [ "$REDIS_PORT_EXPLICIT" = 1 ]; then
+        err "Redis 与状态 Redis 不能共用主机端口 ${r_port}，请更换 --redis-port 或调整 VM2API_REDIS_STATE_PORT"
+        exit 1
+      fi
+      r_port=
+    fi
+    if { [ -z "$r_port" ] || { is_local_port_busy "$r_port" && ! container_owns_port redis "$r_port"; }; }; then
       if [ "$REDIS_PORT_EXPLICIT" = 1 ]; then
         err "Redis 指定端口 127.0.0.1:${r_port} 已被本机其他服务占用，请更换 --redis-port"
         exit 1
       fi
       for p in $(seq 6380 6409); do
-        if ! is_local_port_busy "$p"; then
-          warn "Redis 默认端口 127.0.0.1:${r_port} 已被其他服务占用，自动改用空闲端口 ${p}"
+        if { [ "$want_state_redis" != 1 ] || [ "$p" != "$state_port" ]; } && ! is_local_port_busy "$p"; then
+          warn "Redis 主机端口 ${r_port:-默认端口} 不可用，自动改用空闲端口 ${p}"
           env_set VM2API_REDIS_PORT "$p"
           found=1
           break
         fi
       done
       if [ "$found" != 1 ]; then
-        err "Redis 端口 ${r_port} 及 6380-6409 均被占用，请用 --redis-port 指定空闲端口"
+        err "Redis 端口不可用或与状态 Redis 冲突，且 6380-6409 没有可用端口，请调整 Redis 端口配置"
         exit 1
       fi
+    fi
+    if [ "$want_state_redis" = 1 ] && [ "$r_port" = "$state_port" ]; then
+      err "Redis 与状态 Redis 不能共用主机端口 ${r_port}，请调整 VM2API_REDIS_STATE_PORT"
+      exit 1
     fi
   fi
 }
