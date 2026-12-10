@@ -1591,13 +1591,22 @@ cmd_upgrade
             self.assertRegex(env_text, r"REDIS_PASSWORD=[0-9a-f]{48}\n")
 
 
-ROLLBACK_DEFINITIONS = REPLACE_PG.read_text().split('\nif [ "$DO_STATUS" = 1 ]; then\n')[0]
+_REPLACE_PG_SOURCE = REPLACE_PG.read_text()
+ROLLBACK_DEFINITIONS = _REPLACE_PG_SOURCE.split('\nif [ "$DO_STATUS" = 1 ]; then\n')[0]
+_CLEANUP_START = _REPLACE_PG_SOURCE.index("cleanup_on_failure() {")
+_CLEANUP_END = _REPLACE_PG_SOURCE.index("\n}\n", _CLEANUP_START) + 3
+ROLLBACK_DEFINITIONS += "\n" + _REPLACE_PG_SOURCE[_CLEANUP_START:_CLEANUP_END]
 ROLLBACK_STUBS = """
 ORIGINAL_STOP="$(declare -f stop_control_plane)"
 detect_mode() { echo docker; }
+resolve_host_data_dir() { echo "$INSTALL_DIR/data"; }
+render_rollback_service() {
+  if [ "${3:-}" = database ]; then printf '%s\n' "${SQLITE_PATH:-$INSTALL_DIR/data/kin.db}"; fi
+}
 detect_bluegreen_active() { :; }
 stop_control_plane() { echo stop >> "$INSTALL_DIR/events"; }
 start_control_plane() { echo start >> "$INSTALL_DIR/events"; }
+start_rollback_control_plane() { start_control_plane; }
 restore_gemini_postgres_env() { :; }
 curl() { return 0; }
 """
@@ -1657,7 +1666,21 @@ class RollbackSafetyTests(unittest.TestCase):
 
     def test_old_backup_requires_explicit_sqlite_instead_of_guessing_custom_bind(self):
         self.backup()
-        self.assert_untouched(self.run_script())
+        custom_bind = self.root / "operator-data/custom.db"
+        custom_bind.parent.mkdir()
+        custom_bind.write_bytes(b"a different custom database")
+        # Model Compose rendering a custom bind while the caller has not
+        # explicitly identified that SQLite path.
+        stubs = ROLLBACK_STUBS.replace(
+            '"${SQLITE_PATH:-$INSTALL_DIR/data/kin.db}"',
+            '"${SQLITE_PATH:-$INSTALL_DIR/operator-data/custom.db}"',
+        )
+        result = subprocess.run(
+            ["bash", "-s"], input=ROLLBACK_DEFINITIONS + stubs + "do_rollback",
+            env=dict(os.environ, VM2API_DIR=str(self.root)), text=True,
+            capture_output=True, timeout=12,
+        )
+        self.assert_untouched(result)
 
     def test_legacy_backup_can_be_verified_with_explicit_original_path(self):
         self.backup()
@@ -1702,6 +1725,7 @@ do_rollback
     def test_catchup_snapshot_requires_manual_recovery(self):
         backup = self.backup(identity=True)
         (backup / "pre-catchup").mkdir()
+        (backup / "catchup-started").touch()
         self.assert_untouched(self.run_script())
 
     def test_incomplete_identity_does_not_fall_back_to_legacy(self):
@@ -1715,6 +1739,7 @@ MODE=docker
 BG_ACTIVE=""
 MIGRATION_COMMITTED=0
 MIGRATION_BACKUP_DIR="{backup}"
+SRC_SQLITE="$INSTALL_DIR/data/kin.db"
 {stubs}
 trap cleanup_on_failure EXIT
 {failure}

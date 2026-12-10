@@ -971,9 +971,9 @@ export function PreviewCanvas({
                       一次性永久授权（送 {accessPass.bonus_slots} 槽 ·{' '}
                       {accessPass.bonus_days} 天）
                     </dt>
-                     <dd className='font-medium'>
-                       {yuan(accessPass.amount_minor)}
-                     </dd>
+                    <dd className='font-medium'>
+                      {yuan(accessPass.amount_minor)}
+                    </dd>
                   </>
                 )}
                 {extensionEstimate != null &&

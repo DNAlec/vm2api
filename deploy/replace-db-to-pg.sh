@@ -1863,7 +1863,7 @@ run_offline_sqlite_catchup() {
   if [ -f "${sqlite_file}-shm" ]; then cp -a "${sqlite_file}-shm" "${pre_dir}/kin.db-shm"; fi
   # The parent backup directory is private; preserve original file modes.
   # Bind recovery to the actual database, never to an inferred default path.
-  record_sqlite_identity "$sqlite_file" "$backup_dir"
+  record_rollback_sqlite "$sqlite_file" "$backup_dir"
   # Mark the complete snapshot before running any code that may modify SQLite.
   : >"${backup_dir}/catchup-started"
   rm -f "${backup_dir}/snapshot-incomplete"
@@ -1917,12 +1917,36 @@ record_sqlite_identity() {
     stat -Lc '%d:%i' -- "$1" >"$2/sqlite-source-id"
 }
 
+record_rollback_sqlite() {
+  record_sqlite_identity "$1" "$2" || return 1
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "$PWD" "$1" ;;
+  esac >"$2/sqlite-source-input-path"
+}
+
+require_plain_rollback_path() {
+  local remaining="$1" prefix="" component
+  case "$remaining" in /*) ;; *) remaining="$PWD/$remaining" ;; esac
+  while [ -n "$remaining" ]; do
+    component="${remaining%%/*}"
+    if [ "$remaining" = "$component" ]; then remaining=""; else remaining="${remaining#*/}"; fi
+    [ -n "$component" ] || continue
+    prefix="$prefix/$component"
+    if [ -L "$prefix" ]; then
+      err "回滚路径经过软链，无法安全自动恢复: ${prefix}"
+      return 1
+    fi
+  done
+}
+
 # An ordinary migration never needs to rewrite the source. Refuse rather
 # than allowing the old runtime to create an empty database or open a
 # different one. For older backups without an inode, matching DB+WAL bytes
 # at the effective rollback path are the only admissible evidence.
 verify_plain_rollback_sqlite() {
-  local saved="$1" actual="$2" recorded identity
+  local saved="$1" actual="$2" recorded identity input
+  require_plain_rollback_path "$actual" || return 1
   [ -f "$actual" ] && [ -s "$actual" ] || { err "原 SQLite 不存在或为空，未切库；请核实 $saved/kin.db"; return 1; }
   actual="$(realpath -e -- "$actual")" || return 1
   if [ -n "$SQLITE_PATH" ] && [ "$(realpath -e -- "$SQLITE_PATH")" != "$actual" ]; then
@@ -1930,6 +1954,11 @@ verify_plain_rollback_sqlite() {
   fi
   if [ -e "$saved/sqlite-source-path" ] || [ -e "$saved/sqlite-source-id" ]; then
     recorded="$(cat "$saved/sqlite-source-path")" && identity="$(cat "$saved/sqlite-source-id")" || return 1
+    if [ -f "$saved/sqlite-source-input-path" ]; then
+      input="$(cat "$saved/sqlite-source-input-path")" || return 1
+      require_plain_rollback_path "$input" || return 1
+      [ "$(realpath -e -- "$input")" = "$recorded" ] || return 1
+    fi
     [ "$recorded" = "$actual" ] && [ "$identity" = "$(stat -Lc '%d:%i' -- "$actual")" ] || {
       err "回滚目标与原 SQLite 的路径或文件身份不同；未切库"; return 1;
     }
@@ -2559,6 +2588,13 @@ rollback_git_checkout() {
   rollback_staged_checkout_safe "$current" "$prev" || return 1
   if [ "$action" = verify ]; then
     guard_rollback_checkout_file "$dir" "$ENV_FILE" || return 1
+    # A rollback checkout must not silently restore PG credentials from an
+    # older tracked dotenv file while the PostgreSQL service is still active.
+    if git -C "$INSTALL_DIR" rev-parse --verify --quiet "${prev}^{commit}" >/dev/null; then
+      while IFS= read -r -d '' file; do
+        case "$(basename -- "$file")" in .env*) guard_rollback_checkout_file "$dir" "$INSTALL_DIR/$file" || return 1 ;; esac
+      done < <(git -C "$INSTALL_DIR" diff --no-renames --name-only -z "$current" "$prev" --)
+    fi
     if [ -L "$dir/links/.env" ]; then
       local link
       link="$(readlink -- "$dir/links/.env")" || return 1
@@ -2723,6 +2759,10 @@ do_rollback() {
   info "开始回滚到 SQLite（模式=${mode}${bg_active:+/bluegreen:${bg_active}}，保留 PostgreSQL 数据以便排障）..."
 
   rollback_git_checkout "$latest_backup_dir" verify || return 1
+  if [ -f "$latest_backup_dir/VERSION.bak" ] && [ -n "$(git -C "$INSTALL_DIR" status --porcelain -- VERSION)" ]; then
+    err "VERSION 有本地修改，拒绝用迁移备份覆盖；请先处理该修改"
+    return 1
+  fi
   validate_rollback_image "$mode" "$bg_active" "$latest_backup_dir" "$latest_backup_dir" || return 1
   require_bluegreen_drained "$bg_active" || return 1
   target="$(rollback_database_for_service "$mode" "$bg_active" "$latest_backup_dir")" || return 1
@@ -3204,6 +3244,10 @@ cleanup_on_failure() {
     err "无法停止控制面，未恢复 SQLite；请检查备份目录 ${MIGRATION_BACKUP_DIR}"
     return 1
   fi
+  if [ -f "$MIGRATION_BACKUP_DIR/snapshot-incomplete" ]; then
+    err "SQLite 快照未完成，控制面保持停止；请检查备份目录 ${MIGRATION_BACKUP_DIR}"
+    return 1
+  fi
   if [ ! -f "$MIGRATION_BACKUP_DIR/catchup-started" ] &&
      ! verify_plain_rollback_sqlite "$MIGRATION_BACKUP_DIR" "$SRC_SQLITE"; then
     err "无法核实原 SQLite，控制面保持停止；请检查备份目录 ${MIGRATION_BACKUP_DIR}"
@@ -3247,7 +3291,7 @@ info "备份原 SQLite 数据库到 ${MIGRATION_BACKUP_DIR}/ ..."
 cp -a "$SRC_SQLITE" "${MIGRATION_BACKUP_DIR}/kin.db"
 [ ! -f "${SRC_SQLITE}-wal" ] || cp -a "${SRC_SQLITE}-wal" "${MIGRATION_BACKUP_DIR}/kin.db-wal"
 [ ! -f "${SRC_SQLITE}-shm" ] || cp -a "${SRC_SQLITE}-shm" "${MIGRATION_BACKUP_DIR}/kin.db-shm"
-[ "$NEED_SQLITE_CATCHUP" = 1 ] || record_sqlite_identity "$SRC_SQLITE" "$MIGRATION_BACKUP_DIR"
+[ "$NEED_SQLITE_CATCHUP" = 1 ] || record_rollback_sqlite "$SRC_SQLITE" "$MIGRATION_BACKUP_DIR"
 rm -f "${MIGRATION_BACKUP_DIR}/snapshot-incomplete"
 chmod 600 "${MIGRATION_BACKUP_DIR}/kin.db"* 2>/dev/null || true
 ok "原 SQLite 备份完成"
