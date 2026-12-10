@@ -1806,10 +1806,10 @@ test('environmentView collapses Google models + emits model_efforts, and panel t
   assert.deepEqual(view.models, ['gemini-4-neon', 'gemini-3.8-flash', 'gemini-3.1-flash-image', 'ag-claude-sonnet-4-6'])
   assert.deepEqual(view.call_models, ['gemini-4-neon', 'gemini-3.8-flash'])
   assert.deepEqual(view.model_efforts, {
-    'gemini-4-neon': { supported_efforts: ['medium', 'high'], default_effort: 'medium' },
-    'gemini-3.8-flash': { supported_efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
-    'gemini-3.1-flash-image': { supported_efforts: [], default_effort: 'off' },
-    'ag-claude-sonnet-4-6': { supported_efforts: ['high'], default_effort: 'high' },
+    'gemini-4-neon': { supported_efforts: ['medium', 'high'], default_effort: 'medium', enabled_efforts: ['medium', 'high'] },
+    'gemini-3.8-flash': { supported_efforts: ['low', 'medium', 'high'], default_effort: 'medium', enabled_efforts: ['low', 'medium', 'high'] },
+    'gemini-3.1-flash-image': { supported_efforts: [], default_effort: 'off', enabled_efforts: [] },
+    'ag-claude-sonnet-4-6': { supported_efforts: ['high'], default_effort: 'high', enabled_efforts: ['high'] },
   })
   const noLoopbackRes = await noLoopbackPanel(
     {
@@ -2409,13 +2409,10 @@ test('Phase B routes parity: observeGeminiError feeds 429 content_rejected to re
   assert.equal(logs.at(-1).error_details?.risk_bucket, 'policy')
   assert.notEqual(logs.at(-1).audit_upstream_400, true, '429 content_rejected must not trigger upstream 400 path')
 
-  // 2. Normal 429 quota_exhausted returns strict 400 refusal_guard 10m copy without polluting global refusal_guards
+  // 2. Normal 429 quota_exhausted passes through 429 by default (gemini_429_block_enabled=false) without polluting global refusal_guards
   mode = 'quota_429'
   const resQuota = await call({ text: 'normal quota prompt' })
-  assert.equal(resQuota.status, 400)
-  assert.equal(resQuota.headers['x-should-retry'], 'false')
-  assert.equal(resQuota.body.error.code, 'refusal_guard')
-  assert.equal(resQuota.body.error.message, '此会话不符合google规范,请更换更为标准的请求格式.封禁10分钟')
+  assert.equal(resQuota.status, 429)
   assert.equal(remembered.length, 1, 'ordinary 429 quota must NOT remember global refusal_guards')
 
   // 3. license_invalid: non-diagnostic client gets masked 429 + warning; internal log retains license_invalid
@@ -4975,7 +4972,23 @@ test('Gemini public handler never bans sessions on local switchNode quota exhaus
   assert.notEqual(r4.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
   assert.equal(bans.size, 0)
 
-  // 5. Genuine Google upstream 429 (Resource has been exhausted) STILL stops on 1 attempt and writes 10m ban.
+  // 5a. Genuine Google upstream 429 with default policy (refusal_gemini_429_block_enabled unset -> false):
+  //     passes through 429 and records 0 session bans.
+  attempted.length = 0
+  scenario = 'real_google_429'
+  const r5Default = makeRes()
+  await handler(
+    makeReq({ contents: [{ role: 'user', parts: [{ text: 'Genuine upstream 429 prompt default off' }] }] }),
+    r5Default,
+  )
+  assert.deepEqual(attempted, ['env-c1'])
+  assert.equal(r5Default.statusCode, 429)
+  assert.notEqual(r5Default.body?.error?.message, GEMINI_429_BLOCK_MESSAGE)
+  assert.equal(bans.size, 0)
+
+  // 5b. Genuine Google upstream 429 with explicit opt-in (refusal_gemini_429_block_enabled=true):
+  //     stops on 1 attempt and writes 10m ban.
+  settingMap.refusal_gemini_429_block_enabled = true
   attempted.length = 0
   scenario = 'real_google_429'
   const r5 = makeRes()

@@ -157,12 +157,45 @@ export class VerifiedQuotaReads {
   #reads = new BoundedLruCache()
   #lastEvictionAt = -Infinity
   #misses = new Map()
+  #missKeysByScope = new Map()
+  #pendingByScope = new Map()
+
+  begin(request) {
+    if (!request?.readScope) return
+    let pending = this.#pendingByScope.get(request.readScope)
+    if (!pending) {
+      pending = new Map()
+      this.#pendingByScope.set(request.readScope, pending)
+    }
+    pending.set(request, request.startedAt)
+  }
+
+  finish(request) {
+    if (!request?.readScope) return
+    const pending = this.#pendingByScope.get(request.readScope)
+    pending?.delete(request)
+    let minPendingAt = Infinity
+    if (pending) {
+      for (const startedAt of pending.values()) minPendingAt = Math.min(minPendingAt, startedAt)
+    }
+    if (pending && pending.size === 0) this.#pendingByScope.delete(request.readScope)
+
+    const keys = this.#missKeysByScope.get(request.readScope)
+    if (!keys) return
+    for (const key of keys) {
+      const missAt = this.#misses.get(key)
+      if (missAt < minPendingAt) {
+        this.#misses.delete(key)
+        keys.delete(key)
+      }
+    }
+    if (keys.size === 0) this.#missKeysByScope.delete(request.readScope)
+  }
 
   remember(request, accountId, usage, quota, now = Date.now()) {
     if (!request.readScope || !accountId) return
     const key = JSON.stringify([request.readScope, accountId])
     const previous = this.#reads.get(key, now).value
-    // Missing entries may have lost a newer miss to capacity eviction. Only fresh requests may rebuild them.
     if (!previous && request.startedAt <= this.#lastEvictionAt) return
     if (previous && previous.startedAt > request.startedAt) return
     // Millisecond timestamps cannot order simultaneous requests; a miss wins ties in either completion order.
@@ -187,10 +220,25 @@ export class VerifiedQuotaReads {
       read < largeColdThresholdOf(quota)
     ) {
       // Retain the newest request's timestamp so an older in-flight hit cannot restore stale evidence.
-      this.#store(key, { startedAt: request.startedAt }, ttl, now)
-      this.#misses.delete(key)
-      if (this.#misses.size >= MAX_MISS_WATERMARKS) this.#misses.delete(this.#misses.keys().next().value)
-      this.#misses.set(key, request.startedAt)
+      this.#reads.delete(key)
+      const pending = this.#pendingByScope.get(request.readScope)
+      const hasOlderPending =
+        pending &&
+        [...pending].some(([candidate, startedAt]) => candidate !== request && startedAt <= request.startedAt)
+      if (hasOlderPending) {
+        this.#misses.set(key, request.startedAt)
+        let keys = this.#missKeysByScope.get(request.readScope)
+        if (!keys) {
+          keys = new Set()
+          this.#missKeysByScope.set(request.readScope, keys)
+        }
+        keys.add(key)
+      } else {
+        this.#misses.delete(key)
+        const keys = this.#missKeysByScope.get(request.readScope)
+        keys?.delete(key)
+        if (keys?.size === 0) this.#missKeysByScope.delete(request.readScope)
+      }
       return
     }
     // Count the previous final message (often a tool result) again on the next

@@ -232,8 +232,10 @@ TARGET_VERSION=v2.0.16; cmd_install
             with self.subTest(content=content), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 project = "services:\n  vm2api:\n    image: scratch\n    env_file: service.env\n"
+                if "redis" in expected:
+                    project += "    environment:\n      REDIS_STATE_HOST: 127.0.0.1\n"
                 if defined:
-                    project += "  postgres:\n    image: scratch\n  redis:\n    image: scratch\n"
+                    project += "  postgres:\n    image: scratch\n  redis:\n    image: scratch\n  redis-state:\n    image: scratch\n"
                 (root / "docker-compose.yml").write_text(project)
                 (root / ".env").write_text("VM2API_DB_DRIVER=postgres\n")
                 (root / "service.env").write_text(content)
@@ -245,13 +247,16 @@ wait_health() { :; }; verify_db_runtime() { :; }; refresh_slot_services() { :; }
 start_stack
 """, {"VM2API_DIR": tmp})
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual((root / "ports").read_text().strip(), f"{int('postgres' in expected)} {int('redis' in expected)}")
+                local_state = "redis" in expected
+                self.assertEqual((root / "ports").read_text().strip(),
+                                 f"{int('postgres' in expected)} {int('redis' in expected)} {int(local_state)}")
                 calls = (root / "calls").read_text().splitlines()
-                if len(expected) == 2:
+                services = expected + (["redis-state"] if local_state else [])
+                if "postgres" in services and "redis" in services and "redis-state" in services:
                     self.assertEqual(calls, ["pull", "up -d"])
                 else:
-                    self.assertEqual(calls, ["pull "+" ".join(expected+["vm2api"]),
-                                             *["up -d "+s for s in expected], "up -d --no-deps vm2api"])
+                    self.assertEqual(calls, ["pull "+" ".join(services+["vm2api"]),
+                                             *["up -d "+s for s in services], "up -d --no-deps vm2api"])
 
     def test_runtime_database_and_mount_drift_refuse_migration_or_normal_upgrade(self):
         self.require_compose()
@@ -449,6 +454,7 @@ prepare_crag_host() { :; }; prepare_docker_crag_apparmor() { :; }
 resolve_local_db_ports() { :; }; wait_local_service_ready() { :; }
 wait_health() { :; }; verify_db_runtime() { :; }; refresh_slot_services() { :; }
 need_local_pg() { [ "$FULL_STACK" = 1 ]; }; need_local_redis() { [ "$FULL_STACK" = 1 ]; }
+need_local_redis_state() { [ "$FULL_STACK" = 1 ]; }
 upgrade_container_identity() { if [ -f "$INSTALL_DIR/recreated" ]; then echo new; else echo old; fi; }
 compose() {
   echo "$*" >> "$INSTALL_DIR/calls"

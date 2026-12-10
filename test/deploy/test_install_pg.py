@@ -57,6 +57,32 @@ class CragOsSyncFailureTests(unittest.TestCase):
         self.assertIn("rc=0", res.stdout)
         self.assertIn("crag-os-sync", res.stdout + res.stderr)
 
+    def test_loopback_port_probe_ignores_listener_on_other_interface(self):
+        res = run_defs(
+            'ss() { printf "LISTEN 0 128 192.168.1.20:6380 0.0.0.0:*\\n"; }\n'
+            'python3() { return 1; }\n'
+            'if is_local_port_busy 6380; then echo BUSY; else echo FREE; fi\n'
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "FREE")
+
+    def test_dual_redis_rejects_busy_state_redis_port(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".env").write_text(
+                "VM2API_REDIS_PORT=6379\nVM2API_REDIS_STATE_PORT=6380\n", encoding="utf-8"
+            )
+            (Path(tmp) / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            res = run_defs(
+                f'INSTALL_DIR="{tmp}"\n'
+                'docker() { [ "$1" = info ] && return 0; return 0; }\n'
+                'is_local_port_busy() { [ "$1" = 6380 ]; }\n'
+                'container_owns_port() { return 1; }\n'
+                'REDIS_PORT_EXPLICIT=0\n'
+                'resolve_local_db_ports 0 1 1\n'
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("状态 Redis 指定端口", res.stderr)
+
     def test_explicit_crag_os_sync_command_still_reports_failure(self):
         res = run_defs(
             "need_root() { :; }\nresolve_host_arch() { HOST_ARCH=amd64; }\n"
@@ -66,6 +92,51 @@ class CragOsSyncFailureTests(unittest.TestCase):
 
 
 class InstallPgEnvAndComposeTests(unittest.TestCase):
+    def test_dual_redis_port_autoselection_skips_state_redis_port(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".env").write_text(
+                "VM2API_REDIS_PORT=6379\nVM2API_REDIS_STATE_PORT=6380\n", encoding="utf-8"
+            )
+            (Path(tmp) / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            res = run_defs(
+                f'INSTALL_DIR="{tmp}"\n'
+                'docker() { [ "$1" = info ] && return 0; return 0; }\n'
+                'is_local_port_busy() { [ "$1" = 6379 ]; }\n'
+                'container_owns_port() { return 1; }\n'
+                'REDIS_PORT_EXPLICIT=0\n'
+                'resolve_local_db_ports 0 1 1\n'
+                'env_get VM2API_REDIS_PORT\n'
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip().splitlines()[-1], "6381")
+
+    def test_start_stack_starts_explicit_local_state_redis_with_external_primary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".env").write_text("REDIS_STATE_HOST=127.0.0.1\n", encoding="utf-8")
+            trace = Path(tmp) / "compose.log"
+            body = f"""
+INSTALL_DIR="{tmp}"
+SERVICE_NAME=vm2api
+NO_START=0
+HOST_ARCH=amd64
+install_mode() {{ echo image; }}
+prepare_crag_host() {{ :; }}
+prepare_docker_crag_apparmor() {{ :; }}
+need_local_pg() {{ return 1; }}
+need_local_redis() {{ return 1; }}
+need_local_redis_state() {{ return 0; }}
+resolve_local_db_ports() {{ :; }}
+compose() {{ echo "$*" >> "{trace}"; return 0; }}
+wait_local_service_ready() {{ :; }}
+wait_health() {{ :; }}
+verify_db_runtime() {{ :; }}
+refresh_slot_services() {{ :; }}
+start_stack
+"""
+            res = run_defs(body)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("up -d redis-state", trace.read_text(encoding="utf-8"))
+
     def test_keep_sqlite_rejects_pg_only_pin_before_selecting_release_assets(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "data").mkdir()
@@ -1591,13 +1662,22 @@ cmd_upgrade
             self.assertRegex(env_text, r"REDIS_PASSWORD=[0-9a-f]{48}\n")
 
 
-ROLLBACK_DEFINITIONS = REPLACE_PG.read_text().split('\nif [ "$DO_STATUS" = 1 ]; then\n')[0]
+_REPLACE_PG_SOURCE = REPLACE_PG.read_text()
+ROLLBACK_DEFINITIONS = _REPLACE_PG_SOURCE.split('\nif [ "$DO_STATUS" = 1 ]; then\n')[0]
+_CLEANUP_START = _REPLACE_PG_SOURCE.index("cleanup_on_failure() {")
+_CLEANUP_END = _REPLACE_PG_SOURCE.index("\n}\n", _CLEANUP_START) + 3
+ROLLBACK_DEFINITIONS += "\n" + _REPLACE_PG_SOURCE[_CLEANUP_START:_CLEANUP_END]
 ROLLBACK_STUBS = """
 ORIGINAL_STOP="$(declare -f stop_control_plane)"
 detect_mode() { echo docker; }
+resolve_host_data_dir() { echo "$INSTALL_DIR/data"; }
+render_rollback_service() {
+  if [ "${3:-}" = database ]; then printf '%s\n' "${SQLITE_PATH:-$INSTALL_DIR/data/kin.db}"; fi
+}
 detect_bluegreen_active() { :; }
 stop_control_plane() { echo stop >> "$INSTALL_DIR/events"; }
 start_control_plane() { echo start >> "$INSTALL_DIR/events"; }
+start_rollback_control_plane() { start_control_plane; }
 restore_gemini_postgres_env() { :; }
 curl() { return 0; }
 """
@@ -1657,7 +1737,21 @@ class RollbackSafetyTests(unittest.TestCase):
 
     def test_old_backup_requires_explicit_sqlite_instead_of_guessing_custom_bind(self):
         self.backup()
-        self.assert_untouched(self.run_script())
+        custom_bind = self.root / "operator-data/custom.db"
+        custom_bind.parent.mkdir()
+        custom_bind.write_bytes(b"a different custom database")
+        # Model Compose rendering a custom bind while the caller has not
+        # explicitly identified that SQLite path.
+        stubs = ROLLBACK_STUBS.replace(
+            '"${SQLITE_PATH:-$INSTALL_DIR/data/kin.db}"',
+            '"${SQLITE_PATH:-$INSTALL_DIR/operator-data/custom.db}"',
+        )
+        result = subprocess.run(
+            ["bash", "-s"], input=ROLLBACK_DEFINITIONS + stubs + "do_rollback",
+            env=dict(os.environ, VM2API_DIR=str(self.root)), text=True,
+            capture_output=True, timeout=12,
+        )
+        self.assert_untouched(result)
 
     def test_legacy_backup_can_be_verified_with_explicit_original_path(self):
         self.backup()
@@ -1702,6 +1796,7 @@ do_rollback
     def test_catchup_snapshot_requires_manual_recovery(self):
         backup = self.backup(identity=True)
         (backup / "pre-catchup").mkdir()
+        (backup / "catchup-started").touch()
         self.assert_untouched(self.run_script())
 
     def test_incomplete_identity_does_not_fall_back_to_legacy(self):
@@ -1715,6 +1810,7 @@ MODE=docker
 BG_ACTIVE=""
 MIGRATION_COMMITTED=0
 MIGRATION_BACKUP_DIR="{backup}"
+SRC_SQLITE="$INSTALL_DIR/data/kin.db"
 {stubs}
 trap cleanup_on_failure EXIT
 {failure}

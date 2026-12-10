@@ -916,8 +916,8 @@ restore_upgrade_state() {
     current_head="$(git -C "$INSTALL_DIR" rev-parse HEAD)" || return 1
     current_branch="$(git -C "$INSTALL_DIR" symbolic-ref -q --short HEAD || true)"
     if [ "$current_head" != "$head" ] || [ "$current_branch" != "$branch" ]; then
-      staged_checkout_safe "$head" || return 1
-      (cd "$INSTALL_DIR" && installed_env_checkout_safe "$head") || return 1
+      source_staged_checkout_safe "$head" || return 1
+      source_environment_checkout_safe "$head" || return 1
       # Never reset the index or working tree just because a fetch failed.
       # A conflicting local edit must stop recovery instead of being discarded.
       if [ -n "$branch" ] && [ "$(git -C "$INSTALL_DIR" rev-parse "refs/heads/$branch" 2>/dev/null || true)" = "$head" ]; then
@@ -1181,6 +1181,7 @@ ensure_env() {
   env_set_if_empty VM2API_PG_PORT "5432" || true
   env_set_if_empty REDIS_PASSWORD "$(gen_secret)" || true
   env_set_if_empty VM2API_REDIS_PORT "6379" || true
+  env_set_if_empty VM2API_REDIS_STATE_PORT "6380" || true
 
   sqlite_db="${host_data_dir}/kin.db"
   # Keep the preflight decision across asset refresh: the target release is not
@@ -1226,8 +1227,10 @@ ensure_env() {
       fi
       if [ -n "$REDIS_DATA_DIR_ARG" ]; then
         env_set VM2API_REDIS_DATA_DIR "$REDIS_DATA_DIR_ARG"
-      elif [ "$host_data_dir" != "${INSTALL_DIR}/data" ] && [ -z "$(env_get VM2API_REDIS_DATA_DIR)" ]; then
-        env_set VM2API_REDIS_DATA_DIR "./.local/arm64/data/redis"
+        env_set_if_empty VM2API_REDIS_STATE_DATA_DIR "${REDIS_DATA_DIR_ARG}-state"
+      elif [ "$host_data_dir" != "${INSTALL_DIR}/data" ]; then
+        env_set_if_empty VM2API_REDIS_DATA_DIR "./.local/arm64/data/redis"
+        env_set_if_empty VM2API_REDIS_STATE_DATA_DIR "./.local/arm64/data/redis-state"
       fi
       ensure_compose_file_includes "docker-compose.local.yml"
     fi
@@ -3354,6 +3357,9 @@ def select(services, service, dependency):
     if dependency == "redis":
         if value("VM2API_REDIS_DISABLED").lower() in ("1","true","yes","on"): return False
         url, host = value("VM2API_REDIS_URL","REDIS_URL"), value("VM2API_REDIS_HOST","REDIS_HOST")
+    elif dependency == "redis-state":
+        if value("VM2API_REDIS_STATE_DISABLED").lower() in ("1","true","yes","on"): return False
+        url, host = value("VM2API_REDIS_STATE_URL","REDIS_STATE_URL"), value("VM2API_REDIS_STATE_HOST","REDIS_STATE_HOST")
     else:
         url, host = value("VM2API_DATABASE_URL","DATABASE_URL"), value("VM2API_PG_HOST","DATABASE_HOST","PGHOST")
     if url:
@@ -3415,10 +3421,25 @@ need_local_redis() {
   return 0
 }
 
+need_local_redis_state() {
+  if [ -f "$INSTALL_DIR/docker-compose.yml" ]; then compose_local_dependency redis-state; return; fi
+  local driver disabled state_url state_host
+  driver="$(configured_db_driver)" || return 2
+  [ "$driver" != "sqlite" ] || return 1
+  disabled="$(compose_setting VM2API_REDIS_STATE_DISABLED)" || return 2
+  case "${disabled,,}" in 1|true|yes|on) return 1 ;; esac
+  state_url="$(compose_setting REDIS_STATE_URL)" || return 2
+  if [ -n "$state_url" ] && ! url_points_to_local_host "$state_url"; then return 1; fi
+  state_host="$(compose_setting REDIS_STATE_HOST)" || return 2
+  if [ -n "$state_host" ] && [ "$state_host" != "127.0.0.1" ] && [ "$state_host" != "localhost" ] && [ "$state_host" != "::1" ]; then return 1; fi
+  return 0
+}
+
 is_local_port_busy() {
   local port="$1"
   if command -v ss >/dev/null 2>&1; then
-    ss -ltnH "sport = :${port}" 2>/dev/null | grep -q . && return 0
+    ss -ltnH "sport = :${port}" 2>/dev/null |
+      awk -v port="$port" '$4 == "127.0.0.1:" port || $4 == "0.0.0.0:" port || $4 == "*:" port || $4 == "[::]:" port { found=1 } END { exit !found }' && return 0
   fi
   if command -v python3 >/dev/null 2>&1; then
     python3 -c 'import socket,sys
@@ -3438,7 +3459,7 @@ container_owns_port() {
 }
 
 resolve_local_db_ports() {
-  local want_pg="$1" want_redis="$2"
+  local want_pg="$1" want_redis="$2" want_state_redis="${3:-0}"
   # Only check real host ports when docker-compose.yml exists and Docker daemon is reachable.
   [ -f "${INSTALL_DIR}/docker-compose.yml" ] || return 0
   command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1 || return 0
@@ -3468,24 +3489,43 @@ resolve_local_db_ports() {
   fi
 
   if [ "$want_redis" = 1 ]; then
-    local r_port p found=0
+    local r_port state_port p found=0
     r_port="$(env_get VM2API_REDIS_PORT)"
     r_port="${r_port:-6379}"
-    if is_local_port_busy "$r_port" && ! container_owns_port redis "$r_port"; then
+    state_port="$(env_get VM2API_REDIS_STATE_PORT)"
+    state_port="${state_port:-6380}"
+    if [ "$want_state_redis" = 1 ] && [ "$r_port" = "$state_port" ]; then
+      if [ "$REDIS_PORT_EXPLICIT" = 1 ]; then
+        err "Redis 与状态 Redis 不能共用主机端口 ${r_port}，请更换 --redis-port 或调整 VM2API_REDIS_STATE_PORT"
+        exit 1
+      fi
+      r_port=
+    fi
+    if { [ -z "$r_port" ] || { is_local_port_busy "$r_port" && ! container_owns_port redis "$r_port"; }; }; then
       if [ "$REDIS_PORT_EXPLICIT" = 1 ]; then
         err "Redis 指定端口 127.0.0.1:${r_port} 已被本机其他服务占用，请更换 --redis-port"
         exit 1
       fi
       for p in $(seq 6380 6409); do
-        if ! is_local_port_busy "$p"; then
-          warn "Redis 默认端口 127.0.0.1:${r_port} 已被其他服务占用，自动改用空闲端口 ${p}"
+        if { [ "$want_state_redis" != 1 ] || [ "$p" != "$state_port" ]; } && ! is_local_port_busy "$p"; then
+          warn "Redis 主机端口 ${r_port:-默认端口} 不可用，自动改用空闲端口 ${p}"
           env_set VM2API_REDIS_PORT "$p"
           found=1
           break
         fi
       done
       if [ "$found" != 1 ]; then
-        err "Redis 端口 ${r_port} 及 6380-6409 均被占用，请用 --redis-port 指定空闲端口"
+        err "Redis 端口不可用或与状态 Redis 冲突，且 6380-6409 没有可用端口，请调整 Redis 端口配置"
+        exit 1
+      fi
+    fi
+    if [ "$want_state_redis" = 1 ]; then
+      if [ "$r_port" = "$state_port" ]; then
+        err "Redis 与状态 Redis 不能共用主机端口 ${r_port}，请调整 VM2API_REDIS_STATE_PORT"
+        exit 1
+      fi
+      if is_local_port_busy "$state_port" && ! container_owns_port redis-state "$state_port"; then
+        err "状态 Redis 指定端口 127.0.0.1:${state_port} 已被本机其他服务占用，请更换 VM2API_REDIS_STATE_PORT"
         exit 1
       fi
     fi
@@ -3525,6 +3565,22 @@ wait_local_service_ready() {
     done
     warn "本地 Redis 容器探活超时（vm2api 将自动降级至 L1 + PG LISTEN/NOTIFY）"
     return 0
+  elif [ "$svc" = "redis-state" ]; then
+    cname="$(env_get VM2API_REDIS_STATE_CONTAINER_NAME)"
+    cname="${cname:-vm2api-redis-state}"
+    local state_pass
+    state_pass="$(env_get REDIS_STATE_PASSWORD)"
+    state_pass="${state_pass:-$(env_get REDIS_PASSWORD)}"
+    for i in $(seq 1 25); do
+      cid="$(directory_service_container redis-state)" || return 1
+      if [ -n "$cid" ] && docker exec "$cid" redis-cli -a "$state_pass" --no-auth-warning ping 2>/dev/null | grep -qx PONG; then
+        ok "本地状态 Redis 容器已就绪"
+        return 0
+      fi
+      sleep 1
+    done
+    err "本地状态 Redis 容器启动超时，请检查 docker logs ${cname}"
+    return 1
   fi
 }
 
@@ -3549,7 +3605,7 @@ except Exception:
 }
 
 start_stack() {
-  local mode auto_sync_wrap local_pg=0 local_redis=0 status=0
+  local mode auto_sync_wrap local_pg=0 local_redis=0 local_redis_state=0 status=0
   mode="$(install_mode)"
   if [ "$NO_START" = 1 ]; then
     warn "--no-start：跳过 compose up"
@@ -3569,16 +3625,27 @@ start_stack() {
   status=0
   need_local_redis || status=$?
   case "$status" in 0) local_redis=1 ;; 1) ;; *) err "无法解析 Redis 服务配置，未启动控制面"; return 1 ;; esac
-  resolve_local_db_ports "$local_pg" "$local_redis"
+  local state_redis_configured=0
+  if [ "$local_redis" = 1 ] || [ -n "$(env_get REDIS_STATE_URL)" ] || [ -n "$(env_get VM2API_REDIS_STATE_URL)" ] ||
+    [ -n "$(env_get REDIS_STATE_HOST)" ] || [ -n "$(env_get VM2API_REDIS_STATE_HOST)" ]; then
+    state_redis_configured=1
+  fi
+  if [ "$state_redis_configured" = 1 ]; then
+    status=0
+    need_local_redis_state || status=$?
+    case "$status" in 0) local_redis_state=1 ;; 1) ;; *) err "无法解析状态 Redis 服务配置，未启动控制面"; return 1 ;; esac
+  fi
+  resolve_local_db_ports "$local_pg" "$local_redis" "$local_redis_state"
 
   auto_sync_wrap="${KIN_AUTO_SYNC_WRAP:-0}"
   if [ "$mode" = image ]; then
     local -a pull_services=()
-    if [ "$local_pg" = 1 ] && [ "$local_redis" = 1 ]; then
-      info "docker compose pull && up -d（拉预构建镜像 + 本地 PG/Redis，本机不构建）"
+    if [ "$local_pg" = 1 ] && [ "$local_redis" = 1 ] && [ "$local_redis_state" = 1 ]; then
+      info "docker compose pull && up -d（拉预构建镜像 + 本地 PG/双 Redis，本机不构建）"
     else
       [ "$local_pg" = 1 ] && pull_services+=(postgres)
       [ "$local_redis" = 1 ] && pull_services+=(redis)
+      [ "$local_redis_state" = 1 ] && pull_services+=(redis-state)
       pull_services+=("$SERVICE_NAME")
       info "docker compose pull ${pull_services[*]} && up -d（按需拉取镜像，跳过未启用的本地数据库/缓存服务）"
     fi
@@ -3592,7 +3659,7 @@ start_stack() {
       exit 1
     fi
     record_upgrade_container
-    if [ "$local_pg" = 1 ] && [ "$local_redis" = 1 ]; then
+    if [ "$local_pg" = 1 ] && [ "$local_redis" = 1 ] && [ "$local_redis_state" = 1 ]; then
       if KIN_AUTO_SYNC_WRAP="$auto_sync_wrap" compose up -d; then
         wait_health || true
         verify_db_runtime || true
@@ -3606,6 +3673,9 @@ start_stack() {
       if [ "$local_redis" = 1 ]; then
         compose up -d redis && wait_local_service_ready redis
       fi
+      if [ "$local_redis_state" = 1 ]; then
+        compose up -d redis-state && wait_local_service_ready redis-state
+      fi
       if KIN_AUTO_SYNC_WRAP="$auto_sync_wrap" compose up -d --no-deps "$SERVICE_NAME"; then
         wait_health || true
         verify_db_runtime || true
@@ -3617,7 +3687,7 @@ start_stack() {
     exit 1
   fi
   info "先构建源码镜像，成功后重建控制面"
-  if [ "$local_pg" = 1 ] && [ "$local_redis" = 1 ]; then
+  if [ "$local_pg" = 1 ] && [ "$local_redis" = 1 ] && [ "$local_redis_state" = 1 ]; then
     build_source_images || { err "源码镜像构建失败，未重建控制面"; return 1; }
   else
     build_source_images "$SERVICE_NAME" || { err "源码镜像构建失败，未重建控制面"; return 1; }
@@ -3626,9 +3696,10 @@ start_stack() {
   # failure may have already changed a container, so retain the selected code.
   source_upgrade_commit
   local -a up_args=(up -d --no-build)
-  if [ "$local_pg" != 1 ] || [ "$local_redis" != 1 ]; then
+  if [ "$local_pg" != 1 ] || [ "$local_redis" != 1 ] || [ "$local_redis_state" != 1 ]; then
     if [ "$local_pg" = 1 ]; then compose up -d postgres && wait_local_service_ready postgres; fi
     if [ "$local_redis" = 1 ]; then compose up -d redis && wait_local_service_ready redis; fi
+    if [ "$local_redis_state" = 1 ]; then compose up -d redis-state && wait_local_service_ready redis-state; fi
     up_args+=(--no-deps "$SERVICE_NAME")
   fi
   if KIN_AUTO_SYNC_WRAP="$auto_sync_wrap" compose "${up_args[@]}"; then
