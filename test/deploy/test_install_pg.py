@@ -57,6 +57,23 @@ class CragOsSyncFailureTests(unittest.TestCase):
         self.assertIn("rc=0", res.stdout)
         self.assertIn("crag-os-sync", res.stdout + res.stderr)
 
+    def test_dual_redis_rejects_busy_state_redis_port(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".env").write_text(
+                "VM2API_REDIS_PORT=6379\nVM2API_REDIS_STATE_PORT=6380\n", encoding="utf-8"
+            )
+            (Path(tmp) / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+            res = run_defs(
+                f'INSTALL_DIR="{tmp}"\n'
+                'docker() { [ "$1" = info ] && return 0; return 0; }\n'
+                'is_local_port_busy() { [ "$1" = 6380 ]; }\n'
+                'container_owns_port() { return 1; }\n'
+                'REDIS_PORT_EXPLICIT=0\n'
+                'resolve_local_db_ports 0 1 1\n'
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("状态 Redis 指定端口", res.stderr)
+
     def test_explicit_crag_os_sync_command_still_reports_failure(self):
         res = run_defs(
             "need_root() { :; }\nresolve_host_arch() { HOST_ARCH=amd64; }\n"
@@ -83,6 +100,33 @@ class InstallPgEnvAndComposeTests(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(res.stdout.strip().splitlines()[-1], "6381")
+
+    def test_start_stack_starts_explicit_local_state_redis_with_external_primary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".env").write_text("REDIS_STATE_HOST=127.0.0.1\n", encoding="utf-8")
+            trace = Path(tmp) / "compose.log"
+            body = f"""
+INSTALL_DIR="{tmp}"
+SERVICE_NAME=vm2api
+NO_START=0
+HOST_ARCH=amd64
+install_mode() {{ echo image; }}
+prepare_crag_host() {{ :; }}
+prepare_docker_crag_apparmor() {{ :; }}
+need_local_pg() {{ return 1; }}
+need_local_redis() {{ return 1; }}
+need_local_redis_state() {{ return 0; }}
+resolve_local_db_ports() {{ :; }}
+compose() {{ echo "$*" >> "{trace}"; return 0; }}
+wait_local_service_ready() {{ :; }}
+wait_health() {{ :; }}
+verify_db_runtime() {{ :; }}
+refresh_slot_services() {{ :; }}
+start_stack
+"""
+            res = run_defs(body)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("up -d redis-state", trace.read_text(encoding="utf-8"))
 
     def test_keep_sqlite_rejects_pg_only_pin_before_selecting_release_assets(self):
         with tempfile.TemporaryDirectory() as tmp:

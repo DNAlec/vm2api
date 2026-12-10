@@ -3518,9 +3518,15 @@ resolve_local_db_ports() {
         exit 1
       fi
     fi
-    if [ "$want_state_redis" = 1 ] && [ "$r_port" = "$state_port" ]; then
-      err "Redis 与状态 Redis 不能共用主机端口 ${r_port}，请调整 VM2API_REDIS_STATE_PORT"
-      exit 1
+    if [ "$want_state_redis" = 1 ]; then
+      if [ "$r_port" = "$state_port" ]; then
+        err "Redis 与状态 Redis 不能共用主机端口 ${r_port}，请调整 VM2API_REDIS_STATE_PORT"
+        exit 1
+      fi
+      if is_local_port_busy "$state_port" && ! container_owns_port redis-state "$state_port"; then
+        err "状态 Redis 指定端口 127.0.0.1:${state_port} 已被本机其他服务占用，请更换 VM2API_REDIS_STATE_PORT"
+        exit 1
+      fi
     fi
   fi
 }
@@ -3618,7 +3624,12 @@ start_stack() {
   status=0
   need_local_redis || status=$?
   case "$status" in 0) local_redis=1 ;; 1) ;; *) err "无法解析 Redis 服务配置，未启动控制面"; return 1 ;; esac
-  if [ "$local_redis" = 1 ]; then
+  local state_redis_configured=0
+  if [ "$local_redis" = 1 ] || [ -n "$(env_get REDIS_STATE_URL)" ] || [ -n "$(env_get VM2API_REDIS_STATE_URL)" ] ||
+    [ -n "$(env_get REDIS_STATE_HOST)" ] || [ -n "$(env_get VM2API_REDIS_STATE_HOST)" ]; then
+    state_redis_configured=1
+  fi
+  if [ "$state_redis_configured" = 1 ]; then
     status=0
     need_local_redis_state || status=$?
     case "$status" in 0) local_redis_state=1 ;; 1) ;; *) err "无法解析状态 Redis 服务配置，未启动控制面"; return 1 ;; esac
