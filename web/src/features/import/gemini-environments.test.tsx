@@ -1130,7 +1130,7 @@ test('EnvironmentData defensively folds Google tiered models and accepts model_e
         model_enabled: {
           'gemini-4-neon': true,
           'gemini-3-flash': false,
-          'ag-claude-sonnet-4-6': false,
+          'anti-claude-sonnet-4-6': false,
         },
         id: 'gemini-folded',
         name: '抽象模型环境',
@@ -1187,10 +1187,9 @@ test('EnvironmentData defensively folds Google tiered models and accepts model_e
   )
   expect(html).toContain('Google Gemini（2）：')
   expect(html).toContain('gemini-4-neon（已启用）、gemini-3-flash（已禁用）')
-  expect(html).toContain('ag-claude-sonnet-4-6（已禁用）')
+  expect(html).toContain('anti-claude-sonnet-4-6（已禁用）')
   expect(html).not.toContain('gemini-4-neon-high')
   expect(html).not.toContain('gemini-3-flash-high')
-  expect(html).toContain('anti-claude-sonnet-4-6')
   expect(html).not.toContain('anti-claude-sonnet-4-6-high')
 
   // AntigravityUsage per-model quota view folds Google tiered models and reflects exhaustion
