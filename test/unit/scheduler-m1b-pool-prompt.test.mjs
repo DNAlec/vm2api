@@ -19,7 +19,7 @@ import { Readable } from 'node:stream'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { HEALTH_REAL_HEADER } from '../../src/lib/admin/health-probe.mjs'
-import { ApiKeyStore } from '../../src/lib/admin/api-keys.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import { createGeminiPublicHandler } from '../../src/lib/gemini/routes.mjs'
 import { CRS_OFFICIAL_CLI_SYSTEM, computeClaudeCodeFingerprint } from '../../src/lib/identity/crs-persona.mjs'
 import { blockedRiskTool } from '../../src/lib/core/refusal-guard.mjs'
@@ -137,19 +137,12 @@ function makeSettings(map = {}) {
   }
 }
 
-function makePoolsRepo(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'm1b-pool-prompt-db-'))
-  const store = new ApiKeyStore({ dataDir: dir })
-  t.after(() => {
-    try {
-      store.close?.()
-    } catch {}
-    try {
-      store.db?.close?.()
-    } catch {}
-    fs.rmSync(dir, { recursive: true, force: true })
+async function makePoolsRepo(t) {
+  const testDb = await openTestDatabase({ prefix: 'm1b_pool_prompt' })
+  t.after(async () => {
+    await testDb.close()
   })
-  return new SchedulerPoolsRepo(store.db)
+  return new SchedulerPoolsRepo(testDb.db)
 }
 
 function seedPool(poolsRepo, { members = [], ...input }) {
@@ -519,7 +512,7 @@ test('Concurrent Pool 1 (official vm1/2/3) vs Pool 2 (zero_inject vm4/5/6 with e
   }))
   for (const vm of vmList) writeVmFile(root, vm)
 
-  const poolsRepo = makePoolsRepo(t)
+  const poolsRepo = await makePoolsRepo(t)
   seedPool(poolsRepo, {
     id: 'pool_official_1',
     name: 'Pool 1 Official',
@@ -702,7 +695,7 @@ test('Step [2] pre-evaluation: strict_pool Fail-Closed, isPoolZeroInjectMode bef
   writeVmFile(root, vmA)
   writeVmFile(root, vmD)
 
-  const poolsRepo = makePoolsRepo(t)
+  const poolsRepo = await makePoolsRepo(t)
   seedPool(poolsRepo, {
     id: 'pool_aaaa1111',
     name: 'Primary Official',
@@ -1074,7 +1067,7 @@ test('Step [2] pre-evaluation: strict_pool Fail-Closed, isPoolZeroInjectMode bef
 })
 
 test('Gemini public routes enforce Fail-Closed pool authorization, model catalog filtering, and #112 blocked_tools on functionDeclarations', async (t) => {
-  const poolsRepo = makePoolsRepo(t)
+  const poolsRepo = await makePoolsRepo(t)
   seedPool(poolsRepo, {
     id: 'pool_gem_1',
     name: 'Gemini Pool 1',
@@ -1281,7 +1274,7 @@ test('PR-3 Review Blocker #1: /v1/alpha/search and /v1/images/* enforce strict_p
     )
   }
 
-  const poolsRepo = makePoolsRepo(t)
+  const poolsRepo = await makePoolsRepo(t)
   // Custom non-hex pool IDs (vm_pool_id stays null on key -> legacy fallback would have escaped to all VMs!).
   seedPool(poolsRepo, {
     id: 'custom_codex_pool_a',
@@ -1450,7 +1443,7 @@ test('PR-3 Review Major #2: empty VM/API inventory [] stays Fail-Closed instead 
   const routing = { compatibility: { persona_preset: 'official_full', count_tokens: true } }
   fs.writeFileSync(routingFile, JSON.stringify(routing))
 
-  const poolsRepo = makePoolsRepo(t)
+  const poolsRepo = await makePoolsRepo(t)
   seedPool(poolsRepo, {
     id: 'pool_orphaned_vm',
     name: 'Pool With Deleted VM',
@@ -1590,7 +1583,7 @@ test('PR-3 Review Major #3: /v1/messages Gemini Bypasses #3/#4 enforce geminiOwn
   const routingFile = path.join(root, 'routing.json')
   fs.writeFileSync(routingFile, JSON.stringify({}))
 
-  const poolsRepo = makePoolsRepo(t)
+  const poolsRepo = await makePoolsRepo(t)
   seedPool(poolsRepo, {
     id: 'pool_gem_tenant_b',
     name: 'Tenant B Gemini Pool',
@@ -1627,7 +1620,7 @@ test('PR-3 Review Major #3: /v1/messages Gemini Bypasses #3/#4 enforce geminiOwn
     },
     scheduler: {
       async catalog() {
-        return { accounts: geminiAccounts, models: [{ id: 'gemini-4-neon' }, { id: 'ag-claude-sonnet-4-6' }] }
+        return { accounts: geminiAccounts, models: [{ id: 'gemini-4-neon' }, { id: 'anti-claude-sonnet-4-6' }] }
       },
       async stream() {
         streamCalls += 1
@@ -1654,7 +1647,7 @@ test('PR-3 Review Major #3: /v1/messages Gemini Bypasses #3/#4 enforce geminiOwn
     geminiOwnerMap: () => geminiOwnerMap,
     geminiScheduler: {
       async catalog() {
-        return { accounts: geminiAccounts, models: [{ id: 'gemini-4-neon' }, { id: 'ag-claude-sonnet-4-6' }] }
+        return { accounts: geminiAccounts, models: [{ id: 'gemini-4-neon' }, { id: 'anti-claude-sonnet-4-6' }] }
       },
     },
     handleGeminiMessages: (req, res, opts) => {
@@ -1709,7 +1702,7 @@ test('PR-3 Review Major #3: /v1/messages Gemini Bypasses #3/#4 enforce geminiOwn
   assert.equal(resCrossTenant.body?.error?.code, 'pool_unavailable')
   assert.equal(delegatedCalls, 0)
 
-  // 2. Bypass #4: Tenant 101 `all` key + `ag-claude-sonnet-4-6` bound to pool whose only env is disabled -> 403 pool_unavailable!
+  // 2. Bypass #4: Tenant 101 `all` key + `anti-claude-sonnet-4-6` bound to pool whose only env is disabled -> 403 pool_unavailable!
   const resDisabledEnv = makeRes()
   await handler.handleProtocol(
     Object.assign(new EventEmitter(), {
@@ -1726,7 +1719,7 @@ test('PR-3 Review Major #3: /v1/messages Gemini Bypasses #3/#4 enforce geminiOwn
         default_pool_id: 'pool_gem_disabled_env',
         allowed_pool_ids: ['pool_gem_disabled_env'],
       },
-      body: { model: 'ag-claude-sonnet-4-6', max_tokens: 32, messages: [{ role: 'user', content: 'hi' }] },
+      body: { model: 'anti-claude-sonnet-4-6', max_tokens: 32, messages: [{ role: 'user', content: 'hi' }] },
     }),
     resDisabledEnv,
     'anthropic.messages',
@@ -1779,7 +1772,7 @@ test('L1-06: Gemini pre-dispatch (routes + Bypass #3/#4), official_cc_passthroug
   let activeRouting = { compatibility: { persona_preset: 'official_full', craggemini_persona_preset: 'zero' } }
   fs.writeFileSync(routingFile, JSON.stringify(activeRouting))
 
-  const poolsRepo = makePoolsRepo(t)
+  const poolsRepo = await makePoolsRepo(t)
   seedPool(poolsRepo, {
     id: 'pool_gem_gate',
     name: 'Gemini Gate Pool',
@@ -1826,8 +1819,8 @@ test('L1-06: Gemini pre-dispatch (routes + Bypass #3/#4), official_cc_passthroug
   const gemScheduler = {
     async catalog() {
       return {
-        accounts: [{ id: 'env-g1', enabled: true, models: ['gemini-4-neon', 'ag-claude-sonnet-4-6'] }],
-        models: [{ id: 'gemini-4-neon' }, { id: 'ag-claude-sonnet-4-6' }],
+        accounts: [{ id: 'env-g1', enabled: true, models: ['gemini-4-neon', 'anti-claude-sonnet-4-6'] }],
+        models: [{ id: 'gemini-4-neon' }, { id: 'anti-claude-sonnet-4-6' }],
       }
     },
     async stream({ model } = {}) {
@@ -1887,14 +1880,18 @@ test('L1-06: Gemini pre-dispatch (routes + Bypass #3/#4), official_cc_passthroug
     scheduler: gemScheduler,
     getRoutingConfig: () => activeRouting,
     cfg: { distill: distillCfg, limits: { max_body_bytes: 1024 * 1024 }, paths: { project: root } },
-    settings: makeSettings({ jev_intercept: { enabled: false, hard_regex_enabled: false } }),
+    settings: makeSettings({
+      jev_intercept: { enabled: false, hard_regex_enabled: false, google_platform_enabled: true },
+    }),
   })
   const protoHandler = createHandleProtocol({
     json: jsonResponder,
     writeSSEHeaders() {},
     readBody: async (req) => req.body,
     requireAuth: () => true,
-    settings: makeSettings({ jev_intercept: { enabled: false, hard_regex_enabled: false } }),
+    settings: makeSettings({
+      jev_intercept: { enabled: false, hard_regex_enabled: false, google_platform_enabled: true },
+    }),
     cfg: {
       rewrite: { enabled: false },
       intercept: { rules: [] },
@@ -1960,7 +1957,7 @@ test('L1-06: Gemini pre-dispatch (routes + Bypass #3/#4), official_cc_passthroug
           allowed_pool_ids: ['pool_gem_gate'],
         },
         body: {
-          model: 'claude-sonnet-4-6',
+          model: 'anti-claude-sonnet-4-6',
           max_tokens: 32,
           messages: [{ role: 'user', content: 'check synthetic-l106-distill-sentinel' }],
         },
@@ -1986,7 +1983,7 @@ test('L1-06: Gemini pre-dispatch (routes + Bypass #3/#4), official_cc_passthroug
           allowed_pool_ids: ['pool_gem_gate'],
         },
         body: {
-          model: 'ag-claude-sonnet-4-6',
+          model: 'anti-claude-sonnet-4-6',
           max_tokens: 32,
           messages: [{ role: 'user', content: 'check synthetic-l106-distill-sentinel' }],
         },
@@ -2168,7 +2165,7 @@ test('master HEALTH_REAL_HEADER probe does not bypass pool system prompt policy 
     },
   }
   fs.writeFileSync(routingFile, JSON.stringify(routing, null, 2))
-  const poolsRepo = makePoolsRepo(t)
+  const poolsRepo = await makePoolsRepo(t)
   const poolId = 'pool_a1b2c3d4'
   seedPool(poolsRepo, {
     id: poolId,

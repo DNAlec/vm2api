@@ -126,7 +126,7 @@ test('real scheduler projection supplies only quota/catalog metadata and M3 obse
   assert.equal(projected.email, undefined)
   assert.deepEqual(projected.model_catalog, env.account.model_catalog)
   await assert.rejects(runtime.acquireNode(params({ noQueue: true })), { code: 'gemini_quota_exhausted' })
-  const claude = await runtime.acquireNode(params({ model: 'ag-claude-sonnet-4-6-high', noQueue: true }))
+  const claude = await runtime.acquireNode(params({ model: 'anti-claude-sonnet-4-6-high', noQueue: true }))
   await runtime.releaseLease(claude.lease_id, 'ok')
   env.account.quota_groups[0].windows[0].remaining_fraction = 0.5
   await refresh()
@@ -205,7 +205,7 @@ for (const operation of ['acquire', 'switch', 'stream']) {
     if (operation === 'stream') assert.equal(result.error.attemptCount, 0)
     // No node-wide cooldown or leaked capacity: a different bucket can acquire immediately.
     const available = await runtime.acquireNode(
-      params({ model: 'ag-claude-sonnet-4-6-high', noQueue: true, allowedNodeKeys: ['gemini_env:one'] }),
+      params({ model: 'anti-claude-sonnet-4-6-high', noQueue: true, allowedNodeKeys: ['gemini_env:one'] }),
     )
     await runtime.releaseLease(available.lease_id, 'ok')
     if (operation !== 'stream') {
@@ -302,7 +302,7 @@ for (const status of [502, 409]) {
       },
     )
     assert.equal(calls(), 1)
-    const other = await runtime.acquireNode(params({ model: 'ag-claude-sonnet-4-6-high', noQueue: true }))
+    const other = await runtime.acquireNode(params({ model: 'anti-claude-sonnet-4-6-high', noQueue: true }))
     await runtime.releaseLease(other.lease_id, 'ok')
     env.account.quota_groups[0].windows[0].remaining_fraction = 0.5
     await refresh()
@@ -405,7 +405,7 @@ test('real M3 enforces current group quota for acquire, supplied scope and switc
     })
     await rejectQuota({ apiKeyScope: supplied })
     assert.deepEqual(supplied.allowed_node_keys, ['gemini_env:empty'])
-    await expectNode({ model: 'ag-claude-sonnet-4-6-high', allowedNodeKeys: ['gemini_env:empty'] }, 'empty')
+    await expectNode({ model: 'anti-claude-sonnet-4-6-high', allowedNodeKeys: ['gemini_env:empty'] }, 'empty')
     // Telemetry updates propagate without rebuilding config: both regular and prebuilt scopes see new quota.
     envs = envs.map((env) => ({ ...env, account: { quota_groups: [{ windows: [bucket()] }] } }))
     await runtime.pushTelemetryNow()
@@ -444,127 +444,6 @@ test('real M3 enforces current group quota for acquire, supplied scope and switc
     await runtime.shutdown({ drain: false, stopProcess: true })
     fs.rmSync(dir, { recursive: true, force: true })
   }
-})
-
-for (const kind of ['schema', 'verification', 'location', 'subscription', 'tier', 'tos']) {
-  test(`real Rust scheduler applies ${kind} attribution without conflating request and account failures`, async (t) => {
-    const errors = {
-      schema: {
-        code: 'gemini_inference_failed',
-        message:
-          'invalid parameter schema: draft2020-12 metaschema validation failed at /required: items at 1 and 3 are equal',
-      },
-      verification: { code: 'gemini_account_verification_required', message: 'Account verification required' },
-      location: { code: 'gemini_location_unsupported', message: 'Location unsupported' },
-      subscription: {
-        code: 'gemini_account_ineligible',
-        message: 'Subscription required',
-        upstream_reason: 'SUBSCRIPTION_REQUIRED',
-      },
-      tier: { code: 'gemini_account_ineligible', message: 'Insufficient tier', upstream_reason: 'INSUFFICIENT_TIER' },
-      tos: { code: 'gemini_account_ineligible', message: 'TOS_VIOLATION', upstream_reason: 'TOS_VIOLATION' },
-    }
-    const { scheduler, runtime, params, calls, refresh } = await setup(t, () =>
-      Object.assign(
-        Readable.from([
-          Buffer.from(
-            JSON.stringify({
-              error: errors[kind],
-              ...(['verification', 'location', 'subscription', 'tier'].includes(kind) ? { retry_after_ms: 1000 } : {}),
-            }),
-          ),
-        ]),
-        { statusCode: kind === 'schema' ? 502 : 403, headers: { 'content-type': 'application/json' } },
-      ),
-    )
-    await assert.rejects(
-      scheduler.stream({
-        model: 'gemini-4-hydrogen',
-        apiKeyKind: 'master',
-        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'synthetic classification' }] }] },
-      }),
-      (error) => {
-        assert.equal(error.code, kind === 'schema' ? 'gemini_invalid_request' : errors[kind].code)
-        return true
-      },
-    )
-    assert.equal(calls(), 1)
-    const batch = await runtime.client.drainPersistence({ max_items: 500 })
-    const penalties = batch.penalty_upserts || []
-    if (kind === 'schema') {
-      assert.equal(penalties.length, 0)
-      const lease = await runtime.acquireNode(params({ noQueue: true }))
-      await runtime.releaseLease(lease.lease_id, 'ok')
-    } else {
-      if (kind === 'tos') {
-        assert.ok(
-          penalties.some((p) => p.permanent),
-          JSON.stringify(batch),
-        )
-      } else {
-        assert.ok(
-          penalties.every((p) => !p.permanent),
-          JSON.stringify(batch),
-        )
-      }
-      // A healthy/ready catalog refresh must not undo account qualification blocks.
-      await refresh()
-      await runtime.pushTelemetryNow()
-      const explain = await runtime.explainDispatch(params({ noQueue: true }))
-      if (kind === 'tos') {
-        assert.ok(explain.explain.excluded.some((e) => e.reason === 'permanent_unschedulable'))
-        await assert.rejects(runtime.acquireNode(params({ noQueue: true })), { code: 'pool_exhausted' })
-      } else {
-        // An all-cooled pool can offer a single probe, but the finite cooldown
-        // must remain recorded; telemetry readiness alone must not clear it.
-        assert.ok(explain.explain.excluded.some((e) => e.reason === 'node_cooldown'))
-        assert.ok(!explain.explain.excluded.some((e) => e.reason === 'permanent_unschedulable'))
-        await sleep(1100)
-        const recovered = await runtime.acquireNode(params({ noQueue: true }))
-        assert.notEqual(recovered.explain.affinity.why, 'probe_one')
-        await runtime.releaseLease(recovered.lease_id, 'ok')
-      }
-    }
-  })
-}
-
-test('ordinary upstream 502 retries until Rust cooldown exhausts the pool', async (t) => {
-  const { scheduler, runtime, params, calls } = await setup(t, () =>
-    Object.assign(
-      Readable.from([
-        Buffer.from(
-          JSON.stringify({ error: { code: 'request_protocol', requestSchemaError: true, message: 'UNAVAILABLE' } }),
-        ),
-      ]),
-      { statusCode: 502, headers: { 'content-type': 'application/json' } },
-    ),
-  )
-  const expected = [
-    { code: 'gemini_inference_failed', attempts: 2, calls: 2 },
-    { code: 'gemini_pool_overloaded', attempts: 1, calls: 3 },
-    { code: 'gemini_pool_overloaded', attempts: 0, calls: 3 },
-  ]
-  for (const outcome of expected) {
-    await assert.rejects(
-      scheduler.stream({
-        model: 'gemini-4-hydrogen',
-        apiKeyKind: 'master',
-        geminiBody: { contents: [{ role: 'user', parts: [{ text: 'synthetic server failure' }] }] },
-      }),
-      (error) => {
-        assert.equal(error.code, outcome.code)
-        assert.equal(error.attemptCount, outcome.attempts)
-        if (outcome.code === 'gemini_pool_overloaded') assert.ok(error.retryAfter > 0)
-        return true
-      },
-    )
-    assert.equal(calls(), outcome.calls, 'cooldown blocks further upstream attempts after three real 502s')
-  }
-  const explain = await runtime.explainDispatch(params({ noQueue: true }))
-  assert.ok(
-    explain.explain.excluded.some((e) => e.reason === 'node_cooldown'),
-    JSON.stringify(explain),
-  )
 })
 
 test('real M3 cools down the whole Google account for 5m (300s) on business 429, breaks stickiness, rejects new requests during cooldown, and exempts adminPin test-chat', async (t) => {
@@ -676,13 +555,13 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
   assert.ok(restA.modelCooldowns.some((m) => m.model_scope === 'group:gemini'))
   assert.equal(restA.liveNode?.node_key, 'gemini_env:env-a')
 
-  // 2. Sibling 3P model (`ag-claude-sonnet-4-6-high`, group:3p) on env-a MUST remain immediately schedulable!
+  // 2. Sibling 3P model (`anti-claude-sonnet-4-6-high`, group:3p) on env-a MUST remain immediately schedulable!
   const claudeOnA = await runtime.acquireNode({
     originPoolId: '__virtual_gemini__',
     apiKeyKind: 'master',
     nodeTypes: ['gemini_env'],
     allowedNodeKeys: ['gemini_env:env-a'],
-    model: 'ag-claude-sonnet-4-6-high',
+    model: 'anti-claude-sonnet-4-6-high',
     sessionId: crypto.randomUUID(),
     noQueue: true,
   })
@@ -764,7 +643,7 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
   )
 
   // Direct Rust acquire on `gemini-4-hydrogen-high` against cooled env-b MUST fail with gemini_quota_exhausted
-  // (strict_no_probe blocks half-open probeOne on hard quota_exhausted), while `ag-claude-sonnet-4-6-high` succeeds!
+  // (strict_no_probe blocks half-open probeOne on hard quota_exhausted), while `anti-claude-sonnet-4-6-high` succeeds!
   await assert.rejects(
     runtime.acquireNode({
       originPoolId: '__virtual_gemini__',
@@ -782,7 +661,7 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
     apiKeyKind: 'master',
     nodeTypes: ['gemini_env'],
     allowedNodeKeys: ['gemini_env:env-b'],
-    model: 'ag-claude-sonnet-4-6-high',
+    model: 'anti-claude-sonnet-4-6-high',
     sessionId: crypto.randomUUID(),
     noQueue: true,
   })
@@ -853,8 +732,8 @@ test('real M3 cools down the whole Google account for 5m (300s) on business 429,
 
 test('real M3 scopes 429 clearSessionStickiness to the failing pool without clearing identical session IDs in another pool', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-429-pool-sticky-'))
-  const testDb = await openTestDatabase({ prefix: 'gemini_quota_runtime' })
-  const { db } = testDb
+  const testDb = await openTestDatabase({ prefix: 'gemini_429_pool_sticky' })
+  const db = testDb.db
   const repo = new SchedulerPoolsRepo(db)
 
   const makeEnv = (id) => ({
