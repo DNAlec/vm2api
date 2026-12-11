@@ -989,7 +989,10 @@ test('verified-read: a miss that started later keeps an older, later-finishing h
     'an older hit must not undo the newer miss',
   )
 
-  verifiedReads.remember({ ...request, startedAt: 2400 }, 'acct', readOrderingHit, readOrderingQuota, 2450)
+  const laterHit = { ...request, startedAt: 2400 }
+  verifiedReads.begin(laterHit)
+  verifiedReads.remember(laterHit, 'acct', readOrderingHit, readOrderingQuota, 2450)
+  verifiedReads.finish(laterHit)
   assert.equal(
     readOrderingRisk(verifiedReads, request, 2500).coldReason,
     'verified_cache_read',
@@ -1014,7 +1017,10 @@ test('verified-read: a miss wins a startedAt tie in either completion order', ()
     verifiedReads.finish(completionRequests[1])
     const request = missRequest
     assert.equal(verifiedReads.uncachedTokens({ ...request, body: readOrderingBody }, 'acct', 2300), null)
-    verifiedReads.remember({ ...request, startedAt: 2400 }, 'acct', readOrderingHit, readOrderingQuota, 2450)
+    const laterHit = { ...request, startedAt: 2400 }
+    verifiedReads.begin(laterHit)
+    verifiedReads.remember(laterHit, 'acct', readOrderingHit, readOrderingQuota, 2450)
+    verifiedReads.finish(laterHit)
     assert.notEqual(verifiedReads.uncachedTokens({ ...request, body: readOrderingBody }, 'acct', 2500), null)
   }
 })

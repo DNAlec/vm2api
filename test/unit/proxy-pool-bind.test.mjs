@@ -1,4 +1,4 @@
-import test from 'node:test'
+import test, { beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -6,10 +6,17 @@ import path from 'node:path'
 import net from 'node:net'
 import { ProxyPool, MAX_VMS_PER_PROXY, clampBindLimit } from '../../src/lib/vm/proxy-pool.mjs'
 import { reconcileProxyScheduleHold, bindVmProxy, persistVmTimezone } from '../../src/lib/vm/vm-registry.mjs'
+import { openTestDatabase } from '../lib/pg-test-db.mjs'
 
-import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
-
-useGlobalTestDatabase()
+// ProxyPool persists to PostgreSQL; each test gets its own migrated store as the process-global one.
+let testDb = null
+beforeEach(async () => {
+  testDb = await openTestDatabase({ global: true, prefix: 'proxy_pool_bind' })
+})
+afterEach(async () => {
+  await testDb?.close()
+  testDb = null
+})
 
 function tmpDir(prefix = 'kin-px-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
@@ -42,6 +49,7 @@ test('proxy pool persists custom dns_primary and rejects invalid URLs without ch
     assert.equal(result.error, 'invalid_dns_primary', invalid)
     assert.equal(pool.snapshot().config.dns_primary, primary)
   }
+  // Saves go to PostgreSQL asynchronously: wait for them before reading the store back.
   await pool.flush()
   const reopened = new ProxyPool({ dataDir: dir })
   reopened.stopScheduler()
@@ -574,6 +582,32 @@ test('HTTP banner is not_socks5', async () => {
   } finally {
     pool.stopScheduler()
     server.close()
+  }
+})
+
+test('a SOCKS reply with a wrong version byte or an unsupported method is not_socks5, each rule on its own', async () => {
+  // One byte pair per rule: [0x04, 0x00] breaks only the version check
+  // (the method byte alone would be acceptable), [0x05, 0x01] breaks only the
+  // method check (the version byte alone would be acceptable).
+  for (const reply of [Buffer.from([0x04, 0x00]), Buffer.from([0x05, 0x01])]) {
+    const server = net.createServer((socket) => {
+      socket.on('error', () => {})
+      socket.on('data', () => socket.write(reply))
+    })
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const addr = server.address()
+    const pool = new ProxyPool({ dataDir: tmpDir() })
+    pool.stopScheduler()
+    pool.state.config.probe_timeout_ms = 300
+    try {
+      pool.importLines(`${addr.address}:${addr.port}`)
+      const result = await pool._probeSocks(pool.state.proxies[0])
+      assert.equal(result.ok, false, `reply ${reply.toString('hex')}`)
+      assert.equal(result.error, 'not_socks5：请填写 SOCKS5 端口', `reply ${reply.toString('hex')}`)
+    } finally {
+      pool.stopScheduler()
+      server.close()
+    }
   }
 })
 

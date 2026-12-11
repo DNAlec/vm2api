@@ -191,7 +191,7 @@ test('disables thinking effort selector for image and non-thinking 3P models', (
     ...environment,
     models: ['claude-sonnet-4-6-high'],
     model_efforts: {
-      'ag-claude-sonnet-4-6': {
+      'anti-claude-sonnet-4-6': {
         supported_efforts: [],
         enabled_efforts: [],
         default_effort: 'off',
@@ -394,10 +394,10 @@ test('an explicit empty enabled effort list does not fall back to discovered eff
 
 test('third-party test selection reads enabled efforts by public model ID', () => {
   const html = renderPolicyTestPanel({
-    models: ['ag-claude-sonnet-4-6'],
-    model_enabled: { 'ag-claude-sonnet-4-6': true },
+    models: ['anti-claude-sonnet-4-6'],
+    model_enabled: { 'anti-claude-sonnet-4-6': true },
     model_efforts: {
-      'ag-claude-sonnet-4-6': {
+      'anti-claude-sonnet-4-6': {
         supported_efforts: ['low', 'high'],
         enabled_efforts: ['high'],
         default_effort: 'low',

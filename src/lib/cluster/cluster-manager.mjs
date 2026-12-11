@@ -5,7 +5,7 @@
  */
 
 import { hostMemoryPressureOf } from './host-memory-pressure.mjs'
-import { deferUntilExclusive } from '../core/handover.mjs'
+import { deferUntilExclusive, handoverRole } from '../core/handover.mjs'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
@@ -49,6 +49,7 @@ import {
   forwardOut,
   connectUnixSocket,
   unixTransportOf,
+  bridgeLongSaturated,
   privateKeyProblem,
   READY_TIMEOUT_MS,
   SshLink,
@@ -134,6 +135,13 @@ export function parseNodeInput(input = {}, { requireHostKey = false } = {}) {
   }
 }
 
+/** The relay itself is gone from its path: not ours any more, or nobody listening on it. */
+function relayUnbound(bridge, err) {
+  if (!bridge.alive()) return true
+  const code = err?.code || err?.cause?.code
+  return code === 'ECONNREFUSED' || code === 'ENOENT'
+}
+
 export class ClusterManager {
   /**
    * @param {{ repo: import('../db/repos/cluster-nodes-repo.mjs').ClusterNodesRepo, dataDir: string, socketDir?: string, vmsOnNode?: (nodeId: string) => { id: string }[], logger?: Console }} opts
@@ -150,8 +158,11 @@ export class ClusterManager {
     onLinkState = null,
     assertNodeEditable = () => {},
     gateBin = process.env.KIN_CLUSTER_GATE_BIN || path.join(process.cwd(), 'bin', 'kin-slot-gate'),
+    // Only the leader binds relay socket paths; a draining blue/green controller must leave them alone.
+    canBind = () => handoverRole() === 'leader',
   }) {
     this.gateBin = gateBin
+    this.canBind = canBind
     this.directState = new Map()
     this.directProbes = new Map()
     this.listen = listen
@@ -218,6 +229,11 @@ export class ClusterManager {
     this.slotRelays.clear()
   }
 
+  /** Whether this process owns the relay socket paths (blue/green: only the leader). */
+  _mayBind() {
+    return typeof this.canBind === 'function' ? this.canBind() : true
+  }
+
   bridgeSocketPath(id) {
     return path.join(this.socketDir, id, 'docker.sock')
   }
@@ -280,6 +296,7 @@ export class ClusterManager {
       remotePath: DOCKER_SOCKET_PATH,
       docker: true,
       getClient: () => (link.state === 'ready' ? link.client : null),
+      canBind: () => this._mayBind(),
       logger: this.logger,
     })
     this.bridges.set(node.id, bridge)
@@ -405,11 +422,38 @@ export class ClusterManager {
     const containers = { total: info.containers, running: info.running }
     const bridge = this.bridges?.get(id)
     if (bridge) {
-      try {
+      const pingBridge = async () => {
         if (!bridge.alive())
           throw new ClusterError(502, 'relay_not_listening', bridge.error || '本地 Docker 中继未监听')
         await withDockerDeadline(localDocker(this.bridgeSocketPath(id)), (connect) => dockerPing(connect), remaining())
+      }
+      try {
+        try {
+          await pingBridge()
+        } catch (first) {
+          // The daemon answered over SSH just above. A local socket that is not ours or has no listener is
+          // our relay, not the node: a path stolen or orphaned across a blue/green switch, or a listener
+          // that died. Rebind it here (leader only) instead of waiting for an operator or the next deploy.
+          // Anything else (a timeout while the SSH session pool is saturated, say) is reported only:
+          // restarting would cut every healthy connection the relay is carrying.
+          if (!this._mayBind() || !relayUnbound(bridge, first)) throw first
+          this.logger.warn(`[cluster] docker bridge ${id} unusable (${first.code || first.message}); rebinding`)
+          await bridge.restart()
+          await pingBridge()
+          this.logger.warn(`[cluster] docker bridge ${id} rebound`)
+        }
       } catch (err) {
+        // Our relay still holds its path and the daemon answered over SSH; the ping only waited behind
+        // long-lived streams. That is a busy node, not a broken one: keep it placeable.
+        if (!relayUnbound(bridge, err) && bridgeLongSaturated(client)) {
+          return {
+            ok: true,
+            error: null,
+            transport: unixTransportOf(client),
+            containers,
+            relay: { busy: true, error: err.message },
+          }
+        }
         return {
           ok: false,
           error: `Docker CLI 中继不可用：${err.message}`,
@@ -450,15 +494,17 @@ export class ClusterManager {
     }
   }
 
-  list() {
+  list({ includeCreatedBy = false } = {}) {
     const directLinks = this.repo.directLinks()
-    return this.repo.list().map((node) => this._view(node, directLinks))
+    return this.repo.list({ includeCreatedBy }).map((node) => this._view(node, directLinks))
   }
 
-  async listAsync() {
+  async listAsync({ includeCreatedBy = false } = {}) {
     const [directLinks, nodes] = await Promise.all([
       typeof this.repo.directLinksAsync === 'function' ? this.repo.directLinksAsync() : this.repo.directLinks(),
-      typeof this.repo.listAsync === 'function' ? this.repo.listAsync({ includePlatform: true }) : this.repo.list(),
+      typeof this.repo.listAsync === 'function'
+        ? this.repo.listAsync({ includePlatform: true, includeCreatedBy })
+        : this.repo.list({ includeCreatedBy }),
     ])
     return Promise.all(
       nodes.map(async (node) => {
@@ -1066,12 +1112,14 @@ export class ClusterManager {
         remotePath: remote('kernel.sock'),
         getClient,
         dialDirect: () => this._dialDirect(nodeId, vmId, 'kernel'),
+        canBind: () => this._mayBind(),
       }),
       worker: new SocketRelay({
         socketPath: paths.worker,
         remotePath: remote('worker.sock'),
         getClient,
         dialDirect: () => this._dialDirect(nodeId, vmId, 'worker'),
+        canBind: () => this._mayBind(),
       }),
     }
     entry.ready = Promise.all([entry.kernel.start(), entry.worker.start()])
@@ -1080,7 +1128,9 @@ export class ClusterManager {
       await entry.ready
     } catch (err) {
       if (this.slotRelays.get(vmId) === entry) this.slotRelays.delete(vmId)
-      await Promise.all([entry.kernel.stop().catch(() => {}), entry.worker.stop().catch(() => {})])
+      // Denied as non-leader, the paths are the leader's: close nothing of theirs, unlink nothing.
+      const unlink = this._mayBind()
+      await Promise.all([entry.kernel.stop({ unlink }).catch(() => {}), entry.worker.stop({ unlink }).catch(() => {})])
       throw err
     }
     return paths
@@ -1090,6 +1140,11 @@ export class ClusterManager {
     const entry = this.slotRelays.get(vmId)
     if (!entry) return
     this.slotRelays.delete(vmId)
+    if (!this._mayBind()) {
+      // Handed over: the directory holds the new leader's sockets for this slot. Close ours, delete nothing.
+      await Promise.all([entry.kernel.stop({ unlink: false }), entry.worker.stop({ unlink: false })])
+      return
+    }
     await Promise.all([entry.kernel.stop(), entry.worker.stop()])
     fs.rmSync(path.dirname(entry.paths.kernel), { recursive: true, force: true })
   }

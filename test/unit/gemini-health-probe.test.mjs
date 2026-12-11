@@ -1,4 +1,4 @@
-import { openTestDatabase } from '../lib/pg-test-db.mjs'
+import { getTestPgUrl, openTestDatabase, useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
@@ -23,11 +23,8 @@ import {
   synthesizeProtocolResponse,
 } from '../../src/lib/admin/health-probe.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
-import { getTestPgUrl, openTestDatabase } from '../lib/pg-test-db.mjs'
 import { createRoutingRuntime } from '../../src/lib/admin/routing-runtime.mjs'
 import { createGeminiPublicHandler, runGeminiLoopbackTestChat } from '../../src/lib/gemini/routes.mjs'
-
-import { useGlobalTestDatabase } from '../lib/pg-test-db.mjs'
 
 useGlobalTestDatabase()
 
@@ -196,7 +193,7 @@ test('healthPlatformOf and isHealthShape recognize Google Gemini models and nati
 test('selectGeminiProbeModel and Google all_models intersect enabled policy with online catalog', () => {
   const catalog = {
     models: [
-      { id: 'ag-claude-sonnet-4-6-high' },
+      { id: 'anti-claude-sonnet-4-6-high' },
       { id: 'gemini-3.1-pro-high' },
       { id: 'gemini-3.1-pro-low' },
       { id: 'gemini-3-flash' },
@@ -216,7 +213,7 @@ test('selectGeminiProbeModel and Google all_models intersect enabled policy with
     'gemini-4-neon',
   )
   assert.equal(
-    selectGeminiProbeModel({ models: [{ id: 'ag-claude-sonnet-4-6-high' }] }, normalizeHealthProbeConfig()),
+    selectGeminiProbeModel({ models: [{ id: 'anti-claude-sonnet-4-6-high' }] }, normalizeHealthProbeConfig()),
     null,
   )
 
@@ -599,9 +596,8 @@ test('runGeminiLoopbackTestChat routes Google health probe through /v1beta SSE e
   t.after(() => testDb.close())
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-gem-hp-loopback-'))
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
-  const fixture = await openTestDatabase({ global: true })
-  t.after(() => fixture.close())
-  const requestLog = new RequestLogStore({ dataDir: dir, db: fixture.db, mode: 'debug' })
+  const requestLog = new RequestLogStore({ dataDir: dir, db: testDb.db, mode: 'debug' })
+  t.after(() => requestLog.close?.())
 
   const seenPaths = []
   const seenHeaders = []
@@ -856,7 +852,7 @@ test('createGeminiPublicHandler serves Google & ag-* probes from global cache_de
     scheduler: {
       catalog: async () => ({
         accounts: [{ id: 'env-a' }],
-        models: [{ id: 'gemini-2.5-flash' }, { id: 'ag-claude-sonnet-4-6' }],
+        models: [{ id: 'gemini-2.5-flash' }, { id: 'anti-claude-sonnet-4-6' }],
       }),
       stream: async () => {
         schedulerCalls += 1
@@ -891,7 +887,7 @@ test('createGeminiPublicHandler serves Google & ag-* probes from global cache_de
   {
     const req = new EventEmitter()
     req.method = 'POST'
-    req.url = '/v1beta/models/ag-claude-sonnet-4-6:streamGenerateContent?alt=sse'
+    req.url = '/v1beta/models/anti-claude-sonnet-4-6:streamGenerateContent?alt=sse'
     req.headers = { 'user-agent': 'curl/8.5.0' }
     req.apiKeyKind = 'managed'
     req.apiKeyRecord = { id: 'k1', group_type: 'gemini' }

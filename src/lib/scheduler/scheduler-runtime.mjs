@@ -67,7 +67,11 @@ import {
   stripAntigravityPrefix,
 } from '../gemini/model-catalog.mjs'
 import { normalizeGeminiPoolStrategy, normalizeGeminiRouting } from '../gemini/routing-config.mjs'
-import { DEFAULT_GEMINI_WEIGHT, isTransientUnschedulableReason } from '../gemini/slot-prefs.mjs'
+import {
+  DEFAULT_GEMINI_WEIGHT,
+  geminiAccountBlockingErrorReason,
+  isTransientUnschedulableReason,
+} from '../gemini/slot-prefs.mjs'
 import {
   getGeminiPolicyAliasMap,
   isGeminiSeriesId,
@@ -92,7 +96,8 @@ import { criticalBandOf, gateOvershootOf } from '../pool/quota-gate.mjs'
 import { guardLargeColdEnabled, largeColdThresholdOf, resolveRequestRisk } from '../pool/quota-request-risk.mjs'
 import { normalizeTiers } from '../pool/quota-tiers.mjs'
 import { headerHardBlocked, listQuotaFromHeaders, parseResetMs } from '../pool/quota-window.mjs'
-import { resolveCredentialScheduleLevel } from '../pool/credential-weight.mjs'
+import { codexScheduleLevel } from '../pool/codex-slot-pool.mjs'
+import { resolveCredentialScheduleLevel, resolveVmWeeklyResetAt } from '../pool/credential-weight.mjs'
 import {
   fableRequiresMaxEnabled,
   modelMatchesAllowlist,
@@ -247,6 +252,9 @@ function isEmbeddedRustGateway(env = process.env) {
   return String(env?.KIN_GATEWAY_EMBEDDED || '').trim() === '1'
 }
 
+const CREDENTIAL_HEALTH_PLATFORMS = Object.freeze(['claude', 'codex', 'gemini'])
+const CREDENTIAL_HEALTH_MODES = new Set(['off', 'shadow', 'enforce'])
+
 export function normalizeCredentialHealthPolicy(routing = {}) {
   const raw =
     routing?.credential_health && typeof routing.credential_health === 'object' ? routing.credential_health : {}
@@ -254,12 +262,37 @@ export function normalizeCredentialHealthPolicy(routing = {}) {
     const s = String(val || '')
       .trim()
       .toLowerCase()
-    return s === 'shadow' || s === 'enforce' ? s : 'off'
+    return CREDENTIAL_HEALTH_MODES.has(s) ? s : 'enforce'
   }
   return {
     claude: norm(raw.claude),
     codex: norm(raw.codex),
     gemini: norm(raw.gemini),
+  }
+}
+
+export function validateCredentialHealthRoutingPatch(body = {}) {
+  if (!body || typeof body !== 'object' || !Object.hasOwn(body, 'credential_health')) return
+  const patch = body.credential_health
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw Object.assign(new TypeError('credential_health must be an object'), {
+      code: 'invalid_credential_health',
+      status: 400,
+    })
+  }
+  for (const [key, value] of Object.entries(patch)) {
+    if (!CREDENTIAL_HEALTH_PLATFORMS.includes(key)) {
+      throw Object.assign(new TypeError(`Unsupported credential_health platform: ${key}`), {
+        code: 'invalid_credential_health',
+        status: 400,
+      })
+    }
+    if (typeof value !== 'string' || !CREDENTIAL_HEALTH_MODES.has(value.trim().toLowerCase())) {
+      throw Object.assign(new TypeError(`credential_health.${key} must be one of off, shadow, enforce`), {
+        code: 'invalid_credential_health',
+        status: 400,
+      })
+    }
   }
 }
 
@@ -379,7 +412,8 @@ export function inferModelFamily(model, protocol = '') {
     .toLowerCase()
     .replace(/^models\//, '')
   if (m) {
-    if (m.startsWith('ag-')) return 'gemini'
+    if (m.startsWith('ag-claude-') || m.startsWith('antigravity-claude-')) return 'other'
+    if (m.startsWith('anti-claude-') || m.startsWith('ag-')) return 'gemini'
     if (m.startsWith('claude')) return 'claude'
     if (m.startsWith('gemini') || m.startsWith('imagen') || m.startsWith('veo') || m.startsWith('gemma')) {
       return 'gemini'
@@ -583,7 +617,6 @@ export function classifyErrorClass({
     st === 401 ||
     st === 403 ||
     /auth_error|authentication|unauthorized|permission_denied|oauth_required|verification_required|location_unsupported|credential_refresh_failed|oauth_refresh_failed|refresh_failed|invalid_refresh_token|credential_required/.test(
-
       sig,
     )
   ) {
@@ -859,9 +892,11 @@ function geminiUnschedulableReason(env) {
   if (env?.oauth_imported === true) return 'oauth_imported'
   if (env?.auth_state && env.auth_state !== 'authorized') return `auth_${env.auth_state}`
   if (env?.account && typeof env.account === 'object') {
-    if (env.account.state === 'reauth_required') return 'reauth_required'
+    const blockingErr = geminiAccountBlockingErrorReason(env.account)
+    if (blockingErr) return blockingErr
     const elig = typeof env.account.eligibility === 'string' ? env.account.eligibility.trim().toLowerCase() : ''
     if (elig === 'verification_required') return 'verification_required'
+    if (elig === 'location_unsupported') return 'location_unsupported'
     if (elig === 'ineligible' || env.account.ineligible === true) return 'account_ineligible'
   }
   if (env?.schedulable === false) {
@@ -1286,6 +1321,8 @@ function geminiEnvServesModelLocal(env, model, { allowUnprefixedGemini3p = false
   const wantLower = cleaned.toLowerCase()
   const wantStripped = stripAntigravityPrefix(cleaned).toLowerCase()
   const hadAgPrefix = wantLower.startsWith('ag-')
+  if (wantLower.startsWith('ag-claude-') || wantLower.startsWith('antigravity-claude-')) return false
+  if (/^claude-/i.test(cleaned)) return false
   return rawModels.some((entry) => {
     const eLower = String(entry || '')
       .trim()
@@ -1295,7 +1332,7 @@ function geminiEnvServesModelLocal(env, model, { allowUnprefixedGemini3p = false
     if (eLower === wantLower) return true
     const eStripped = stripAntigravityPrefix(eLower)
     if (hadAgPrefix && eStripped === wantStripped) return true
-    if (allowUnprefixedGemini3p && eStripped === wantStripped) return true
+    if (allowUnprefixedGemini3p && eStripped === wantStripped && !/^claude-/i.test(wantStripped)) return true
     return false
   })
 }
@@ -2283,6 +2320,8 @@ export class SchedulerRuntime {
         max_concurrency: Number(node.max_concurrency) || 0,
         max_sessions: Number(node.max_sessions) || 0,
         sessions: Array.isArray(node.sessions) ? node.sessions : [],
+        health_mode: node.health_mode ?? null,
+        health_verdict: node.health_verdict ?? null,
         source: 'rust-live',
       }
     }
@@ -3134,7 +3173,18 @@ export class SchedulerRuntime {
     }
 
     const vms = this.#getVms() || []
-    const acctLookup = buildAccountLookup(this.#accountQuota)
+    const acctLookup =
+      schedSnap?.authoritative || (schedSnap?.byAccountId?.size ?? 0) > 0
+        ? buildAccountLookupFromSnapshot(schedSnap.byAccountId)
+        : buildAccountLookup(this.#accountQuota)
+    const liveResetByKey = new Map()
+    if (Array.isArray(this.#liveSnapshotCache?.data?.nodes)) {
+      for (const n of this.#liveSnapshotCache.data.nodes) {
+        if (n?.node_key && Number(n.quota_reset_7d_at_ms) > 0) {
+          liveResetByKey.set(String(n.node_key), Number(n.quota_reset_7d_at_ms))
+        }
+      }
+    }
     const geminiEnvs = this.#loadGeminiEnvs()
     const geminiOwnerMap = this.#loadGeminiOwnerMap()
     const geminiPrefs = this.#geminiSlotPrefs?.all?.() || this.#geminiSlotPrefs?.getAll?.() || {}
@@ -3171,15 +3221,22 @@ export class SchedulerRuntime {
       const node_id = String(vm.id)
       const node_key = formatNodeKey(node_type, node_id)
       const acct = findAccountForVm(vm, acctLookup)
-      const unified = acct?.unified || vm?.unified || (vm?.reset_7d ? { '7d': { resets_at: vm.reset_7d } } : {})
       const manualLevel = vm?.policy?.priority ?? vm?.schedule_level_manual
-      const schedInfo = resolveCredentialScheduleLevel({
-        vm,
-        ...(manualLevel !== undefined ? { manualLevel } : {}),
-        unified,
-        now: nowMs,
-        resetPriority,
-      })
+      const liveReset7dMs = liveResetByKey.get(node_key) ?? null
+      const schedInfo = codex
+        ? codexScheduleLevel(vm, nowMs, undefined, { resetPriority, fallbackResetAt: liveReset7dMs })
+        : resolveCredentialScheduleLevel({
+            vm,
+            ...(manualLevel !== undefined ? { manualLevel } : {}),
+            resetAt: resolveVmWeeklyResetAt({
+              vm,
+              unified: acct?.unified || vm?.unified || {},
+              liveReset7dMs,
+              now: nowMs,
+            }),
+            now: nowMs,
+            resetPriority,
+          })
       if (schedInfo.mode === 'auto') {
         autoTierParts.push(`${node_key}:${schedInfo.level}`)
       }
@@ -3264,9 +3321,9 @@ export class SchedulerRuntime {
         protocol: codex ? 'openai' : 'anthropic',
         owner_id: owner,
         plan_tier: planTier,
-        weight_tier_mode: schedInfo.mode === 'auto' ? 'auto7d_reset' : 'manual',
+        weight_tier_mode: schedInfo.mode === 'auto' && resetPriority ? 'auto7d_reset' : 'manual',
         weight_tier: clampInt(schedInfo.level, 1, 10, 5),
-        auto_weight_tier: schedInfo.mode === 'auto' ? clampInt(schedInfo.level, 1, 7, 1) : null,
+        auto_weight_tier: schedInfo.mode === 'auto' && resetPriority ? clampInt(schedInfo.level, 1, 7, 1) : null,
         sub_weight: subWeight,
         // Keep empty in Rust static config so wildcard/new model slugs aren't dropped;
         // fine-grained vm.policy.allowed_models / vm.allowed_models is synced via `model_allowlist` & `allowed_node_keys`.
@@ -4488,6 +4545,14 @@ export class SchedulerRuntime {
       snapshot?.authoritative || (snapshot?.byAccountId?.size ?? 0) > 0
         ? buildAccountLookupFromSnapshot(snapshot.byAccountId)
         : buildAccountLookup(this.#accountQuota)
+    const liveResetByKey = new Map()
+    if (Array.isArray(this.#liveSnapshotCache?.data?.nodes)) {
+      for (const n of this.#liveSnapshotCache.data.nodes) {
+        if (n?.node_key && Number(n.quota_reset_7d_at_ms) > 0) {
+          liveResetByKey.set(String(n.node_key), Number(n.quota_reset_7d_at_ms))
+        }
+      }
+    }
     const parts = []
     for (const rawVm of vms) {
       if (!rawVm?.id) continue
@@ -4496,15 +4561,22 @@ export class SchedulerRuntime {
       const vm = codexRt ? mergeCodexRuntimeIntoVm(rawVm, codexRt) : rawVm
       const nodeKey = formatNodeKey(codex ? 'codex_vm' : 'claude_vm', vm.id)
       const acct = findAccountForVm(vm, acctLookup)
-      const unified = acct?.unified || vm?.unified || (vm?.reset_7d ? { '7d': { resets_at: vm.reset_7d } } : {})
       const manualLevel = vm?.policy?.priority ?? vm?.schedule_level_manual
-      const schedInfo = resolveCredentialScheduleLevel({
-        vm,
-        ...(manualLevel !== undefined ? { manualLevel } : {}),
-        unified,
-        now,
-        resetPriority,
-      })
+      const liveReset7dMs = liveResetByKey.get(nodeKey) ?? null
+      const schedInfo = codex
+        ? codexScheduleLevel(vm, now, undefined, { resetPriority, fallbackResetAt: liveReset7dMs })
+        : resolveCredentialScheduleLevel({
+            vm,
+            ...(manualLevel !== undefined ? { manualLevel } : {}),
+            resetAt: resolveVmWeeklyResetAt({
+              vm,
+              unified: acct?.unified || vm?.unified || {},
+              liveReset7dMs,
+              now,
+            }),
+            now,
+            resetPriority,
+          })
       if (schedInfo.mode === 'auto') {
         parts.push(`${nodeKey}:${schedInfo.level}`)
       }
@@ -4854,7 +4926,7 @@ export class SchedulerRuntime {
             continue
           }
         } else if (nodeCfg.node_type === 'gemini_env') {
-          if (!allowUnprefixedGemini3p && (modelFamily === 'claude' || modelFamily === 'openai')) continue
+          if (modelFamily === 'claude' || (!allowUnprefixedGemini3p && modelFamily === 'openai')) continue
           if (inv?.item && !geminiEnvServesModelLocal(inv.item, model, { allowUnprefixedGemini3p, requestedEffort }))
             continue
         } else if (nodeCfg.node_type === 'api_endpoint') {
@@ -5905,8 +5977,9 @@ export class SchedulerRuntime {
     if (credentialReplaced) payload.credential_replaced = true
     const rustRes = await this.#client.unrestNode(payload, opts)
     this.invalidateLiveSnapshot()
+    this.#activePenaltiesCache = null
     let dbCleared = 0
-    if (opts.clearDbPenalties !== false && !this.isStandby) {
+    if (opts.clearDbPenalties !== false && !this.isStandby && !isEmbeddedRustGateway()) {
       const parsed = parseNodeKey(key)
       const db = this.#resolveDb()
       const pgPool = this.#resolvePgPool(db)
@@ -6099,7 +6172,7 @@ export class SchedulerRuntime {
     this.invalidateLiveSnapshot()
 
     let dbDeleted = 0
-    if (opts.clearDb !== false && !this.isStandby) {
+    if (opts.clearDb !== false && !this.isStandby && !isEmbeddedRustGateway()) {
       const db = this.#resolveDb()
       const pgPool = this.#resolvePgPool(db)
       const parsedNode = nodeKey ? parseNodeKey(nodeKey) : null
