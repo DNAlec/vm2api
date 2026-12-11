@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.178-nekocloud.1 — 2026-12-12 · 同步上游 v2.0.178 / dev (#3964) 并修复 4 项生命周期与蓝绿接管缺陷
+
+- **同步上游 `v2.0.160..v2.0.178` 与 `dev` (`#3964`)**：
+  - 集成上游集群蓝绿中继 `canBind` / `relay.busy`（`#3963`）、Rust 凭据健康 `enforce` 默认策略与账号侧 failover（`#3904` / `#3950`）、配额未命中水位线按在途请求回收（`#3969`）、Antigravity `anti-claude-*` 模型前缀迁移与 OAuth 连续性修复（`#3905` / `#3928`）、Codex `user_agent` 控制面覆盖（`#3955`）、CRAG `6.0.20` 钉选与 KVM 客体 SSOT（`#3881` / `#3913` / `#3918` / `#3930`）。
+  - 保留 NekoCloud 独有加固：双 Redis 安装与升级回滚保护、多 PostgreSQL 实例状态隔离（`unified-pre-dispatch.mjs` / `scheduler-runtime.mjs` / `routing-runtime.mjs`）、异步 VM 停用删除与镜像清理、Gemini 账号发现/目录 `enabled_efforts` 及数据面可靠性补丁、以及 `ipc.rs` busy stand-in 契约注释。
+- **本地修复（同步向上游提交 PR）**：
+  - 修复 `buildVmDetail` 初始化 `summary` 时的暂时性死区（TDZ）`ReferenceError`（`src/lib/admin/panel-api.mjs`）。
+  - 修复 `enrichLifecycles` 调用不存在的 `rt.liveSnapshot()` 的问题，改为优先调用 `rt.fetchLiveSnapshot()` 并在缺失 VM 缓存时按 `provider` 推导 `codex_vm`（`src/lib/admin/panel-routes.mjs`）。
+  - 新增数据库迁移 `035_credential_lifecycle_last_health.sql`，持久化并按恢复清零活跃凭证生命周期的 `last_reason` 与 `last_detail`（`credential-lifecycles-repo.mjs`、`credential-lifecycle-tracker.mjs`）。
+  - 修复蓝绿 `SIGUSR2` 提升 Leader 时 `hydrate_scheduler_state_from_store` 吞掉 PG 读取错误的问题：增加重试并在失败时解锁且中止提升（`scheduler/crates/gateway-bin/src/handover.rs`、`wiring.rs`）。
+
 ## 2.0.178 — 2026-12-12 · 配额守卫：“未命中缓存”的水位线改为随在途请求回收，不再因 4096 上限被挤掉（#3969）
 
 - **已验证缓存读的未命中水位线，只在作用域里还有更早的在途请求时保留**（#3969，DNAlec）：
